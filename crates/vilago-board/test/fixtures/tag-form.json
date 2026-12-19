@@ -1,0 +1,34 @@
+{
+  "note": "The tag form, as the harness (vilago_core::task::tags) and the Board (parts/31-tags.js) each read it. Both run these cases: tests/tags.rs and 77-tags.test.mjs.",
+  "tag_of": [
+    ["parents", "parents"],
+    ["#Parents", "parents"],
+    ["#a", "a"],
+    ["#t", "t"],
+    ["#tax", "tax"],
+    ["t-1", "t-1"],
+    ["#t123", null],
+    ["T9", null],
+    ["#2080", null],
+    ["2fast", null],
+    ["", null],
+    ["#", null],
+    ["#-x", null],
+    ["#a_b-c9", "a_b-c9"],
+    ["#parents,", null],
+    ["#café", null],
+    ["#abcdefghijklmnopqrstuvwxyz012345", "abcdefghijklmnopqrstuvwxyz012345"],
+    ["#abcdefghijklmnopqrstuvwxyz0123456", null]
+  ],
+  "lift": [
+    ["Call the bank #parents", "Call the bank", ["parents"]],
+    ["#parents Call the bank", "Call the bank", ["parents"]],
+    ["Call #parents the bank #money", "Call the bank", ["parents", "money"]],
+    ["Call the bank #Parents #parents", "Call the bank", ["parents"]],
+    ["Plan #a #b #c #d #e #f", "Plan #f", ["a", "b", "c", "d", "e"]],
+    ["#parents", "#parents", ["parents"]],
+    ["Review #2075", "Review #2075", []],
+    ["Review #t123 and C# and #parents, ok", "Review #t123 and C# and #parents, ok", []],
+    ["No tags here", "No tags here", []]
+  ]
+}

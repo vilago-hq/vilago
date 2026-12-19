@@ -1,0 +1,7 @@
+{"event":"requested","seq":1,"at":1759400000,"human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask@x","ask":{"of":"group","colour":{"colour":{"hue":210}},"pattern":{"family":"v-stripes"}}}
+{"event":"requested","seq":2,"at":1759400001,"human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask2@x","ask":{"of":"group","colour":"default","pattern":"another"}}
+{"event":"requested","seq":3,"at":1759400002,"human":"yuki","asked_by":"j2","conv":"room-2","turn":"m:ask3@x","ask":{"of":"group","colour":{"colour":{"neutral":"graphite"}}}}
+{"event":"requested","seq":4,"at":1759400003,"human":"yuki","asked_by":"j2","conv":"room-2","turn":"m:ask4@x","ask":{"of":"own","pattern":{"family":"dots"}}}
+{"event":"claimed","seq":5,"at":1759400004,"requests":[1,2]}
+{"event":"done","seq":6,"at":1759400005,"requests":[1]}
+{"event":"failed","seq":7,"at":1759400006,"requests":[2],"why":"the group was gone"}

@@ -1,0 +1,34 @@
+[package]
+name = "vilago-home"
+version.workspace = true
+edition.workspace = true
+# NOT the workspace default. This is the harness's own code, moved out of
+# crates/vilago as it was (#1641), and it keeps the harness's licence. See
+# LICENSE.
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+description = "The Vilago harness's bottom layer: its state, its configuration, its accounts and its door to dc-core."
+
+[features]
+# **The stand-ins vilago's tests set** (#683's pattern): `state`'s
+# `onboarding_on_disk` and `dc`'s `give_test_address`. `#[cfg(test)]` is off
+# in a dependency, so they are built under this instead, which vilago names
+# only in its [dev-dependencies]: a build that is not a test leaves them out.
+# `give_test_address` makes a transport with dc-core's `internals`.
+test-support = ["vilago-core/test-support", "deltachat/internals"]
+
+[dependencies]
+anyhow.workspace = true
+deltachat.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+# Pinned to the version dc-core already resolves (`state::render_qr`).
+qrcodegen = "1.7.0"
+vilago-core = { path = "../vilago-core" }
+vilago-tools = { path = "../vilago-tools" }
+
+[dev-dependencies]
+deltachat = { workspace = true, features = ["internals"] }
+tokio.workspace = true
+vilago-core = { path = "../vilago-core", features = ["test-support"] }

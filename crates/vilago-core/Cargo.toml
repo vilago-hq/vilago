@@ -1,0 +1,78 @@
+[package]
+name = "vilago-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Vilago core types: identifiers and the conversation event log."
+
+[dependencies]
+anyhow.workspace = true
+# flock, for the append lock: see Timeline::append.
+libc.workspace = true
+serde.workspace = true
+# **Only `sync`, and not the runtime.** A call hands its utterances back as they
+# happen, which is a channel, and `tokio::sync` is synchronisation rather than
+# I/O -- this crate's rule. Nothing here starts a runtime or opens a socket;
+# awaiting the receiver is the caller's business. Already in the tree via
+# dc-core, so it costs no new download.
+tokio = { version = "1", default-features = false, features = ["sync"] }
+serde_json.workspace = true
+toml.workspace = true
+# Only for the models.dev registry fetch, and only behind the default `fetch`
+# feature: this crate is published, and someone who wants the timeline and task
+# types should not be made to compile an HTTP client. Already in the tree via
+# dc-core, so the feature costs no new download.
+reqwest = { version = "0.12", features = ["blocking", "rustls-tls"], default-features = false, optional = true }
+cron = "0.17"
+chrono = "0.4"
+# A person's IANA zone, so a schedule fires on their wall clock and not the
+# container's (#825). Was a dev-dependency for the DST tests; already in
+# Cargo.lock, so it costs no new download.
+chrono-tz = "0.10.4"
+# The UID of a calendar event the harness creates (`actions`, #447): made by
+# the store, never by the agent, so a retried create cannot become a second
+# event. Already in the tree via the vilago crate, so it costs no new download.
+getrandom = "0.2"
+unicode-segmentation = "1"
+# Deflate for the `.xdc` builder (`xdc`): the Tasks app outgrew dc-core's
+# 140 KiB send threshold stored (#803). Already in the tree via dc-core
+# (flate2), so it costs no new download.
+miniz_oxide = "0.8"
+# The SQLite store (#1043, docs/designs/2026-10-13-sqlite-store.md). **The
+# features deltachat's default `vendored` turns on**, so the workspace still
+# links one libsqlite3-sys and this crate still builds on its own. SQLCipher
+# used without a key is an ordinary SQLite file. Already in the tree via
+# dc-core, so it costs no new download.
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+yaml-rust2 = "0.13.0"
+# **A host's registrable domain**, by the public suffix list compiled in (Ponto
+# step 6): a drafted connection's hosts outside its key page's site are flagged
+# to the person (D2). A guess from the last two labels would call
+# `evil.github.io` the same site as `acme.github.io`. A new download: psl and
+# psl-types, MIT or Apache-2.0, with no dependencies of their own.
+psl = "2"
+# **The signed service list** (#1831): its Ed25519 signature, verified
+# against the pinned key. Already in the tree via the vilago crate's identity
+# key, so it costs no new download.
+ed25519-dalek = "2.1.1"
+# OpenSSH signatures (sshsig.rs, #2112): SHA-512 and the armor's base64,
+# both already in the tree through vilago.
+sha2 = "0.10"
+base64 = "0.23.1"
+# **A link in a service list, read as a browser reads it** (WHATWG; j2's 2 on
+# #2103): `https:evil.com`, and `\` ending a host. Already in the tree via
+# reqwest, so it costs no new download.
+url = "2.5"
+
+[features]
+default = ["fetch"]
+fetch = ["dep:reqwest"]
+# `test_support`, for other crates' tests: each names this in its
+# [dev-dependencies], so a build that is not a test leaves it out (#683).
+test-support = []
+
+[dev-dependencies]
+# A runtime for `held`'s tests of `KeyedLocks`, which are async. Tests only:
+# the crate itself still starts no runtime. Already in the tree via dc-core.
+tokio = { version = "1", default-features = false, features = ["sync", "rt", "macros"] }

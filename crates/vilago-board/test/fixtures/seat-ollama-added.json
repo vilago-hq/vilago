@@ -1,0 +1,303 @@
+{
+ "selfAddr": "yukis-hash",
+ "selfName": "Yuki",
+ "updates": [
+  {
+   "type": "facts",
+   "v": 7,
+   "people": {
+    "yuki": [
+     "yukis-hash"
+    ]
+   },
+   "standing": {
+    "agent": "j1",
+    "allowed": [
+     {
+      "forWhom": "sam",
+      "name": "Sam"
+     }
+    ]
+   },
+   "rows": [
+    {
+     "id": "t5",
+     "verb": "do",
+     "pointer": "chat",
+     "title": "make a new agent",
+     "state": "open",
+     "opens": "new-agent",
+     "from": "j1",
+     "to": "yuki",
+     "fromName": "j1",
+     "toName": "Yuki",
+     "legal": [
+      "claim",
+      "close",
+      "decide",
+      "decline",
+      "fail",
+      "reassign",
+      "cancel"
+     ],
+     "notes": [
+      {
+       "by": "j1",
+       "act": "asked",
+       "at": 1790000000,
+       "text": "Choose what it is for and what it runs on: tap Make an agent, or ask me."
+      }
+     ],
+     "updatedAt": 1790000000
+    },
+    {
+     "id": "t6",
+     "verb": "do",
+     "pointer": "live calls",
+     "title": "add a key for live calls",
+     "state": "open",
+     "opens": "setup-openai",
+     "from": "j1",
+     "to": "yuki",
+     "fromName": "j1",
+     "toName": "Yuki",
+     "legal": [
+      "claim",
+      "close",
+      "decide",
+      "decline",
+      "fail",
+      "reassign",
+      "cancel"
+     ],
+     "notes": [
+      {
+       "by": "j1",
+       "act": "asked",
+       "at": 1790000000,
+       "text": "Ask me to add OpenAI for live calls."
+      }
+     ],
+     "updatedAt": 1790000000
+    }
+   ]
+  },
+  {
+   "v": 1,
+   "kind": "agentconfig.facts",
+   "live": true,
+   "start": null,
+   "seat": "j1",
+   "person": "Yuki",
+   "agents": [
+    {
+     "agent": "j1",
+     "name": "Unu - j1",
+     "provider": "claude-yuki",
+     "model": "opus",
+     "effort": "high",
+     "pinned": null,
+     "badge": {
+      "solid": "#bc5a2d",
+      "from": "tier"
+     },
+     "soul": {
+      "from": "edited",
+      "sha": "aa",
+      "auto": false
+     },
+     "job": {
+      "title": "Delta Chat developer",
+      "sha": "bb"
+     },
+     "standing": [
+      {
+       "forWhom": "sam",
+       "name": "Sam"
+      }
+     ]
+    },
+    {
+     "agent": "j2",
+     "name": "j2",
+     "provider": "claude-yuki",
+     "model": "sonnet",
+     "effort": null,
+     "pinned": null,
+     "badge": {
+      "solid": "#5aa183",
+      "from": "tier"
+     },
+     "soul": {
+      "from": "default",
+      "sha": null,
+      "auto": false
+     },
+     "job": {
+      "title": null,
+      "sha": null
+     },
+     "standing": []
+    }
+   ],
+   "providers": [
+    {
+     "name": "claude-yuki",
+     "kind": "claude-code",
+     "whose": "yours",
+     "model": "sonnet"
+    },
+    {
+     "name": "openrouter",
+     "kind": "openai-compatible",
+     "whose": "install",
+     "model": "z-ai/glm-5.3-flash"
+    }
+   ],
+   "prefs": null,
+   "colors": {}
+  },
+  {
+   "v": 1,
+   "kind": "agentconfig.models",
+   "provider": "claude-yuki",
+   "fetched_at": 1790000000,
+   "models": [
+    {
+     "id": "opus",
+     "name": "Claude Opus",
+     "context": 1000000,
+     "released": "2026-08-01",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "max"
+     ],
+     "tier": "#bc5a2d"
+    },
+    {
+     "id": "sonnet",
+     "name": "Claude Sonnet",
+     "context": 1000000,
+     "released": "2026-07-01",
+     "efforts": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "tier": "#5aa183"
+    },
+    {
+     "id": "haiku",
+     "name": "Claude Haiku",
+     "context": 200000,
+     "released": "2026-06-01",
+     "efforts": [],
+     "tier": "#987a00"
+    }
+   ],
+   "error": null,
+   "speeds": false
+  },
+  {
+   "v": 1,
+   "kind": "agentconfig.models",
+   "provider": "openrouter",
+   "fetched_at": 1790000000,
+   "models": [
+    {
+     "id": "z-ai/glm-5.3-flash",
+     "name": "Z.ai: GLM 5.3 Flash",
+     "context": 202752,
+     "input": [
+      "text"
+     ],
+     "output": [
+      "text"
+     ],
+     "tools": true,
+     "reasoning": true,
+     "released": "2026-08-26",
+     "price": {
+      "input": 50000,
+      "output": 400000
+     },
+     "efforts": null,
+     "measured": true
+    },
+    {
+     "id": "deepseek/deepseek-v4.1-flash",
+     "name": "DeepSeek: DeepSeek V4.1 Flash",
+     "context": 1048576,
+     "max_output": 65536,
+     "input": [
+      "text"
+     ],
+     "output": [
+      "text"
+     ],
+     "tools": true,
+     "reasoning": true,
+     "released": "2026-09-09",
+     "price": {
+      "input": 20000,
+      "output": 600000
+     },
+     "efforts": [
+      "low",
+      "high",
+      "max"
+     ],
+     "measured": true
+    },
+    {
+     "id": "some/no-effort",
+     "name": null,
+     "efforts": []
+    }
+   ],
+   "error": null,
+   "speeds": true
+  },
+  {
+   "v": 1,
+   "kind": "agentconfig.soul",
+   "agent": "j1",
+   "text": "# Who you are\n\nHave opinions. Be brief.",
+   "from": "edited",
+   "sha": "aa"
+  }
+ ],
+ "replies": {
+  "handoff.request": {
+   "v": 1,
+   "kind": "handoff.bundle",
+   "nonce": "*",
+   "flow": "ollama",
+   "handoff": "00112233445566778899aabbccddeeff",
+   "handoff_pk": "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8=",
+   "expires_at": 4102444800,
+   "handoff_sig": "IGpxkhMSBacFOc6pomoS1Uq+rfm+IrG+E76JJKH0W+fLSVFkZYZO69ZwVm2AUzaESKSIRGiCtOs6h8Y4s5y6Cg=="
+  },
+  "keycard.list_models": {
+   "v": 1,
+   "kind": "keycard.models",
+   "handoff": "00112233445566778899aabbccddeeff",
+   "address": "http://localhost:11434",
+   "models": [
+    "qwen3:4b",
+    "llama3.2:3b"
+   ]
+  },
+  "handoff.submit": {
+   "v": 1,
+   "kind": "handoff.result",
+   "handoff": "00112233445566778899aabbccddeeff",
+   "opened": true,
+   "provider": {
+    "ok": true
+   }
+  }
+ }
+}

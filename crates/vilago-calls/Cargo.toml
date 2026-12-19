@@ -1,0 +1,30 @@
+[package]
+name = "vilago-calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Answering a Delta Chat call with a realtime voice model, by being the far end of both legs."
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+vilago-core = { path = "../vilago-core" }
+# **The harness terminates WebRTC.** Delta Chat's calls are a closed protocol
+# between Delta Chat peers -- pre-negotiated data channels on fixed ids, never
+# announced in band -- so a relay cannot carry a call and this has to be a real
+# peer. ADR 0007 §1.
+#
+# 0.17 rather than 0.11 for `webrtc-ice 0.17.2`, which sends RFC 7675 consent
+# checks unconditionally. Without that an `ice-lite` peer -- which is what the
+# vendor is -- ends the call at thirty seconds.
+# See docs/spikes/2026-09-19-thirty-seconds.md.
+webrtc = "0.17"
+# Pinned to the version the rest of the tree already uses, for the reason
+# vilago-voice states: a second reqwest is a second hyper and a second TLS
+# stack beside dc-core's pinned resolution.
+reqwest = { version = "0.12", features = [
+  "rustls-tls",
+  "multipart",
+], default-features = false }

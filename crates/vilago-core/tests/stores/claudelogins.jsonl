@@ -1,0 +1,5 @@
+{"event":"requested","seq":1,"at":1759400000,"human":"yuki","asked_by":"j1","conv":"d:j1","turn":"m:ask@x","model":"sonnet"}
+{"event":"requested","seq":2,"at":1759400001,"human":"sam","asked_by":"s1","conv":"d:s1","turn":"m:ask2@x","model":"sonnet"}
+{"event":"sent","seq":3,"at":1759400002,"request":1,"account":1,"msg":55}
+{"event":"refused","seq":4,"at":1759400003,"request":2,"why":"there is no mise to fetch Claude Code with"}
+{"event":"claimed","seq":900,"at":1759800000,"request":1}

@@ -1,0 +1,20 @@
+{
+  "selfAddr": "yukis-hash",
+  "selfName": "Yuki",
+  "updates": [
+    {"type": "facts", "v": 6,
+     "people": {"yuki": ["yukis-hash"], "sam": ["sams-hash"]},
+     "rows": [
+       {"id": "t3", "verb": "do", "pointer": "", "title": "draft the release announcement", "state": "open",
+        "from": "sam", "to": "s1", "fromName": "Sam", "toName": "s1",
+        "legal": ["claim", "close", "decide", "decline", "fail", "reassign", "cancel"],
+        "notes": [{"by": "sam", "act": "asked", "at": 1790000000, "text": "For Thursday's release."}],
+        "updatedAt": 1790000000},
+       {"id": "t4", "verb": "do", "pointer": "", "title": "review the Rust core change", "state": "claimed",
+        "from": "yuki", "to": "j1", "fromName": "Yuki", "toName": "j1",
+        "legal": ["close", "decide", "decline", "fail"],
+        "notes": [{"by": "j1", "act": "claimed", "at": 1790000000, "text": "j1 is reading it."}],
+        "updatedAt": 1790000000}
+     ]}
+  ]
+}

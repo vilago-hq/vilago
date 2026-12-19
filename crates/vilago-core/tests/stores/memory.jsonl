@@ -1,0 +1,3 @@
+{"id":1,"text":"Yuki prefers short answers","provenance":{"conv":"room-1","conv_name":"Release crew","audience":["yuki@x","ann@x"],"audience_resolved":true,"learned_at":"2026-10-01T08:00:00Z"}}
+{"id":2,"text":"a memory from before conv_name and audience_resolved","provenance":{"conv":"room-1","audience":["yuki@x"],"learned_at":"2026-09-20T08:00:00Z"}}
+{"id":3,"text":"Yuki prefers answers with a link","provenance":{"conv":"room-1","conv_name":null,"audience":["yuki@x"],"audience_resolved":false,"learned_at":"2026-10-02T08:00:00Z"},"replaces":1,"forgets":2}

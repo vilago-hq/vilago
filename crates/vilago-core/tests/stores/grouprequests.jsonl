@@ -1,0 +1,6 @@
+{"event":"requested","seq":1,"at":1759400000,"human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask@x","name":"Release crew","agents":["j1","j2"],"message":"Welcome","people":["ann"],"others":[{"human":"ann","agent":"a1"}]}
+{"event":"requested","seq":2,"at":1759400001,"human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask2@x","name":"Just us","agents":["j1"],"message":"Hi"}
+{"event":"running","seq":3,"at":1759400002,"request":1}
+{"event":"made","seq":4,"at":1759400003,"request":1,"grpid":"grp-1"}
+{"event":"done","seq":5,"at":1759400004,"request":1}
+{"event":"failed","seq":6,"at":1759400005,"request":2,"why":"no account for j1"}

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<multistatus xmlns="DAV:">
+
+<response xmlns="DAV:">
+    <href>/10000001/principal/</href>
+        <propstat>
+    		 <prop>
+                
+                    
+                        <calendar-home-set xmlns="urn:ietf:params:xml:ns:caldav"><href xmlns="DAV:">{{HOME}}/10000001/calendars/</href></calendar-home-set>
+                    
+                
+            </prop>
+                <status>HTTP/1.1 200 OK</status>
+        </propstat>
+        
+</response>
+
+
+</multistatus>

@@ -1,0 +1,1057 @@
+<!DOCTYPE html>
+<!--
+  The task board card. PORTED FROM n-way (internal/xdcapp/atp/index.html),
+  carried across intact because its layout decisions are measured ones and
+  rewriting them would rediscover each the expensive way.
+
+  PROVENANCE NOTE FOR READERS: comments below cite Go symbols (atp.Act,
+  atp.Create, atpPartyName) and issue numbers (#959, #1012, #1130). Those are
+  n-way's, not this repo's -- there is no Go here. They are kept because the
+  REASONING they carry is what makes the decisions re-derivable; only the
+  addresses are stale. Vilago's equivalents live in crates/vilago-board and
+  crates/vilago-core/src/task.rs.
+
+  The protocol this file speaks is unchanged:
+    harness -> card   {"type":"facts","rows":[...],"warn":"..."}
+    card -> harness   {"type":"act","id":"t4","action":"close","note":"..."}
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="webxdc.js"></script>
+<style>
+:root { --bg:#0B0F17; --surface:#131826; --line:#2C3447; --ink:#E8ECF5;
+  --ink-mute:#99A2B8; --orange:#D97757; --green:#3DA85A; --amber:#C99A35;
+  --danger:#E5694C; --violet:#8B7BD8; --radius:14px; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--ink); font:15px/1.45 ui-sans-serif,system-ui,sans-serif; padding:16px; }
+h1 { font-size:17px; }
+.sub { color:var(--ink-mute); font-size:13px; margin:2px 0 14px; }
+.row.focused { outline:2px solid var(--orange); outline-offset:2px; }
+/* THE STATE BAR (#959): 3px on the left edge, so state is found by
+   SCANNING rather than by reading a word in the corner. border-left rather
+   than a pseudo-element or an inner div -- it costs no extra box, it cannot
+   overlap the focus outline, and it survives the row being reflowed. The
+   padding drops by the bar's width so the text does not shift. */
+.row { background:var(--surface); border:1px solid var(--line); border-left:3px solid var(--line);
+  border-radius:var(--radius); padding:12px 14px 12px 11px; margin-bottom:10px; }
+.row.s-open { border-left-color:var(--amber); }
+.row.s-claimed { border-left-color:var(--orange); }
+.row.s-closed { border-left-color:var(--green); }
+.row.s-declined, .row.s-failed, .row.s-cancelled { border-left-color:var(--danger); }
+/* #1012. A STOPPED row is marked by the PATTERN of its edge, not by a sixth
+   colour: hatched instead of solid, which survives greyscale, colour-blind
+   vision and a dark phone in sunlight.
+   DELIBERATELY NOT RED, and it is the call @j8 said they would defend
+   hardest: a bounced row is RESTING, not on fire, and red would rank it above
+   a live row, which is backwards. The strict reason is arithmetic -- `open` is
+   already amber and `declined` is already red, so if `blocked` also shouts
+   then three of six states are alarms and none of them mean anything.
+   A BACKGROUND, not a pseudo-element, because the state bar above is a
+   border-left for three stated reasons (no extra box, cannot overlap the
+   focus outline, survives a reflow) and a hatch that gave those up would be
+   trading them for nothing. background-origin:border-box paints the gradient
+   into the transparent border-left, so the bar keeps its geometry exactly and
+   only its FILL changes. The row's background-color is untouched.
+   PATTERN FOR THE SCAN, WORD FOR THE MEANING: .stop below always renders the
+   word too, and the hatch never carries the fact alone. */
+.row.stopped { border-left-color:transparent;
+  background-image:repeating-linear-gradient(135deg, var(--ink-mute) 0 3px, transparent 3px 7px);
+  background-repeat:no-repeat; background-size:3px 100%;
+  background-position:left top; background-origin:border-box; }
+.stop { display:flex; align-items:baseline; gap:7px; margin-top:8px; font-size:12.5px;
+  border:1px solid var(--line); border-radius:8px; padding:6px 10px; color:var(--ink-mute);
+  line-height:1.4; overflow-wrap:anywhere; }
+.stop b { color:var(--ink); font-weight:700; font-size:10.5px; letter-spacing:.5px;
+  text-transform:uppercase; flex:0 0 auto; }
+/* CLAMPED like .note, and this was the only unclamped note slot on the card
+   for a moment. `why` is bounded only by MaxNoteBytes (750). MEASURED with a
+   maxed reason on a row that also carries a note and its controls: 617px,
+   2.0x the note+controls ratchet and 0.73 of an 844px screen for ONE row;
+   with this clamp, 372px. The ratchet's own comment already said what to do
+   -- "the next thing that adds height to a row has to take something out". */
+.stop span { flex:1; min-width:0;
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
+/* CLOSED ROWS STAY, at 62% (the design's number): "knowing a thing was done
+   is how you avoid redoing it" -- the board's whole job. Dimmed, not hidden,
+   and NOT applied to declined/failed, which are live information about work
+   that did not happen rather than history. */
+/* THE CONTENT, NOT THE ROW. opacity on .row composites
+   over its whole subtree, and a closed row addressed to (or posted by) the
+   reader renders a real `reopen` button -- MEASURED at 0.62. This file
+   already uses opacity to mean "you cannot press this" (.acts
+   button:disabled is .4), so 0.62 sat between live and disabled with nothing
+   to tell them apart, and the one control a closed row offers read as
+   unavailable. The exemption for declined/failed is the same argument: they
+   carry live information. So does a live act. */
+.row.s-closed > *:not(.acts) { opacity:.62; }
+/* The YOU chip: violet, so "addressed to me" is the same kind of scan as
+   state. Only ever on rows whose `to` is this reader. */
+/* margin-right:auto PINS IT TO THE VERB. `.top` is
+   flex with space-between, which was right for two children and centres the
+   middle one of three -- MEASURED, the chip sat 100-112px clear of the verb
+   and its position MOVED with the verb's length, so down a column it did not
+   line up with itself. A scan mark that is not in a fixed column is not a
+   scan mark, which is the entire argument for having a chip. */
+.chip { font-size:10px; font-weight:700; letter-spacing:.5px; border-radius:6px; padding:1px 6px;
+  margin-right:auto; background:var(--violet); color:#0B0F17; }
+/* Filter pills. They NARROW, they never hide: every count is computed over
+   the whole board, so a pill reading "Done 12" says twelve exist whichever
+   pill is active -- an empty filtered list that reads as an empty board is
+   the defect this rule exists for. */
+.pills { display:flex; gap:6px; flex-wrap:wrap; margin:0 0 12px; }
+.pills button { font:inherit; font-size:12px; padding:4px 10px; border-radius:999px;
+  background:transparent; border:1px solid var(--line); color:var(--ink-mute); }
+.pills button.on { background:var(--surface); border-color:var(--orange); color:var(--ink); }
+.pills button .n { opacity:.75; margin-left:4px; }
+.row .top { display:flex; justify-content:space-between; align-items:baseline; gap:8px; }
+.row .verb { color:var(--orange); font-weight:700; font-size:12px; text-transform:uppercase; letter-spacing:.4px; }
+.row .st { font-size:11px; border:1px solid var(--line); border-radius:8px; padding:1px 8px; white-space:nowrap; }
+.st.open, .st.claimed { color:var(--ink); }
+.st.closed { color:var(--green); border-color:var(--green); }
+.st.declined, .st.failed, .st.cancelled { color:var(--danger); border-color:var(--danger); }
+/* THE NOTE CLAMP, which the design has asked for since v2 and the card
+   never had: "clipped to three lines each" (v3), and v2 is explicit that
+   "clamping the notes to two lines gives back everything they spend" -- the
+   budget it set the per-row numbers against. Three, because v3 wins where
+   the two disagree.
+   MEASURED without it: a row with a note AND the controls its addressee can
+   reach is 260px, against the design's 185. The design's own remedy for a
+   row over its budget is this clamp, so the number was never meant to be
+   met by an unclamped row. */
+.row .note { font-size:13px; margin-top:6px; color:var(--ink-mute);
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
+.row .note .lbl { text-transform:uppercase; font-size:10px; letter-spacing:.4px; margin-right:6px; opacity:.7; }
+.row .ptr { font-size:14px; margin-top:6px; word-break:break-all; }
+.row .ptr a { color:var(--ink); }
+/* --ink-mute, not var(--muted,#888): --muted is defined nowhere in this
+     file, so this and .note above silently took the #888 fallback while
+     sitting inside .meta, which IS --ink-mute -- a different grey by
+     accident (#957 review, P3-2). */
+.row .stamp { color:var(--ink-mute); }
+/* #1010, and the whole reason it is one dim clause rather than a badge: the
+   resolved state rides ON the pointer, in the pointer's own grey, because it
+   is a fact ABOUT that string. In the top-right corner it would be a second
+   status chip competing with the row's own state for the same slot, and a
+   reader with two chips has to work out which is which. */
+.row .ptr .res { color:var(--ink-mute); font-size:12px; }
+/* THE OFFER. No amber, no icon, no border colour that means anything --
+   nobody did anything wrong. The board noticed something the holder had not,
+   and the register is a colleague mentioning it. That also keeps it cheap
+   when it is wrong: a PR can merge while a review row is legitimately open (a
+   follow-up pass, a revert in flight), and at warning volume that would be
+   infuriating five times a night.
+   overflow-wrap and the flex child's min-width:0 for #1087 item 1's reason:
+   this line interpolates the POINTER, which ValidPointer bounds at
+   MaxPointerBytes and does not break -- a 700-character URL with no break
+   opportunity would scroll the whole page sideways at phone width. */
+.row .settle { margin-top:8px; font-size:12.5px; color:var(--ink-mute); line-height:1.4;
+  display:flex; gap:8px; align-items:center; flex-wrap:wrap; overflow-wrap:anywhere; }
+/* TWO INDEPENDENT DEFENCES, which is what .ptr already has and this did not
+   The shape test failed ONCE in ~20 runs on a
+   clean tree, at 5210px against a 390px viewport -- and 5210 is exactly what
+   the same fixture measures with overflow-wrap removed, so the failing render
+   is one where that rule did not reach this flex child. Whether that is a
+   driver artefact or real Chromium intrinsic-sizing behaviour, a Delta Chat
+   viewer is Chromium too, so the answer is not to chase the driver: word-break
+   on the child makes the wrap hold by a second route. MEASURED: 390px with it. */
+.row .settle span { flex:1; min-width:0; word-break:break-all; }
+.row .settle button { width:auto; padding:5px 11px; font-size:12px; font-weight:700;
+  border-radius:8px; background:transparent; border:1px solid var(--line); color:var(--ink); }
+  .row .why { display:block; width:100%; box-sizing:border-box; margin-top:8px; padding:7px 9px;
+    font:inherit; font-size:13px; color:var(--ink); background:var(--bg); border:1px solid var(--line);
+    border-radius:6px; }
+  .row .why::placeholder { color:var(--ink-mute); }
+/* overflow-wrap:anywhere -- .ptr has word-break:break-all and .note has the
+   line-clamp's overflow:hidden, so both are defended against an unbroken
+   run of characters; .meta had neither, and metaLine() renders fromName/
+   toName straight from the Delta Chat roster's free-form, unclamped
+   DisplayName. MEASURED (#1087 item 1): an unbroken name past a few dozen
+   characters (the exact threshold is a pixel width wearing a character
+   count as a disguise -- it varies by GLYPH, not just by box) scrolls the
+   whole page sideways at phone width. Reachable through an unbounded,
+   unsanitised, unclamped remote-controlled field, not merely a
+   hypothetical: atpPartyName resolves hm.DisplayName -- a dc-core authname
+   with no length cap between the wire and the harness (#1097) -- BEFORE
+   ever falling back to an address, so a long display name reaches this
+   without needing an unusual one. (Superseded an earlier "low
+   reachability, addresses break on '-'/'.'" reading here -- that governs
+   only the fallback branch, used when no display name exists at all.) The
+   fix is one line and belongs beside the two siblings that already carry
+   it. */
+.row .meta { color:var(--ink-mute); font-size:12px; margin-top:6px; overflow-wrap:anywhere; }
+.acts { margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; }
+.acts button { width:auto; padding:5px 10px; font-size:12px; font-weight:600; border-radius:8px;
+  background:transparent; border:1px solid var(--line); color:var(--ink); }
+.acts button.primary { background:var(--orange); border-color:var(--orange); color:#fff; }
+.acts button:disabled { opacity:.4; }
+.empty { color:var(--ink-mute); font-size:14px; padding:24px 0; text-align:center; }
+.warn { color:var(--danger); font-size:13px; margin-bottom:10px; }
+footer { color:var(--ink-mute); font-size:11px; margin-top:12px; }
+</style>
+</head>
+<body>
+<h1>Tasks</h1>
+<div class="sub" id="sub">…</div>
+<div id="warnbox"></div>
+<div class="pills" id="pills"></div>
+<div id="list"><div class="empty">waiting for the harness…</div></div>
+<footer id="foot"></footer>
+<script>
+// The board is a VIEW. The harness owns the rows; every act is a status
+// update the harness validates. This file holds no state that matters —
+// it renders the last facts and sends acts back (#795: inbox/outbox are
+// views over one board, never queues).
+const ROWS = [];
+// How many FINISHED rows the board holds, where ROWS carries only the tail
+// of them (#1130). Without it every count on this card is a count of what
+// the card was SENT: a board with 197 finished rows showing 20 would say
+// "20 done", which is not a smaller truth but a different number -- and how
+// much work there is is the one question this card exists to answer.
+let FINISHED_TOTAL = 0;
+// What the person has typed into a row's why box, keyed by row id, kept
+// across every render and cleared only when a tap actually sends it. See
+// the note in render() for what it costs to hold this per-render instead.
+const TYPED = new Map();
+// The row id a deep link has already been honoured for. A hash stays in the
+// URL forever, so without this the widen below re-fires on every render and
+// the pills stop working.
+let HASH_PLACED = "";
+// SELF comes from webxdc's own per-instance identity, set ONCE, never from
+// a facts update. #833 review (P1-1): pushBoardFacts sends one
+// facts update PER ACCOUNT in the conversation, each stamped with that
+// account's own address, and webxdc status updates cross accounts
+// (CLAUDE.md, measured at #277 step 0) — so every copy of this app
+// receives N different `self` values and a `SELF = p.self || SELF` here
+// kept whichever arrived last, in map-iteration order. That is not
+// cosmetic: SELF gates whether any buttons render at all, and it is the
+// only actor identity stamped onto every act this app sends (see send()
+// below) — the value the poster-only guards (cancel, reopen, reassign)
+// check on the harness side. window.webxdc.selfAddr is per-instance and
+// cannot be clobbered by another account's broadcast, unlike a payload
+// field every account's copy receives.
+const SELF = (window.webxdc && window.webxdc.selfAddr) || "";
+
+// **Is this row yours?** `to`/`from` are TOKENS -- a human's id, an agent's
+// serial -- and are what an act carries back, because that is what the harness
+// resolves. Our own identity is an email address, so comparing the two never
+// matched: a row addressed to a person did not appear under "Yours" and, worse,
+// drew NO action buttons at all, because the card refuses to draw them for a
+// row that is not yours. From v2 the facts carry `toAddr` and `fromAddr`.
+function isTo(r) { return !!SELF && r.toAddr === SELF; }
+function isFrom(r) { return !!SELF && r.fromAddr === SELF; }
+
+// MY_V is the payload shape this asset speaks. It must equal the harness's
+// vilago_board::ASSET_VERSION in the same build -- the drift test pins the
+// pair, because a bump that moves one and not the other makes every fresh card
+// report a mismatch against itself.
+//
+// A .xdc is an ATTACHMENT: these bytes are frozen in the message that carried
+// them, and no redeploy replaces them. So after a shape change this card is an
+// old asset still sitting in the chat, being sent facts it cannot render. It
+// says so ONCE, freezes, and shows why; the harness ships a replacement
+// (n-way #817).
+const MY_V = 4;
+let OUTDATED = false;
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+// THE FILTERS (#959). `all` is the default and the only one that can show
+// a row in any state -- the pills NARROW the list and never change a count.
+//
+// `waiting` is the owner's ruling on the design's open question. @j8 built
+// the ownership reading ("You sent" = everything you posted) and flagged
+// that the poster's real question is plausibly a STALENESS one. It is: the
+// wake table already interrupts a poster on close, decline and fail, so an
+// ownership filter mostly re-shows what they were told, while nothing
+// anywhere tells them a row they handed over is simply sitting -- which is
+// #1010, filed on rows open for hours after the work had merged.
+//
+// "not yet closed" rather than "still unclaimed", which is where this
+// departs from the design's parenthetical: claim wakes NOBODY, so a
+// claimed-but-stalled row is equally invisible to its poster, and an
+// unclaimed-only pill would drop a row the moment somebody picked it up --
+// reading as resolved when it is not. It also makes this pill mean exactly
+// what task_list's `scope=posted` means ("tasks you assigned, not yet
+// closed"), so one word does not name two populations across the board's
+// two surfaces -- the #984 defect.
+//
+// **Live and Done split the board by SETTLED, not by LIVE** (#1079's lesson,
+// ported). `failed` (right person, the world resisted) and `declined` (wrong
+// person) are the rows most likely to need a person -- the harness's
+// `State::needs_somebody` counts them for exactly that -- and with Live meaning
+// open-or-claimed and Done meaning closed, a failed row showed under All and
+// Waiting only: MEASURED on the live board, invisible under three of five
+// pills. A cancelled row showed under All alone. `LIVE` itself stays
+// open-or-claimed: it is also the census predicate matched against the
+// harness's `finishedTotal` below, and Yours is still what an addressee owes.
+const FILTERS = {
+  all: () => true,
+  yours: (r) => isTo(r) && LIVE.has(r.state),
+  waiting: (r) => isFrom(r) && !SETTLED.has(r.state),
+  live: (r) => !SETTLED.has(r.state),
+  done: (r) => SETTLED.has(r.state),
+};
+const LIVE = new Set(["open", "claimed"]);
+const SETTLED = new Set(["closed", "cancelled"]);
+let FILTER = "all";
+
+function render() {
+  const mine = ROWS.filter(FILTERS.yours);
+  // THE DUPLICATE-WORK NUMBER, said out loud (#959). "somebody else is
+  // already on this" is the question the whole board exists to answer, and
+  // it was the one number the subline never gave -- #1007 measured four of
+  // six non-close outcomes being duplicate or already-done work.
+  const byOthers = ROWS.filter(r => r.state === "claimed" && !isTo(r)).length;
+  const live = ROWS.filter(FILTERS.live).length;
+  const parts = [mine.length + " on you", live + " live"];
+  if (byOthers) parts.push(byOthers + " claimed by someone else");
+  document.getElementById("sub").textContent = parts.join(" · ");
+  renderPills();
+  document.getElementById("foot").textContent =
+    "the harness owns this board — every row is validated before it lands";
+  const list = document.getElementById("list");
+  if (!ROWS.length) { list.innerHTML = '<div class="empty">No tasks yet.</div>'; return; }
+  const shown = ROWS.filter(FILTERS[FILTER] || FILTERS.all);
+  if (!shown.length) {
+    // AN EMPTY FILTER IS NOT AN EMPTY BOARD, and saying so is the whole
+    // point of the counts staying truthful. The first reading of a blank
+    // list is "nothing here", which on this board means "nobody is on
+    // this" -- the one answer #1007 says must never be wrong.
+    // The trimmed history is said HERE too (#1156 review, P3): this
+    // branch returns before the note below is ever built, so the one view
+    // most likely to be asking "where is the rest of it" was the one view
+    // that never answered.
+    let also = "";
+    if (FINISHED_TOTAL > ROWS.filter((r) => !LIVE.has(r.state)).length) {
+      also = ' ' + FINISHED_TOTAL + ' finished in all, most of them outside this card.';
+    }
+    list.innerHTML = '<div class="empty">No rows match this filter. The board still has ' +
+      ROWS.length + '.' + also + ' Tap <b>All</b>.</div>';
+    return;
+  }
+  let html = "";
+  // SAID WHERE THE HISTORY WOULD HAVE BEEN (#1130). A card that quietly
+  // shows twenty of two hundred finished rows is a board going thin with
+  // nothing said -- the same failure the byte trim's log line exists for,
+  // except a log line is not where the person is looking.
+  // THE SAME PREDICATE THE HARNESS COUNTS WITH (#1156 review, P1-2).
+  // FILTERS.done is a FILTER -- "show me closed rows" -- and finishedTotal is
+  // a CENSUS of terminal rows, of which the board has four states: closed,
+  // declined, failed, cancelled. Deriving the shown count from the filter
+  // measured one of the four against a total of all four, which MEASURED
+  // three different wrong numbers, the worst of them on a board where
+  // NOTHING was trimmed: three closed rows and one cancelled read as
+  // "showing the newest 3 of 6 finished" with all six on screen.
+  const shownDone = ROWS.filter((r) => !LIVE.has(r.state)).length;
+  const hiddenDone = FINISHED_TOTAL - shownDone;
+  let tailNote = "";
+  if (hiddenDone > 0 && (FILTER === "done" || FILTER === "all")) {
+    tailNote = '<div class="empty">Showing the newest ' + shownDone + ' of ' + FINISHED_TOTAL +
+      ' finished. The board keeps the rest — this card carries recent history.</div>';
+  }
+  for (const r of shown) {
+    // id="row-<id>" is what an info message's href lands on (#899). The
+    // harness mints row ids, so this is not author-supplied — esc() anyway,
+    // because the next id scheme is not this function's to assume.
+    // The YOU chip sits with the verb, not with the state: it answers "is
+    // this mine", which is a different question from "how far along is it",
+    // and putting both in the same corner made neither scannable.
+    const you = isTo(r) ? '<span class="chip">YOU</span>' : "";
+    // A stopped row is a LIVE row that cannot move, so the mark is only ever
+    // on one -- a finished row's blocker is history and marking it would
+    // claim the work is still waiting on something.
+    const stopped = isStopped(r) ? " stopped" : "";
+    // THE CLAUSE AND THE OFFER ARE ALTERNATIVES, not a pair, and this is a
+    // third departure from the design. Measured in a real browser: a
+    // settled live row rendered `#1003 · merged 7h ago` on the pointer AND
+    // "This looks finished — #1003 merged 7h ago." five lines below it. The
+    // design says a live row "turns the fact into the one action it implies",
+    // which is a replacement; rendering both says one thing twice and makes
+    // the offer read as a restatement rather than as news. Computed once here
+    // rather than by calling settleHtml twice.
+    const offer = settleHtml(r);
+    html += '<div class="row s-' + esc(r.state) + stopped + '" id="row-' + esc(r.id) + '"><div class="top">' +
+      '<span class="verb">' + esc(r.verb) + '</span>' + you +
+      '<span class="st ' + esc(r.state) + '">' + esc(r.state) + '</span></div>' +
+      '<div class="ptr">' + linkify(r.pointer) + (offer ? "" : resolvedHtml(r)) + '</div>' +
+      '<div class="meta">' + metaLine(r) + stampHtml(r) + '</div>' +
+      stopHtml(r) +
+      noteHtml(r) +
+      offer +
+      actsHtml(r) + '</div>';
+  }
+  // The boxes carry USER-ENTERED state, which nothing in this card did
+  // before, and render() replaces the whole list on every facts update --
+  // another member's act, a task_list shipping the board, or the refusal
+  // telling you to shorten the very text it would wipe. Measured: a reason
+  // typed and then overtaken by one facts update came back empty, and the
+  // next tap sent note:"" -- indistinguishable from choosing not to write
+  // one.
+  //
+  // HELD PER ROW, not per render. The first
+  // cut read the boxes out of the CURRENT DOM and restored into the new
+  // markup, which works only while every row is always rendered. Filters
+  // broke both halves: a hidden row has no box to read from, and the
+  // empty-filter branch returns before the capture runs at all. MEASURED --
+  // type a reason, tap a pill, tap back, and the box is empty; tap `close`
+  // and the row closes with note:"" and no error anywhere, because close is
+  // the one note-carrying act nothing requires. That is the silence #981
+  // was fixed to remove, arriving through the feature this PR adds.
+  //
+  // TYPED is module-scope, and it is filled from BOTH directions: swept out
+  // of the live boxes here, and written on `oninput` below. The sweep is
+  // what makes it independent of the event ever firing -- a value set by
+  // anything other than a keystroke still survives -- and the oninput is
+  // what catches a row the next render is about to hide. Either alone has a
+  // hole; the pair has none.
+  for (const el of list.querySelectorAll(".why")) if (el.value) TYPED.set(el.dataset.for, el.value);
+  list.innerHTML = html + tailNote;
+  for (const el of list.querySelectorAll(".why")) {
+    const v = TYPED.get(el.dataset.for);
+    if (v) el.value = v;
+    el.oninput = () => TYPED.set(el.dataset.for, el.value);
+  }
+  for (const b of list.querySelectorAll("[data-act]"))
+    b.onclick = () => {
+      // Read at TAP time, not at render: the box is filled after the row is
+      // drawn, so a value captured in this closure would always be "".
+      // Matched by walking .why rather than by a selector built from the row
+      // id -- the id is harness-minted today, and a selector is the wrong
+      // place to rely on that.
+      let box = null;
+      for (const el of list.querySelectorAll(".why")) if (el.dataset.for === b.dataset.id) box = el;
+      const p = actPayload(b.dataset.id, b.dataset.act, b.dataset.to, box);
+      // SAID HERE, before the send, which is strictly better than the
+      // refusal after -- the same argument the why box's own wording rests
+      // on. Row.Act refuses this too, but its message is written for a model
+      // calling task_act.
+      if (p.action === "hold" && !p.note) {
+        warn("Say what this row is waiting on — a hold with no reason tells the board nothing.");
+        return;
+      }
+      if (noteTooLong(p.note)) {
+        // Said HERE, where the text still exists. The harness refuses this
+        // too, but its message is written for a model calling task_act
+        // ("name its path in the pointer"), which a person tapping a card
+        // cannot act on.
+        warn("That reason is too long to fit on the board — shorten it and tap again.");
+        return;
+      }
+      // Cleared on a SUCCESSFUL tap, not just a refused one (#981 review,
+      // Elena, nit): the box belongs to the ROW, and a row can offer claim
+      // beside decline. Typing a reason then tapping claim must not leave
+      // that text sitting in the box for the render() carry-over (above) to
+      // restore into whatever note act the row offers next -- close,
+      // decline or fail, none of which is what the words were written for.
+      // BOTH the box and the store: the
+      // store now survives renders, so clearing only the DOM would leave
+      // the text to be restored on the next one.
+      TYPED.delete(b.dataset.id);
+      if (box) box.value = "";
+      send(p);
+    };
+  focusHashRow();
+}
+
+// An info message's href is index.html#row-<id> (#899), and the rows do not
+// exist at load — they arrive with the first facts update. So the hash is
+// re-honoured after every render rather than once on DOMContentLoaded, which
+// would run against an empty list and silently do nothing.
+// The pills, with counts over the WHOLE board -- never over the filtered
+// set. A count that moved with the filter would make "Done 12" read as
+// "12 of the ones you can see", which is the same lie as an empty filtered
+// list reading as an empty board.
+function renderPills() {
+  const box = document.getElementById("pills");
+  if (!box) return;
+  const order = [["all", "All"], ["yours", "Yours"], ["waiting", "Waiting"],
+                 ["live", "Live"], ["done", "Done"]];
+  let h = "";
+  for (const [key, label] of order) {
+    // EVERY PILL COUNTS WHAT IT LISTS. An earlier cut put FINISHED_TOTAL on
+    // the Done pill so it would count the board -- and Done filters on
+    // `closed` alone while the total counts four terminal states, so the
+    // pill advertised 197 and tapping it listed 3 (#1156 review,
+    // P1-2). A pill whose number and whose list disagree is worse than a
+    // pill that only counts the view; the note under the list is where the
+    // board's own total is said.
+    const n = ROWS.filter(FILTERS[key]).length;
+    h += '<button data-filter="' + key + '" class="' + (FILTER === key ? "on" : "") + '">' +
+      label + '<span class="n">' + n + "</span></button>";
+  }
+  box.innerHTML = h;
+  if (!box.querySelectorAll) return;
+  for (const b of box.querySelectorAll("[data-filter]")) {
+    b.onclick = () => { FILTER = b.dataset.filter; render(); };
+  }
+}
+
+// **A second deep link into a card that is already open.** Without this the
+// hash changes and nothing happens: `focusHashRow` runs at the end of a
+// render, and a card nobody has touched does not re-render on its own. The
+// harness sends one info message per row move now, so the second one landing
+// on an open card is the ordinary case rather than the exotic one.
+if (typeof addEventListener === "function") {
+  addEventListener("hashchange", () => {
+    if (typeof render === "function") render();
+  });
+}
+
+function focusHashRow() {
+  // Every global here is guarded, and that is not defensiveness for its own
+  // sake: the asset's render walk runs under node with a stub DOM and no
+  // `location` at all, so an unguarded read throws inside render() and takes
+  // the whole board down — rows and all — to place a scroll nobody asked for.
+  // A deep link is a nicety; rendering the board is the feature.
+  if (typeof location === "undefined") return;
+  const id = (location.hash || "").replace(/^#/, "");
+  if (!id) return;
+  // ONCE PER HASH. location.hash is never consumed -- an #899 info
+  // message's href leaves #row-<id> in the URL for the life of the card --
+  // and this function runs at the end of EVERY render, so without this the
+  // scroll and the `focused` outline re-fire on every facts update, yanking
+  // the view back to one row while somebody is reading another.
+  //
+  // THE FILTER IS WIDENED, and the branch is now reachable -- which is what
+  // the previous version of this comment asked for before it came back.
+  //
+  // The first cut widened on every render, and that was measurably wrong: it
+  // undid the reader's filter on every pill tap. The repair was to widen ONCE,
+  // and at that point nothing could fire it -- the hash arrived at page load,
+  // so HASH_PLACED was already set while the filter was still All, and there
+  // was no hashchange listener. A branch nothing can reach is worse than no
+  // branch, because it reads as protection that is not there.
+  //
+  // The harness now sends one info message per row move, each with an
+  // `href` of `#row-<id>`, so a reader with an open card and a filter on
+  // Yours can be pointed at a row that filter hides. Widening once, on a hash
+  // we have not placed yet, is exactly the case. Tested:
+  // `a_deep_link_widens_a_filter_that_would_hide_the_row`.
+  if (id === HASH_PLACED) return;
+  HASH_PLACED = id;
+  const el = document.getElementById(id);
+  if (!el) {
+    // The row is real but the filter is hiding it. Widen and re-render; the
+    // re-render calls back here, and HASH_PLACED is already set so it cannot
+    // loop.
+    if (ROWS.some((r) => "row-" + r.id === id) && FILTER !== "all") {
+      FILTER = "all";
+      render();
+    }
+    return;
+  }
+  if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+  if (el.classList) el.classList.add("focused");
+}
+
+// The pointer is the checkable half (#795) — rendered as a link when it
+// is one, escaped always. It is UNTRUSTED INPUT: escaped above, never
+// interpolated raw.
+function linkify(p) {
+  const e = esc(p);
+  if (/^https?:\/\//.test(p)) return '<a href="' + e + '" target="_blank" rel="noopener">' + e + "</a>";
+  return e;
+}
+
+// Acts are offered from what the HARNESS says is legal — the row's legal
+// list rides the facts, so a stale view offers stale buttons and the
+// harness refuses them with the reason. The button list is not this
+// file's opinion.
+//
+// EXCEPT reassign (#833 review, P1-2): actsHtml emitted no
+// data-to, the click handler always read `b.dataset.to || null`, and
+// `atp.Act`'s EventReassign arm refuses an empty addressee — so every tap
+// produced a warn, forever, and the tooltip's "the harness will ask who"
+// described a picker that does not exist anywhere in this file or the
+// harness. Filtered out here rather than shipped as a button whose only
+// outcome is a refusal; reassign stays tool-only until this app has an
+// addressee picker to give it a real `to`.
+// The board is newest-first (#957), and this is the evidence for it: an
+// order the reader cannot verify is one they have to take on trust. So the
+// sort and the stamp ship together -- a board that reorders itself with no
+// visible reason reads as arbitrary.
+//
+// SECONDS -- and check that rather than trust this line (#957 review,
+// P3-6, which asked for a citation anyone can re-derive): atp.Create
+// and atp.Act are the only producers of CreatedAt and Event.At, and both
+// use now.Unix(). Multiplying lands in the year 56000 and dividing lands in
+// 1970, and neither errors -- the row just carries a stamp nobody can make
+// sense of.
+function relStamp(sec, nowSec) {
+  if (!sec) return "";
+  const d = Math.max(0, nowSec - sec);
+  if (d < 60) return "just now";
+  if (d < 3600) return Math.floor(d / 60) + "m";
+  if (d < 86400) return Math.floor(d / 3600) + "h";
+  if (d < 172800) return "yesterday";
+  return Math.floor(d / 86400) + "d";
+}
+// isMarker reports whether r is a self-assignment: no handoff happened,
+// so the who-line must not read as one (#1007 design review, j8 the
+// Designer, found while reading j6's own reports on the tool
+// side: "from X · to Y" with the same address on both sides reads as a
+// handoff to nowhere -- j4 - Elena → j4 - Elena -- which is worse than
+// no line at all). Matches on the ADDRESS, not the display name: two
+// different agents can share a display string in theory, but From/To are
+// the harness's own stamped addresses, never a name a person typed.
+function isMarker(r) {
+  return !!r.from && r.from === r.to;
+}
+
+// metaLine is the who-line: a real handoff still reads as one ("from X ·
+// to Y"), and a marker row states what happened instead of describing a
+// handoff that did not ("X took this — nobody assigned it") -- the exact
+// two sentences #1007's review asked for.
+function metaLine(r) {
+  if (isMarker(r)) return esc(r.fromName || r.from) + " took this — nobody assigned it";
+  return "from " + esc(r.fromName || r.from) + " · to " + esc(r.toName || r.to);
+}
+
+function stampHtml(r) {
+  const t = relStamp(r.updatedAt, Math.floor(Date.now() / 1000));
+  return t ? ' · <span class="stamp">' + esc(t) + "</span>" : "";
+}
+
+// The ask and the outcome (#826 section 4). ESCAPED, like the pointer above
+// and for the same reason: this is prose an agent wrote, so it is untrusted
+// input to a renderer, never markup.
+//
+// Labelled rather than bare. A row can carry both -- the briefing it was
+// created with AND what came back -- and two unlabelled paragraphs in one
+// card read as a single thought by two people.
+function noteHtml(r) {
+  let h = "";
+  // "asked" implies a second party; a marker row has none, so its create
+  // note is "wrote" instead (#1007 design review, j8 the Designer) --
+  // the note-above-the-row changes verb with the who-line above it.
+  if (r.ask) h += '<div class="note"><span class="lbl">' + (isMarker(r) ? "wrote" : "asked") + "</span>" + esc(r.ask) + "</div>";
+  // #1008: what the holder said when they TOOK it, between the ask and the
+  // outcome because that is where it happened. Its own label -- "taking" --
+  // so it can never read as a result: a claim announces intent, and showing
+  // it as an outcome would report work as finished that has only started.
+  if (r.holding) h += '<div class="note"><span class="lbl">taking</span>' + esc(r.holding) + "</div>";
+  if (r.outcome) h += '<div class="note"><span class="lbl">back</span>' + esc(r.outcome) + "</div>";
+  return h;
+}
+
+// isStopped is the ONE predicate three call sites ask -- the row's class, the
+// block below, and rowMayAct's resume gate. The first cut wrote three by hand
+// and they disagreed, in the direction the design forbids. MEASURED against
+// the built asset:
+//
+//   {kind:"", why:"waiting on #901"}  ->  hatched, NO word, reason dropped
+//   {kind:"held", why:""}             ->  "HELD" with nothing after it
+//
+// The first breaks the CSS rule stated three inches up ("the hatch never
+// carries the fact alone"); the second IS the one-word label the whole field
+// exists to replace. The cause was guarding the field that cannot be empty
+// (kind is a harness constant) while ignoring the one that can -- `why` comes
+// from a person's note, and a row restored from disk is installed verbatim
+// with no validation.
+//
+// atp.Row.Stopped holds the same invariant on the Go side, so this is a mirror
+// rather than a second opinion.
+function isStopped(r) {
+  return !!(r.stopped && r.stopped.kind && r.stopped.why && LIVE.has(r.state));
+}
+
+// #1012: what the row is waiting on, in the words of whoever stopped it.
+//
+// Two words rather than a new scale -- `bounced` came back and cannot proceed,
+// `held` is waiting on something owed -- and severity INSIDE bounced reuses the
+// review vocabulary the room already has (break / hurt / nit), carried in the
+// reason rather than in a third set of names. @j8's argument against inventing
+// one is the #762 section 0 mistake: a second set of names for one idea was a
+// worse defect than a weak name, because everything downstream keys off the
+// strings.
+//
+// The KIND IS PRINTED, never switched on. That is what lets `bounced` arrive
+// with no change to this file at all: #1012's measurement is that the
+// distinction lives in the `bounced: break` LABEL on the pointer's pull
+// request, so the harness will read it rather than ask an agent to re-type
+// what GitHub already knows.
+//
+// ONLY ON A LIVE ROW, matching the class above. Escaped like every other
+// author-supplied string on this card.
+function stopHtml(r) {
+  if (!isStopped(r)) return "";
+  return '<div class="stop"><b>' + esc(r.stopped.kind) + "</b><span>" +
+    esc(r.stopped.why) + "</span></div>";
+}
+
+// sinceStamp is relStamp as a PHRASE. "merged 7h ago" reads; "merged 7h"
+// does not say ago what. The two exceptions are the whole reason this is one
+// function rather than a " ago" at each call site -- "just now ago" and
+// "yesterday ago" both shipped once in the design's own draft, because four
+// places each remembered the suffix and one forgot the exception.
+function sinceStamp(sec) {
+  const t = relStamp(sec, Math.floor(Date.now() / 1000));
+  return (!t || t === "just now" || t === "yesterday") ? t : t + " ago";
+}
+
+// #1010: what the harness knows about the artifact the pointer names.
+//
+// ON THE POINTER, in the pointer's own grey, on EVERY row that has one --
+// including the live ones the offer below also serves. A finished row gets
+// provenance and nothing more; a live row whose PR is still open gets "#1003 ·
+// open 2h ago", which is a fact worth having and is emphatically not a prompt.
+//
+// A row with no resolution renders NOTHING -- the third state. It is the
+// UNCOMMON one, and this comment used to claim the reverse: MEASURED on the
+// live board, 149 of 153 distinct pointers name a GitHub artifact, so the
+// clause lands on very nearly every row. The rule survives the correction and
+// the argument for it does not -- a "could not check" clause is noise wherever
+// it appears, not because it would appear often.
+function resolvedHtml(r) {
+  if (!r.resolved || !r.resolved.state) return "";
+  const when = sinceStamp(r.resolved.at);
+  if (!when) return ' <span class="res">· ' + esc(r.resolved.state) + "</span>";
+  // THE PARTICIPLE HAS TO NAME THE EVENT THE STAMP BELONGS TO. "merged 7h
+  // ago" reads correctly because the timestamp IS the merge. "open 2h ago"
+  // does not: an unsettled artifact's stamp is GitHub's updated_at, and an
+  // English reader takes it as when the thing was opened -- a different and
+  // usually much older moment.
+  const phrase = r.resolved.settled
+    ? esc(r.resolved.state) + " " + esc(when)
+    : esc(r.resolved.state) + ", last active " + esc(when);
+  return ' <span class="res">· ' + phrase + "</span>";
+}
+
+// THE OFFER (#1010). On a live row the same fact is the strongest evidence
+// the board holds that the row is stale -- j3 held two rows seven and eight
+// hours after merging both PRs, and a read_app sweep found them, not him -- so
+// the row turns it into the one action it implies rather than displaying it.
+//
+// SUGGEST, NEVER AUTO-CLOSE. A merged PR does not mean the review happened: it
+// may have been merged by somebody else, or merged over an unaddressed
+// finding. The row belongs to its assignee and only they can say the work is
+// done; the board's job is to stop them being the last to know.
+//
+// FOUR GATES, and the last two are this file's own addition to the design.
+// @j8's mock offers the button on any live settled row; the shipped card
+// learned in #1078 that a button the harness will refuse on tap is worse than
+// no button, and `close` carries exactly such a guard -- an OPEN row is closed
+// by its addressee. Offering "Close it" to a reader Row.Act will refuse would
+// be a refusal wearing a button, delivered as an accusation that they are
+// sitting on stale work. So the offer asks the same two questions actsHtml
+// asks: is this act legal from here, and may THIS reader take it.
+function settleHtml(r) {
+  // `state` as well as `settled`, which resolvedHtml already guarded and this
+  // did not: the two read the same field and
+  // disagreeing about it renders "This looks finished — #1003 ." Unreachable
+  // from ptrstate.Parse today; one word rather than two functions with two
+  // opinions.
+  if (!r.resolved || !r.resolved.settled || !r.resolved.state) return "";
+  if (!LIVE.has(r.state)) return "";              // a finished row has nothing to offer
+  // A FORWARD GUARD WITH NO REACHABLE CASE TODAY, said so that the next
+  // reader does not hunt for the fixture that exercises it: atp's
+  // transition table gives BOTH live states `close`, so
+  // `LIVE.has(state)` already implies this, and FactsWithin drops whole rows
+  // rather than fields so `legal` cannot arrive empty either. It is kept
+  // because actorMayAct's own comment anticipates that table changing, and
+  // the gate that becomes load-bearing then should not have to be invented
+  // then. The half that does work today is actorMayAct, below.
+  if (!(r.legal || []).includes("close")) return "";
+  if (!actorMayAct(r, "close", SELF)) return "";
+  if (!isFrom(r) && !isTo(r)) return "";
+  const when = sinceStamp(r.resolved.at);
+  return '<div class="settle"><span>This looks finished — ' + esc(r.pointer) + " " +
+    esc(r.resolved.state) + (when ? " " + esc(when) : "") + '.</span>' +
+    '<button data-act="close" data-id="' + esc(r.id) + '">Close it</button></div>';
+}
+
+// WHY, in the person's own words (#980). Offered for the acts where a
+// reason is the point and withheld where it is not: claim needs none -- the
+// board's own stamp already says who took it and when, which is the argument
+// that withdrew the note thread (#960).
+//
+// Optional, deliberately. A required box turns one tap into a form, and
+// these are acts a person reaches for when they are already declining to do
+// something.
+// These are EVENT KINDS, which is what LegalActs returns and what the
+// buttons carry -- not states. "failed" is the state; "fail" is the act, and
+// the first cut of this list said the former. The cost was exact: a person
+// typed why the work resisted, tapped fail, and their words were dropped
+// with no error, no warn and no log -- the silence noteReaches' own doc
+// forbids, shipped inside the change that exists to remove it. There is a
+// test binding this list to the Go constants for that reason; a
+// one-character drift here is invisible at every other layer.
+// hold joined this list with #1012, and it is the one act here whose note is
+// not optional at EITHER door -- Row.Act refuses a noteless hold outright,
+// unlike decline and fail, because a hold with no reason renders HELD with
+// nothing after it, which is the one-word label the field exists to avoid.
+const NOTE_ACTS = ["decline", "close", "cancel", "fail", "hold"];
+// CLAIM IS DELIBERATELY ABSENT, and #1008 is where that became a decision
+// rather than an inheritance. That issue lets a claim CARRY a note, and this
+// card RENDERS one ("taking", above) -- but it does not collect one, because
+// a row has ONE why box shared by every act it offers, and the walk already
+// pins what that costs: tapping claim must not send text a person typed
+// meaning to decline. Adding claim here made exactly that happen, and the
+// existing assertion caught it.
+//
+// Collecting a claim note properly needs a second box, which is a design
+// question about a row that offers both acts, not a line in this list. The
+// evidence in #1008 is all agents (30 claims, 0 notes, because the TOOL
+// refused them); the human side of notes is #954's.
+
+// MaxNoteBytes, in the harness's unit. maxlength= would count UTF-16 units,
+// so 750 CJK characters pass a maxlength of 750 and are 2250 BYTES to the
+// harness -- a routine outcome for a non-Latin-script writer, refused with a
+// number they cannot count. Checked here in bytes instead, and said before
+// the send rather than after.
+//
+// MUST EQUAL atp.MaxNoteBytes, and until #1008 nothing said so: the two are
+// separate literals in two languages, and moving one alone leaves the card
+// refusing a note the harness would have taken (or, worse the other way,
+// sending one it will not). NOTE_ACTS three lines up has had a binding test
+// since the day a one-character drift there dropped a person's words
+// silently; this number had none. It does now --
+// TestTheAssetsNoteCapMatchesTheHarnesss.
+const NOTE_MAX_BYTES = 750;
+function noteTooLong(note) {
+  return new TextEncoder().encode(note).length > NOTE_MAX_BYTES;
+}
+
+// actorMayAct mirrors Row.Act's ACTOR guards (internal/atp/atp.go) -- the
+// half of the state machine LegalActs cannot see, because LegalActs
+// answers "what does the STATE allow" (transitions[r.State], no actor
+// anywhere in it) and Act separately refuses four of those five non-claim
+// kinds to the wrong party. #1078: a card built from `legal` alone offers
+// a button Act will refuse on tap -- the issue named one cell (a closed
+// row's ADDRESSEE offered Reopen), and the room's own audit
+// (issues/1078, two reviews, reconciled) found six more: open+addressee
+// offered cancel, claimed+addressee offered cancel, closed+poster and
+// declined+poster+addressee and failed+poster+addressee offered reopen
+// wrongly filtered, and failed+poster offered claim.
+//
+// WRITTEN AS Act's SWITCH IS WRITTEN, not as its comments wish it were:
+// a claimed row's close has no actor gate in Act today (only OPEN's close
+// is addressee-gated), so this does not add one either -- the button has
+// to match what a tap actually does, which is the entire defect #1078
+// is about. If Act's claimed-close ever grows a holder-only gate, this
+// needs the matching case, and the binding test below will go red the
+// day the two disagree.
+// rowMayAct is actorMayAct's sibling for the guards that depend on the ROW's
+// own data rather than on who is looking (#1012). LegalActs answers "what does
+// the STATE allow", actorMayAct answers "may THIS reader", and resume needs a
+// third question: Row.Act refuses it on a row that is not stopped, so offering
+// it there is a button whose only outcome is a refusal -- #1078's finding,
+// answered when the act was invented rather than discovered afterwards.
+//
+// hold is deliberately NOT gated here: a second hold replaces the first, which
+// is the ordinary case when what a row waits on changes.
+function rowMayAct(r, act) {
+  if (act === "resume") return isStopped(r);
+  return true;
+}
+
+// `self` is an ADDRESS; the row's `to`/`from` are tokens. Compare like with
+// like -- see isTo/isFrom. Every gate below was silently false for a person,
+// which is why a row addressed to one offered them nothing to tap.
+function actorMayAct(r, act, self) {
+  const toSelf = !!self && r.toAddr === self;
+  const fromSelf = !!self && r.fromAddr === self;
+  switch (act) {
+    case "claim":
+      // A failed row is retried only by the agent that failed it (r.to);
+      // every other state's claim has no actor gate.
+      return r.state !== "failed" || toSelf;
+    case "close":
+      // An OPEN row is closed by its addressee -- the decision IS the
+      // close (#828's intro-approval path).
+      return r.state !== "open" || toSelf;
+    case "cancel":
+    case "reopen":
+      // Poster-only, both of them, and for the same reason: withdrawing
+      // or reopening a row is the POSTER changing their own mind, not a
+      // decision that belongs to whoever it is addressed to.
+      return fromSelf;
+    case "hold":
+    case "resume":
+      // #1146 review, Elena BREAK: addressee-only, both of them, mirroring
+      // Row.Act -- a hold is the party doing the work stating a blocker to
+      // the poster who is waiting on it ("a hold wakes the poster"), and a
+      // resume is that same party stating the blocker cleared. Neither is
+      // an offer to pick up or answer the row (which is why claim/decline/
+      // fail stay open to anyone), so the addressee-only gate matches
+      // close on an open row rather than the no-gate default below.
+      return toSelf;
+    default:
+      // decline, fail: no actor gate in Act. reassign is filtered out of
+      // the card entirely below -- Act's own dual gate for it (poster, or
+      // a claimed row's current holder) needs a case here if that ever
+      // changes.
+      return true;
+  }
+}
+
+function actsHtml(r) {
+  const legal = (r.legal || []).filter((a) => a !== "reassign")
+    .filter((a) => rowMayAct(r, a))
+    .filter((a) => actorMayAct(r, a, SELF));
+  if (!legal.length) return "";
+  const mine = isFrom(r) || isTo(r);
+  if (!mine) return "";
+  let html = "";
+  const noteActs = legal.filter((a) => NOTE_ACTS.includes(a));
+  if (noteActs.length) {
+    // TWO different lists, not one. NOTE_ACTS says which acts the box is
+    // OFFERED for; NOTE_REQUIRED (atp.NoteRequired's own three since #1012 --
+    // decline, fail and hold, NOT close and NOT cancel; see that function's
+    // doc for why) says
+    // which of THOSE the wording may call required. The first cut
+    // conflated them: it hardcoded "required to decline or fail" for
+    // every row the box appeared on at all, which happened to be right
+    // for the ADDRESSEE's row (open/claimed always offer decline, and the
+    // "optional" branch that would have caught fail-only or close-only
+    // rows was unreachable there) and wrong for two others (#1080 review,
+    // P2): a POSTER'S OWN open row has `legal: ["cancel"]` alone --
+    // cancel is in NOTE_ACTS, so the box renders, and the box told the one
+    // person who can only cancel that it was required "to decline or
+    // fail", neither of which they can do. A close-only row has the same
+    // defect the other direction. MEASURED: reverting the requirement
+    // wording to a hardcoded "(optional)" for every row left the suite
+    // green, which is #1008's own regression shape one level up --
+    // whichever direction is wrong, nothing here catches it without a
+    // fixture where NOTE_ACTS and the required subset actually differ.
+    const required = legal.filter((a) => a === "decline" || a === "fail" || a === "hold");
+    const label = required.length ? "required to " + required.join(" or ") : "optional";
+    html += '<input class="why" data-for="' + esc(r.id) + '" ' +
+      'placeholder="why? (' + label + ')">';
+  }
+  html += '<div class="acts">';
+  for (const a of legal) {
+    const primary = a === "claim" || a === "close";
+    html += '<button data-act="' + esc(a) + '" data-id="' + esc(r.id) + '"' +
+      ' class="' + (primary ? "primary" : "") + '">' + esc(a) + "</button>";
+  }
+  return html + "</div>";
+}
+
+// actPayload builds what one tap sends. NAMED and pure, because the handler
+// above is unreachable from any test: the render walk's stub DOM returns
+// nothing from querySelectorAll, so a payload built inside that closure
+// could never be asserted on. #503's "does the wiring work" and "is the
+// wiring reached" are two questions, and this is the half that can be
+// answered directly.
+function actPayload(rowID, action, to, noteBox) {
+  // Withheld for acts not in NOTE_ACTS even when a box exists: the box
+  // belongs to the ROW, and one row can offer both claim and decline.
+  // Tapping claim must not smuggle in a half-typed reason meant for the
+  // decline beside it.
+  const note = noteBox && NOTE_ACTS.includes(action) ? String(noteBox.value || "").trim() : "";
+  return { type: "act", id: rowID, action, to: to || null, self: SELF, note };
+}
+
+function warn(text) {
+  const box = document.getElementById("warnbox");
+  if (box) box.innerHTML = '<div class="warn">' + esc(text) + "</div>";
+}
+
+function send(payload) { window.webxdc.sendUpdate({ payload }, ""); }
+
+// The outdated screen. Deliberately not an error: nothing is broken and
+// nothing the reader did caused it. The replacement is already on its way, and
+// the only thing this card can usefully do is stop pretending to be current --
+// a stale board that still offers buttons is worse than one that says it is
+// stale, because the buttons would act on rows this asset may be misreading.
+function renderOutdated() {
+  document.getElementById("warnbox").innerHTML = "";
+  document.getElementById("pills").innerHTML = "";
+  document.getElementById("foot").innerHTML = "";
+  document.getElementById("list").innerHTML =
+    '<div class="empty">This board has been replaced by a newer one.<br>' +
+    'Scroll down for the current card.</div>';
+}
+
+// AT MOST ONE PAINT PER FRAME, NOT ONE PER UPDATE (#1130). A card's
+// status-update log is append-only and dc-core never prunes a live
+// instance's -- MEASURED on the production board (msg 6539): 1,515 updates,
+// 97.6 MB, ~85 updates and ~5.5 MB an hour over the 17.8 hours it was
+// active. Every one of them is a WHOLE-BOARD snapshot, and the handler below
+// replaces ROWS wholesale, so painting per update repaints ~190 rows 1,515
+// times to show what the last update alone says.
+//
+// One of THREE compounding costs, and the docs say so rather than crediting
+// this with the whole of the slow cold open: the same replay also fetches
+// and parses 97.6 MB before a single row reaches this code, and the payloads
+// are unbounded snapshots rather than deltas. Both are open on #1130.
+//
+// A flag and a frame. Nothing is dropped -- every update still updates ROWS,
+// synchronously and in order -- only the PAINT is coalesced, so the frame
+// shows the newest state exactly as a per-update paint would have left it.
+// "Per batch" only if the client hands us the replay in one task; the claim
+// the code can make is per FRAME.
+//
+// BOTH a frame and a timer, because the failure modes are not symmetric. A
+// frame is the right unit (it is what the compositor will honour anyway, and
+// it coalesces updates that arrive across several tasks as well as within
+// one), but a webview that never runs one -- hidden, throttled, a host we
+// have not measured -- would leave the board blank forever, which is worse
+// than any amount of slowness. The timer is the floor; whichever arrives
+// first paints, and the flag makes the other a no-op.
+let renderQueued = false;
+function scheduleRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  const paint = () => { if (!renderQueued) return; renderQueued = false; render(); };
+  // THE FLOOR IS ARMED FIRST, and the order is the whole point (#1136
+  // review, P2). The flag is already true here, so anything that
+  // throws before a callback is armed latches it true forever and the board
+  // goes permanently blank -- not late, blank -- which is precisely the
+  // outcome the floor exists to prevent. Arming the floor first means the
+  // frame call is the only thing that can throw, and the floor has already
+  // been armed when it does.
+  setTimeout(paint, 50);
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(paint);
+}
+
+window.webxdc.setUpdateListener((u) => {
+  // FROZEN. The replacement card owns this chat now, and every further update
+  // is addressed to it -- ingesting them here would keep this card looking
+  // alive and competing with the one that is.
+  if (OUTDATED) return;
+  const p = u.payload;
+  if (!p) return;
+  if (p.type === "facts") {
+    // THE HANDSHAKE (n-way #817). A stamp NEWER than this asset means the
+    // harness has moved on and these facts have a shape this build may not
+    // render. Report once, freeze, and say so.
+    //
+    // A stamp OLDER than this asset is tolerated and rendered normally: that
+    // is a harness lagging its own card, which is not a card problem and not
+    // something a replacement would fix.
+    if (typeof p.v === "number" && p.v > MY_V) {
+      OUTDATED = true;
+      send({ type: "version_mismatch", appVersion: MY_V, serverVersion: p.v });
+      renderOutdated();
+      return;
+    }
+    // Cleared FIRST (#981 review, Elena, hurt 1): the box had exactly two
+    // writers and no reader, so a refusal -- the suite's own, or the
+    // client-side "too long" warn below -- outlived the very fix that made
+    // it stale, forever. A fresh facts push, successful or not, is the
+    // harness's fresh word; a warning that still applies rides THIS push
+    // and is set again right below.
+    document.getElementById("warnbox").innerHTML = "";
+    if (p.warn) document.getElementById("warnbox").innerHTML = '<div class="warn">' + esc(p.warn) + "</div>";
+    ROWS.length = 0;
+    for (const r of p.rows || []) ROWS.push(r);
+    // Absent means zero, not "unchanged": an older harness sends no such
+    // field, and carrying the last value forward would make the card claim
+    // a history its payload never described.
+    FINISHED_TOTAL = p.finishedTotal || 0;
+    scheduleRender();
+  }
+  // No "refused" branch (#833 review, P2-5): a refusal rides the
+  // facts channel's warn field above. Nothing on the harness side has ever
+  // sent a second payload kind.
+}, 0);
+</script>
+</body>
+</html>

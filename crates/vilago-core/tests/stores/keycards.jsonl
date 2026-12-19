@@ -1,0 +1,4 @@
+{"event":"requested","seq":1,"at":1759400000,"human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask@x","kind":"openrouter"}
+{"event":"sent","seq":2,"at":1759400001,"request":1,"handoff":"h-0001","account":1,"msg":60}
+{"event":"refused","seq":3,"at":1759400002,"request":1,"why":"a card is already open"}
+{"event":"claimed","seq":900,"at":1759800000,"request":1}

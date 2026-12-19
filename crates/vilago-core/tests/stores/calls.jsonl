@@ -1,0 +1,5 @@
+{"event":"requested","seq":1,"at":1791500000,"human":"yuki","asked_by":"j1","conv":"d:j1@x|yuki@x","turn":"m:call@x","about":"the green build","brief":"Main is green and the deploy is queued.","in_person":true}
+{"event":"requested","seq":2,"at":1791500001,"human":"yuki","asked_by":"j3","conv":"d:j3@x|yuki@x","turn":"m:call2@x","about":"today's episode","brief":"It is up.","written":true}
+{"event":"sent","seq":3,"at":1791500002,"request":1,"account":1,"msg":55}
+{"event":"refused","seq":4,"at":1791500003,"request":2,"why":"no voice vendor is configured"}
+{"event":"claimed","seq":5,"at":1791500004,"request":1}

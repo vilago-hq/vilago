@@ -1,0 +1,48 @@
+#!/bin/sh
+# Vilago's first boot on a droplet made from the one-click image (#1794).
+#
+# cloud-init runs this once per droplet, as root: the install script from
+# vilago.dev, downloaded and run, as deploy/cloud-init.yaml's runcmd does
+# (keep the two in step). It installs the newest released Vilago, one agent
+# and its chat account, no AI key, and writes the invite to the console, the
+# login message and /root/vilago-invite.txt. The output is in
+# /var/log/cloud-init-output.log.
+#
+# **Downloaded first, then run**: piped, a download that failed would still
+# end well. Tried ten times, six seconds apart, in a loop that works on any
+# curl (j2, #2153). If it never comes, or the install fails, the login
+# message says so and how to run it again (99-vilago-invite).
+#
+# **Never a second first run.** If cloud-init runs this again, on a droplet
+# made from a snapshot of an install, the script finds the install and
+# updates it instead.
+set -eu
+
+# **A 1 GB swap file first**, as cloud-init.yaml's bootcmd makes (keep the
+# two in step): a droplet comes with none, and on 2 GB a busy moment would
+# otherwise have an agent stopped for memory (Yuki, 2026-12-05). Made as
+# /swapfile.part and moved into place when it's ready, so a boot cut off
+# halfway leaves no /swapfile to be taken as made; in /etc/fstab once, so it
+# comes back on every boot, and a droplet made from a snapshot of an install
+# keeps the one it has. Not having one doesn't stop the install.
+swap() {
+  [ -e /swapfile ] || {
+    rm -f /swapfile.part
+    { fallocate -l 1G /swapfile.part || dd if=/dev/zero of=/swapfile.part bs=1M count=1024 status=none; } &&
+      chmod 600 /swapfile.part && mkswap /swapfile.part >/dev/null && mv /swapfile.part /swapfile
+  } || return 1
+  grep -q '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
+  swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
+}
+swap || echo "vilago: couldn't add a swap file; carrying on without one" >&2
+
+i=0
+until curl -fsSL -o /root/vilago-install.sh https://vilago.dev/install.sh; do
+  i=$((i + 1))
+  [ "$i" -lt 10 ] || {
+    echo "vilago: couldn't download https://vilago.dev/install.sh; the login message says how to try again" >&2
+    exit 1
+  }
+  sleep 6
+done
+exec sh /root/vilago-install.sh --install-docker

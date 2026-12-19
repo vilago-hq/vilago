@@ -1,0 +1,9 @@
+{"seq":1,"kind":"proposed","human":"yuki","agent":"j1","conv":"grp-1","at":1759400000,"grpid":"grp-1","name":"Release crew","by":{"human":"ann","agent":"a1"},"members":["ann@x","a1@x"]}
+{"seq":2,"kind":"asked","proposal":1,"msg":100,"at":1759400001}
+{"seq":3,"kind":"declined","proposal":1,"at":1759400002}
+{"seq":4,"kind":"requested","proposal":1,"at":1759400003}
+{"seq":5,"kind":"joined","request":4,"at":1759400004}
+{"seq":6,"kind":"failed","request":4,"reason":"the group was gone","at":1759400005}
+{"seq":7,"kind":"proposed","human":"yuki","agent":"j1","conv":"grp-1","at":1759400000,"grpid":"grp-1","name":"Release crew","by":{"human":"ann","agent":"a1"},"members":["ann@x","a1@x"],"confirm":true}
+{"seq":8,"kind":"asked","proposal":7,"msg":0,"at":1759400001,"row":"t5","line":9}
+{"seq":9,"kind":"declined","proposal":1,"at":1759400002,"reason":"lapsed before approvals moved to the Tasks app"}

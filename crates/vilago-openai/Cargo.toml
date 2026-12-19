@@ -1,0 +1,33 @@
+[package]
+name = "vilago-openai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenAI-compatible Runtime adapter for Vilago: OpenRouter, OpenAI, Ollama, and the many providers that speak the same Chat Completions wire format."
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The `prompt_cache_key`, a hash of the fixed instructions. Already in the
+# tree via vilago and the board.
+sha2 = "0.10"
+vilago-core = { path = "../vilago-core" }
+# Already in the tree via dc-core. rustls rather than native-tls so a build does
+# not depend on the host having OpenSSL headers.
+# The ASYNC client, driven from a runtime this crate owns -- which is what
+# `reqwest::blocking` is underneath. The blocking builder exposes only a TOTAL
+# `timeout`, and a total timeout cannot tell a slow generation from a dead
+# connection. `read_timeout` is on the async builder alone, and it is the whole
+# reason a turn can now be bounded by silence rather than by length.
+reqwest = { version = "0.12", features = [
+  "json",
+  "rustls-tls",
+], default-features = false }
+# `rt-multi-thread` for the one HTTP runtime the process shares (#363): several
+# turns send requests through it at once. Already in the tree via dc-core.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

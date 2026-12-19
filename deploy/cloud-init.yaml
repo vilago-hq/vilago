@@ -1,0 +1,109 @@
+#cloud-config
+# Vilago on a cloud server, from its first boot (#1795).
+#
+# Make the server with at least 2 GB of memory; 4 GB is more comfortable.
+#
+# Paste this whole file where your cloud asks for "user data" or "cloud
+# config" when you make the server. On DigitalOcean that's Advanced Options,
+# then Add Initialization scripts; on Hetzner, Cloud config (#2151). It's
+# served as https://vilago.dev/cloud-init.yaml.
+#
+# What it does, once, on the first boot: runs the install script
+# (https://vilago.dev/install.sh), which installs Docker from the
+# distribution, makes one agent with its own chat account, and starts it. No
+# AI key is asked for: after you join, you choose your AI in the Vilago app's
+# Setup. Nothing secret is in this file, which matters because a cloud keeps
+# user data readable from inside the server for as long as it runs.
+#
+# Then the invite is waiting for you, in three places:
+#   - on the server's console, which your cloud's web page can show you
+#     without an SSH key, above its login prompt;
+#   - in the message you see when you log in;
+#   - in /root/vilago-invite.txt.
+# Scan its QR with Delta Chat on your device (a phone or computer running
+# Delta Chat), or open its link there.
+#
+# Vilago opens no ports: it only connects out, so it needs no firewall
+# rule, and the console needs nothing open either. Open SSH only if you want
+# to log in.
+#
+# To update later, log in and run the install script again:
+#   curl -fsSL https://vilago.dev/install.sh | sh
+#
+# **Plain cloud-init, nothing one cloud's own** (#1795, #2124), so it works on
+# any cloud that takes user data. If cloud-init runs it again -- a server
+# rebuilt from a snapshot -- the install script finds the install already
+# there and updates it, and never does a second first run.
+
+bootcmd:
+  # **The invite above the console's login prompt**, every boot, for as long
+  # as the file is there: the console prints /etc/issue.d's files there, and
+  # skips one that leads nowhere. The install script writes the console
+  # once, on the first boot; this keeps it there after a restart (MEASURED on
+  # DigitalOcean, 2026-12-03: after a reboot the console showed only the
+  # prompt).
+  - [sh, -c, "mkdir -p /etc/issue.d && ln -sfn /root/vilago-invite.txt /etc/issue.d/vilago-invite.issue"]
+  # **A small swap file, 1 GB** (Yuki, 2026-12-05): a cloud server comes with
+  # none, and on 2 GB a busy moment, several agents at work at once, would
+  # otherwise have one stopped for memory. Made once, and in /etc/fstab
+  # once, however many times it runs. Not cloud-init's own `swap:` setting:
+  # a server rebuilt from a snapshot ran it again and got a second fstab
+  # line, which fails systemd's fstab generator on every boot (MEASURED
+  # 2026-12-05, cloud-init 26.2).
+  # Made as /swapfile.part and moved into place when it's ready (j2, #2165),
+  # so a boot cut off halfway leaves no /swapfile that every later boot
+  # would take as made. The DigitalOcean image's 001_onboot makes the same
+  # one: keep the two in step.
+  - [sh, -c, "[ -e /swapfile ] || { rm -f /swapfile.part; (fallocate -l 1G /swapfile.part || dd if=/dev/zero of=/swapfile.part bs=1M count=1024 status=none) && chmod 600 /swapfile.part && mkswap /swapfile.part >/dev/null && mv /swapfile.part /swapfile; }; grep -q '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab; swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile"]
+
+write_files:
+  # **The login message**: the invite until you remove it, that it's still
+  # being set up, or, if the first boot didn't set it up, how to try again
+  # (#1794). The same as the one-click image's
+  # deploy/images/digitalocean/files/etc/update-motd.d/99-vilago-invite: keep
+  # the two in step.
+  - path: /etc/update-motd.d/99-vilago-invite
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Vilago in the login message (#1794, #1795): the invite until you remove it;
+      # that it's still being set up, on the first boot; and if the first boot
+      # didn't set it up, how to try again. The same as deploy/cloud-init.yaml's
+      # copy: keep the two in step.
+      TRY="curl -fsSL https://vilago.dev/install.sh | sh"
+      if [ -r /root/vilago-invite.txt ]; then
+        echo
+        echo "Vilago is running here. To join it:"
+        echo
+        cat /root/vilago-invite.txt
+        echo
+        echo "Once you've joined, you can remove this: rm /root/vilago-invite.txt"
+      elif [ ! -e /var/lib/cloud/instance/boot-finished ]; then
+        echo
+        echo "Vilago is still being set up, which takes a few minutes after the"
+        echo "server is made. Its invite will be here, and on the server's console."
+        echo "To watch: tail -f /var/log/cloud-init-output.log"
+        exit 0
+      elif ! docker container inspect vilago >/dev/null 2>&1; then
+        echo
+        echo "Vilago didn't finish setting up on this server's first boot. What went"
+        echo "wrong is in /var/log/cloud-init-output.log. To try again, run:"
+        echo
+        echo "  $TRY"
+        exit 0
+      fi
+      echo
+      echo "To update Vilago: $TRY"
+
+# **Keep runcmd last.** deploy/cloud-init-check.sh's pre-launch run swaps
+# everything from here to the end, and refuses a section after it.
+runcmd:
+  # Downloaded first, then run: piped, a download that failed would still end
+  # well. --install-docker: there's no terminal to ask at, and making this
+  # server is the yes. The output goes to /var/log/cloud-init-output.log too.
+  # **Tried again in a loop**, ten times, six seconds apart: a failed
+  # download here is no install at all. Not curl's own --retry, which doesn't
+  # try a DNS or connection failure again, nor --retry-all-errors, which
+  # needs curl 7.71: Ubuntu 20.04 has 7.68, where it's an error itself (j2,
+  # #2153).
+  - [sh, -c, "i=0; until curl -fsSL -o /root/vilago-install.sh https://vilago.dev/install.sh; do i=$((i+1)); [ $i -lt 10 ] || exit 1; sleep 6; done; sh /root/vilago-install.sh --install-docker"]

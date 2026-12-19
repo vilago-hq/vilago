@@ -1,0 +1,497 @@
+# Vilago as a container image.
+#
+# **Why a container rather than a detached process** (#198): the runtime's
+# `--restart=always` gives crash restart AND boot restart in one flag. That is
+# `Restart=always` plus `WantedBy=default.target` without a systemd *user* unit,
+# without `loginctl enable-linger`, and without the root-vs-`ubuntu` problem
+# that makes `install.sh` assume more than a cloud image offers.
+#
+# **Landlock works in here, MEASURED** (2026-09-20, rootless podman 6.1.1): the
+# sandbox's three syscalls all succeed and a read is actually refused after
+# `restrict_self`. That was the one thing that could have ruled this out --
+# `vilago_sandbox` fails CLOSED below ABI 4, so a runtime whose seccomp profile
+# blocked `landlock_*` would make the harness refuse to run agents at all. See
+# the measurement on #198. Again on Ubuntu 26.04 (#2041; 2026-11-26, docker 29
+# on build): `vilago-sandbox`'s 49 tests, run in the image as `vilago`, pass.
+#
+# ## Building
+#
+#   podman build -f deploy/Containerfile -t vilago .
+#
+# The build context is this repository alone. dc-core is a PATH dependency
+# (`deltachat = { path = "../deltachat-core-rust" }`), so it is cloned to that
+# relative location inside the builder rather than being copied from a sibling
+# checkout -- which would make the context two repositories and the image
+# unbuildable by anyone who has only this one.
+
+# **This ARG is up here because a `FROM` can only expand an ARG declared before
+# the first `FROM`.** It belongs with the mise stage further down and is only
+# separated from it by that rule.
+#
+# Pinned like `DC_CORE_REV`, and for the same reason: an
+# image that fetches a floating tag is an image whose contents depend on when
+# it was built. MEASURED 2026-09-23 with podman: `ghcr.io/jdx/mise:2026.9.12`
+# is 114,896,349 bytes, digest
+# sha256:ba9e891d39fde51a73d26ab3cb4899fc5ff24b64a70a3e2337f48a7b0aeb348f.
+ARG MISE_VERSION=2026.9.12
+
+# ---------------------------------------------------------------- builder
+
+FROM docker.io/library/rust:1-bookworm AS builder
+
+# dc-core's own build needs these; the rust image already carries a C toolchain.
+#
+# **`libclang-dev` is not optional and the failure names something else.** A
+# transitive dependency runs `bindgen`, which dlopens `libclang.so` at BUILD
+# time; without it the build dies with "Unable to find libclang ... set the
+# LIBCLANG_PATH environment variable", which reads like a configuration
+# mistake rather than a missing package. MEASURED: that is exactly how the
+# first build of this file failed.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        clang \
+        cmake \
+        libclang-dev \
+        perl \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# **The dc-core revision this tree is written against.** The same rev is cited
+# in `docs/adr/0007-calls.md`; bumping it means moving both, and the ADR's
+# citations are line-numbered against this tree.
+#
+# **A tagged release, `v2.63.0`** (2026-10-09; was `322dd11`, 2.60.0-dev).
+# Bumped for upstream `75a80fb`, which stops dropping the read receipt a
+# person's multi-relay profile asks for at its other address: MEASURED on
+# base, every message Yuki sent showed one tick. Pinned by commit, so a moved
+# tag cannot change what is built.
+ARG DC_CORE_REV=de6f46971002c64b293d6095e66d8a1b7a11fd43
+
+WORKDIR /src
+# Cloned to the path `Cargo.toml` names, so there is one statement of where
+# dc-core lives rather than two.
+RUN git clone --filter=blob:none https://github.com/chatmail/core.git deltachat-core-rust \
+    && git -C deltachat-core-rust checkout --detach "${DC_CORE_REV}"
+
+COPY . /src/vilago
+WORKDIR /src/vilago
+
+# **The commit `vilago --version` names** (#488). The build context is a copy
+# of the tree with no `.git`, so `build.rs` cannot ask git here and the image
+# said `unknown` (deploy, 2026-10-03). compose.yaml passes it from the
+# environment, and `up.sh` sets that from git:
+#   VILAGO_BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose -f deploy/compose.yaml build
+# Left empty, the image still says `unknown`.
+ARG VILAGO_BUILD_COMMIT=
+
+# **A cap on the build's parallel jobs, when the builder asks for one**
+# (#869, #842): `--build-arg CARGO_BUILD_JOBS=4` on a box that is also
+# running agents. No default, so it is unset unless passed and cargo uses
+# every core, as before.
+ARG CARGO_BUILD_JOBS
+
+# Release, not debug: the debug tree is over a gigabyte and the point of the
+# image is to be shipped.
+#
+# **Cache mounts, so an image build recompiles only what changed** (#869).
+# `COPY . /src/vilago` above changes with every commit, so this layer is never
+# reused, and every image build was cold -- about 10 minutes at home's load.
+# BuildKit keeps the three mounted directories between builds without putting
+# them in the image: the crates.io registry and git checkouts, and `target/`,
+# where dc-core and every dependency stay built. `sharing=locked`: two builds
+# at once take turns rather than writing one `target/` together. The binary is
+# copied out inside this RUN, because the mount is gone after it. Needs
+# BuildKit (docker's default builder) or buildah, which both read `--mount`.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/src/vilago/target,sharing=locked \
+    mkdir -p /out \
+    && cargo build --release -p vilago --bin vilago \
+    && cp target/release/vilago /out/vilago \
+    && strip /out/vilago
+
+# ---------------------------------------------------------------- browser
+#
+# **No headless browser** (Yuki, 2026-09-28). Obscura was built here for #208
+# and #210; it was removed with its skill, whose half on driving the browser
+# named `browser_*` MCP tools no agent was given. What was measured about it
+# is in this file's history.
+#
+# **Relaxed in one narrow way** (#1066; Yuki, 2026-10-15): the runtime stage
+# carries the shared libraries Chrome links against, and a font, but not
+# Chrome. agent-browser is an approved install, and it fetches Chrome for
+# Testing into the agent's workspace itself, with no approval of its own.
+# That Chrome could not start without these, because a confined agent
+# reaches only `/usr` and has no root -- #830's reason too. With them in
+# `/usr`, any Chrome or Chromium build an agent downloads can run.
+#
+# **Chrome's own sandbox is off, inside one of the harness's** (#1067;
+# Yuki, 2026-10-18). That sandbox needs user namespaces, which docker's
+# seccomp refuses (#770), so in here Chrome starts only with
+# `--no-sandbox`. The Chrome an agent's agent-browser drives is the
+# harness's own copy of Chrome for Testing in `<home>/chrome`, kept current
+# by the harness (#1110), not one in the agent's workspace. agent-browser
+# asks for it through its `chrome` shim, which runs `vilago chrome`, and
+# the harness starts it in a Landlock domain of its own: TCP 443 out, DNS,
+# and its profile. It gets none of its agent's credentials, and its
+# DevTools is on a pipe behind the harness's relay, never a port. See
+# docs/designs/2026-10-18-chrome-in-its-own-sandbox-lld.md and
+# docs/designs/2026-10-19-website-logins-lld.md.
+
+# ---------------------------------------------------------------- mise
+#
+# **The fetcher, not the payload** (#252).
+#
+# **It is not free, and #252 said it nearly was.** MEASURED 2026-09-23 with
+# podman, the same tree built either way: 399 MB before (`vilago:browsers`),
+# 514 MB after -- **+115 MB, a 29% increase**. The issue's "stays close to its
+# current 399 MB" is wrong and the number is written here so the next person
+# weighing this does not inherit the softer version.
+#
+# The trade is still worth taking, but state it as a trade: +115 MB always,
+# against the 222 MB claude or 354 MB codex that would otherwise be baked in
+# whether or not the install ever configures one. An image carrying both would
+# be over a gigabyte.
+#
+# It also generalises past its own registry: `ubi:` installs anything that
+# publishes GitHub releases. MEASURED on #252 --
+# `mise install ubi:planetaryescape/mxr` succeeded in 4.4s and produced a
+# working `mxr 0.6.30`, and mxr is not in the mise registry at all.
+#
+# **A scratch image holding one static binary**, which is what upstream
+# publishes it for. No installer script at build time, nothing to checksum by
+# hand, and the pin is a tag. MEASURED: the binary copied out of it runs in
+# `debian:bookworm-slim` with no further packages, in this image on trixie
+# (2026-10-24), and on Ubuntu 26.04 (2026-11-26).
+FROM ghcr.io/jdx/mise:${MISE_VERSION} AS mise
+
+# ---------------------------------------------------------------- runtime
+
+# **Ubuntu 26.04 LTS** (#2041; Yuki, 2026-11-25: "Yes let's move to Ubuntu
+# 26.04 as the docker image"). Tool makers build their Linux releases on
+# GitHub's `ubuntu-latest`, which is 26.04, with glibc 2.43, so on Debian 13's
+# 2.41 their new releases didn't start: every mxr from 0.6.198 on (#2024), and
+# the nightly update (#2025) would keep finding releases it can't run. It was
+# Debian 13 (trixie) from 2026-10-23 (Yuki: "upgrade the base debian image first
+# so we can run regular mxr"), and Debian 12 before that.
+#
+# **Pinned by digest**, as `MISE_VERSION` and `DC_CORE_REV` are pinned: the
+# tag's index digest, MEASURED 2026-11-26 on build with docker 29 (`docker
+# image inspect ... RepoDigests`), 158,974,271 bytes unpacked against
+# trixie-slim's 117,502,150. A new 26.04 point image arrives only by moving
+# this line; the Monday `APT_REFRESH` below still takes the security fixes
+# published since.
+#
+# MEASURED 2026-11-26 in this image: glibc 2.43, `python3` 3.14, and every
+# package below under the same name as on trixie, `t64` ones included (Ubuntu
+# made the same 64-bit `time_t` move in 24.04). mxr v0.6.251, whose binary
+# names GLIBC_2.43, runs with libssl3t64 and libdbus-1-3. The builder stage
+# above stays on bookworm, as the gate does: what it builds against glibc 2.36
+# runs on 2.43. Python 3.14 makes `captools` make the mail and calendar tools'
+# venvs again on first use, as the move from 3.11 to 3.13 did.
+FROM docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+
+# **The tools an agent finds when it arrives.**
+#
+# A confined agent is granted `/usr`, `/etc`, `/lib64` and `/proc` read-only
+# (see `Sandbox::new()` in `main.rs`), so **anything apt puts in `/usr/bin` is
+# reachable without a `toolchains` entry**. Something installed under `$HOME`
+# would need one, because `$HOME` is not granted. That is the whole reason to
+# bake these in with apt rather than fetch them per-agent.
+#
+# An agent that has to install a tool before it can start spends a turn on
+# setup and says so in the room, which is the cost this avoids.
+#
+#   ca-certificates  TLS to chatmail and to the model API
+#   curl             `configure()` shells out to it to provision an account
+#   git              the persona is "files and code"; nothing else clones
+#   openssh-client   git over ssh, and ssh-keyscan for known_hosts
+#   python3          scripting; already assumed reachable by config.toml's
+#                    toolchains comment ("/usr is granted already, so python3
+#                    and node need no entry")
+#   jq               the harness speaks JSON and so do the APIs around it
+#   ripgrep          searching a workspace; recursive grep is the alternative
+#   less             anything that pages, including a long log
+#   libssl3t64,      what our mxr build links (#784), named here rather than
+#   libdbus-1-3      left to arrive with curl: MEASURED by deploy, mxr would
+#                    not start in this image without libdbus-1-3
+#   libatomic1       what node's linux-x64 build links, for an agent's node
+#                    from mise (#791): MEASURED by deploy, `node -v` exited 127
+#                    with libatomic.so.1 the only library missing
+#
+# **What an agent needs to build vilago itself** (#830; Yuki and the agents,
+# 2026-10-05): the set the builder stage above adds to the rust image. Rust is
+# NOT here: it comes from mise like any other approved tool. These can't,
+# because a confined agent can reach only `/usr`:
+#   build-essential  cc, c++, make, libc6-dev: every build script that
+#                    compiles C (ring, rusqlite's bundled sqlite, dc-core's)
+#   clang,           `bindgen` dlopens libclang.so at BUILD time; without it
+#   libclang-dev     the build dies asking for LIBCLANG_PATH, which reads like
+#                    a configuration mistake rather than a missing package
+#   cmake            dc-core's native dependencies
+#   pkg-config       how build scripts find the system libraries
+#
+#   zip, unzip       archives in and out of a workspace (Yuki, 2026-10-05):
+#                    a webxdc app (.xdc) is a zip, and so is much of what
+#                    arrives as an attachment
+#
+# **What Chrome links against** (#1066; Yuki, 2026-10-15), for the Chrome an
+# agent fetches itself (see "browser" above). MEASURED by j1 on 2026-10-15:
+# `ldd` on Chrome for Testing 154 in an agent's workspace named 23 missing
+# libraries. These 19 packages provide them. Unpacked into a private folder
+# and found through `LD_LIBRARY_PATH`, they let agent-browser 0.39.1 launch
+# Chrome headless with `--no-sandbox`, run a page's script and take a
+# screenshot. fonts-liberation is the font it draws text with.
+#   libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64
+#   libcairo2 libcups2t64 libgbm1 libglib2.0-0t64 libnspr4 libnss3
+#   libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
+#   libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation
+# MEASURED 2026-10-18 in `debian:bookworm-slim`, after the rest of this list:
+# they add 48 packages, 37,347 KiB as dpkg counts it, and all 23 sonames
+# resolve. (j1's estimate from the Debian index was 51 packages and 41 MB.)
+# On trixie and on Ubuntu 26.04 six of them carry `t64`; the check below is
+# what says all 23 sonames still resolve.
+#
+# **A fresh OS layer, on purpose** (#943; Yuki, 2026-10-09: "Every Monday
+# during deploy"). Unset, as every other build leaves it, this layer comes from
+# the build cache, which is how the image ran on the packages of 2026-10-05 for
+# every deploy after it (MEASURED). Set -- the Monday deploy passes the ISO
+# week, with `--pull` -- it changes the cache key, so apt runs again and
+# `upgrade` takes the security fixes published since the base image was
+# built (Debian's until #2041, Ubuntu's since). Non-interactive and keeping the
+# image's config files, so a package that ships a changed conffile cannot stop
+# the build at a prompt.
+#
+# **Each fetch is tried again** (#2041): Ubuntu's archive answered a first
+# build here with "File has unexpected size ... Mirror sync in progress?"
+# (MEASURED 2026-11-26), which failed the whole layer.
+#
+# **GNU coreutils, not uutils** (j2's review of #2055). 26.04's image ships
+# uutils' Rust rewrite, 0.10.0, as `/usr/bin/ls`, `date`, `stat`, `cp`,
+# `sort`, `sha256sum` and the rest, with GNU's 9.7 installed beside it and not
+# chosen (MEASURED in the pinned image). Every agent's shell, every `run`,
+# `entrypoint.sh` and the deploy scripts' `docker exec` lines have only met
+# GNU's; moving them is a choice nobody made. findutils, diffutils, sed, grep
+# and tar are GNU's here already. Both halves are needed: without
+# `coreutils-from-uutils-` apt keeps uutils, since `coreutils` pre-depends on
+# either, and without `--allow-remove-essential` it refuses. Here, first, so
+# every later step runs GNU's; the check after this layer holds it.
+#
+# **build-essential's parts, not build-essential** (#2055): on 26.04 the
+# package itself Depends on `coreutils-from-uutils`, so installing it put
+# uutils back and took GNU's out, after the swap (MEASURED: the first build
+# with the swap failed the check below with `ls (uutils coreutils) 0.10.0`).
+# Its other Depends are what it gives a build -- `libc6-dev`, `gcc`, `g++`,
+# `make`, `dpkg-dev`, `libcrypt-dev` (12.12ubuntu2.26.04.2) -- and they're
+# installed by name. MEASURED in the pinned image: with GNU's coreutils they
+# install, and `make` builds and runs a C program.
+ARG APT_REFRESH=
+RUN echo "apt refresh: ${APT_REFRESH:-none}" \
+    && echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        --allow-remove-essential coreutils-from-gnu coreutils-from-uutils- \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+        -o Dpkg::Options::=--force-confold \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        cmake \
+        curl \
+        dpkg-dev \
+        fonts-liberation \
+        g++ \
+        gcc \
+        git \
+        jq \
+        less \
+        libasound2t64 \
+        libatk-bridge2.0-0t64 \
+        libatk1.0-0t64 \
+        libatomic1 \
+        libatspi2.0-0t64 \
+        libc6-dev \
+        libcairo2 \
+        libclang-dev \
+        libcrypt-dev \
+        libcups2t64 \
+        libdbus-1-3 \
+        libgbm1 \
+        libglib2.0-0t64 \
+        libnspr4 \
+        libnss3 \
+        libpango-1.0-0 \
+        libssl3t64 \
+        libx11-6 \
+        libxcb1 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxext6 \
+        libxfixes3 \
+        libxkbcommon0 \
+        libxrandr2 \
+        make \
+        openssh-client \
+        pkg-config \
+        python3 \
+        ripgrep \
+        unzip \
+        zip \
+    && rm -rf /var/lib/apt/lists/*
+
+# **Every library Chrome links resolves, or the build fails** (#1066): the 23
+# sonames j1's `ldd` named. A renamed or dropped package would otherwise show
+# up only as an agent's Chrome exiting 127. There is no Chrome in the image to
+# launch, so the check asks the linker's cache.
+RUN missing=; \
+    for so in \
+        libasound.so.2 libatk-1.0.so.0 libatk-bridge-2.0.so.0 libatspi.so.0 \
+        libcairo.so.2 libcups.so.2 libgbm.so.1 libgio-2.0.so.0 \
+        libglib-2.0.so.0 libgobject-2.0.so.0 libnspr4.so libnss3.so \
+        libnssutil3.so libpango-1.0.so.0 libsmime3.so libX11.so.6 \
+        libxcb.so.1 libXcomposite.so.1 libXdamage.so.1 libXext.so.6 \
+        libXfixes.so.3 libxkbcommon.so.0 libXrandr.so.2 ; \
+    do \
+        ldconfig -p | grep -q "^[[:space:]]$so " || missing="$missing $so"; \
+    done; \
+    [ -z "$missing" ] || { echo "Chrome's libraries do not resolve:$missing" >&2; exit 1; }
+
+# **The coreutils are GNU's, or the build fails** (j2's review of #2055): the
+# swap above, held. `ls` for the package, `date` and `stat` because their
+# flags are where scripts differ most.
+RUN for c in ls date stat; do \
+        $c --version | head -1 | grep -q 'GNU coreutils' \
+            || { echo "$c is not GNU's: $($c --version | head -1)" >&2; exit 1; }; \
+    done
+
+# **Deliberately NOT here**, so the omissions read as choices rather than
+# oversights: any language toolchain -- rust, go and the rest come from mise,
+# per agent, when approved (`build-essential` was in this list until #830,
+# and its parts are installed by name since #2055);
+# `nodejs`/`npm` (large, and what actually needs node is
+# a SPAWNED runtime, which is a separate decision); any language runtime beyond
+# python3.
+
+# **Not root.** The harness confines agents with Landlock, and running the
+# thing that applies the confinement as uid 0 gives an escape more interesting
+# than the one being prevented.
+#
+# **uid and gid 1000, as on Debian** (#2041), so an existing `vilago-home`
+# volume's files stay the harness's. Ubuntu's image has its own `ubuntu` user
+# and group at 1000, so they go first; `useradd` would otherwise refuse the uid,
+# and a `vilago` group made after it would take 1001. MEASURED: the Debian
+# image's `id` is `uid=1000(vilago) gid=1000(vilago) groups=1000(vilago)`.
+RUN userdel --remove ubuntu \
+    && groupadd --gid 1000 vilago \
+    && useradd --create-home --uid 1000 --gid 1000 vilago
+USER vilago
+WORKDIR /home/vilago
+
+# The harness, from the builder's staging directory.
+COPY --from=builder /out/vilago /usr/local/bin/vilago
+
+# **The harness installs tools. Never the agent, and never a shim.**
+#
+# Not the agent, because an install inside a confined turn is the failure
+# `shim_reason` was written for, and it cannot work anyway: a spawned agent's
+# `HOME` is its own workspace, so mise finds no config, and every install
+# target is read-only to it -- the grant list is `rw(ws)`, `rw(cfg)`,
+# `rw(room)` and nothing else writable.
+#
+# Never a shim, because mise's own container guidance puts `shims/` on `PATH`
+# and this harness refuses that. MEASURED 2026-09-23 inside this layout:
+# `$MISE_DATA_DIR/shims/jq` is a SYMLINK TO `/usr/local/bin/mise`, an ELF --
+# so the `#!` test walks straight past it and only `shim_reason`'s second test
+# catches it, by the name it canonicalises to. `mise which <tool>
+# --tool=<tool>@<version>` returns the real path instead:
+# `/home/vilago/.vilago/tools/installs/jq/1.7.1/jq`, `\177ELF`, and it runs.
+#
+# **No `mise use`, so no config to write.** MEASURED: `mise install` alone
+# warns "installed but not activated", and `mise which --tool=` resolves it
+# regardless. That is the whole reason this never needs `mise use -g` -- the
+# command whose global side effects inside a sandbox `shim_reason` exists to
+# refuse.
+COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
+
+# **`--system` is deliberately not used, so `/usr/local/share/mise` is not
+# created or chowned here.** It would need to be: the image runs as uid 1000
+# and that path is root-owned. But a `--system` install lands in the container
+# layer and is lost on every image update, re-downloading a 222 MB runtime each
+# time. The volume below is the durable target, and it needs no root at all --
+# MEASURED, a `mise install` as `vilago` into it succeeds.
+
+# **What decides between serving an install and creating one.** `run` serves;
+# it cannot create. Pointing the image straight at `run` meant a fresh volume
+# crashlooped on "no state at .../state.json" under `restart: always`. The
+# script also refuses an empty home unless `VILAGO_FIRST_RUN=1` says a first run
+# is intended, so a volume mounted wrong cannot quietly provision a second
+# install. `crates/vilago/tests/container_entrypoint.rs` holds its behaviour,
+# including that this file still names it.
+COPY --chmod=0755 deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
+
+# **A volume, not the image.** dc-core writes SQLite continuously, and on
+# overlayfs every write copies the whole file up first. A volume bypasses that
+# and is what keeps the accounts across a restart -- which is the entire point
+# of `--restart=always`.
+ENV VILAGO_HOME=/home/vilago/.vilago
+
+# **Inside the volume, which is the entire point.** mise defaults to
+# `$HOME/.local/share/mise`, which is the container layer: it survives
+# `--restart=always` and is lost on every image update, so 222 MB re-downloads
+# each upgrade. MEASURED 2026-09-23: with this set, `mise install jq@1.7.1` as
+# `vilago` lands at `/home/vilago/.vilago/tools/installs/jq/1.7.1/jq`.
+#
+# `container_entrypoint.rs` asserts this path is under the VOLUME below rather
+# than merely equal to some string, because the two moving apart is the silent
+# version of this failure.
+ENV MISE_DATA_DIR=/home/vilago/.vilago/tools
+
+# **mise's rust inside the volume too** (#869). mise's rust backend runs
+# rustup, which keeps the toolchain in `$RUSTUP_HOME` and its binaries in
+# `$CARGO_HOME/bin` -- neither under `MISE_DATA_DIR`. Unset, they were the
+# harness user's `~/.rustup` and `~/.cargo`, in the container layer: MEASURED
+# on home 2026-10-06, `installs/rust/1.99.0` was a link to
+# `/home/vilago/.cargo/bin`, dangling after every container replacement, and
+# each agent downloaded its own toolchain instead. Every agent's commands use
+# these read-only (`turn::shared_rust`); asserted under the VOLUME by
+# `container_entrypoint.rs`, as `MISE_DATA_DIR` is.
+ENV MISE_RUSTUP_HOME=/home/vilago/.vilago/tools/rustup
+ENV MISE_CARGO_HOME=/home/vilago/.vilago/tools/cargo
+
+# **The harness is in the container** (#770). Renewing an agent's login from
+# chat runs the login without user namespaces here: docker's default seccomp
+# refuses them, and there is no desktop session in the container for them to
+# hide. On a host, with this unset, the namespaces stay. `reauth.rs` reads it,
+# and its tests check this line still says what the code reads.
+ENV VILAGO_IN_CONTAINER=1
+
+# **A file in the home, so a new volume belongs to the harness** (#793).
+# Docker 29 with the containerd image store gives a new volume a root-owned
+# top directory, mode 755, when the image has nothing under the mount point to
+# copy in. The owner of an empty directory is not carried over. The image runs
+# as uid 1000, so a first run could not write its own home. With a file here,
+# docker copies the directory in with its owner.
+#
+# MEASURED on home (docker 29.7.2, containerd snapshotter) 2026-10-06, in all
+# four ways of making the volume: `volume create` then `-v`, `-v` alone,
+# `--mount`, and the anonymous VOLUME.
+# - Without the file: `755 root`, not writable.
+# - With it: `755 vilago`, writable.
+# - An empty volume an older image left root-owned is put right the same way
+#   the next time it is mounted.
+#
+# A volume that already holds an install is not touched, because docker copies
+# only into an empty one (docker's documented rule, not measured here). Before
+# the VOLUME line, because what a build writes under a volume after it is
+# thrown away. `container_entrypoint.rs` holds it there.
+RUN mkdir -p /home/vilago/.vilago \
+ && echo "VILAGO_HOME: this install's accounts, config and agents. Keep the volume; replace the image." \
+    > /home/vilago/.vilago/.volume
+
+VOLUME /home/vilago/.vilago
+
+# No EXPOSE: the harness makes outbound connections only -- IMAP and SMTP to
+# chatmail, HTTPS to the model API. The invite is a URL, not a service.
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["run"]

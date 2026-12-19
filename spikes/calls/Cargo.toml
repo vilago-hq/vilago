@@ -1,0 +1,37 @@
+[package]
+name = "callspike"
+version = "0.1.0"
+edition = "2021"
+description = "Spike: capture one real place_call_info and time it. Answers whether Delta Chat's call signaling is an SDP offer, and whether it arrives inside the 120s ring window."
+
+[dependencies]
+deltachat.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+# Pinned to what dc-core already resolves, as crates/vilago does: this build
+# only works because the workspace carries dc-core's own Cargo.lock.
+qrcodegen = "1.7.0"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# tungstenite DIRECTLY, because the sync `connect` is its own and takes its
+# TLS from tungstenite's features, not from tokio-tungstenite's: with only
+# the latter set, rustls runs with an empty root store and every handshake
+# fails as `UnknownIssuer`, which reads like a certificate problem at the
+# far end.
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+webrtc = "0.17"
+# **Pure Rust, not bindings.** A codec has to come from somewhere -- symphonia
+# decodes containers and cannot encode at all, and leg B needs both directions
+# -- and `opus 0.4` links the system libopus, which would make a C library a
+# build and distribution requirement for a project whose pitch is one
+# self-contained binary. `ropus` is a port of the xiph codec with encode and
+# decode, no C toolchain, Send + Sync, and differential tests against the C
+# reference. Same reasoning as AGENTS.md's "deliberately no ffmpeg".
+ropus = "0.12"
+# **Pinned to what vilago-voice already resolves**, not the newest. `cargo
+# add rubato` reaches for 5.0 and leaves 0.16 beside it, which is a second
+# copy of a resampler in one binary and defeats the reuse this shares.
+rubato = "0.16"
+base64 = "0.22"
+env_logger = "0.11.11"
+log = "0.4.34"

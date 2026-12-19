@@ -1,0 +1,102 @@
+# Running Vilago as a container, with the host bringing it back.
+#
+#   docker compose -f deploy/compose.yaml up -d
+#
+# **This is what #198 is actually asking for.** `restart: always` gives crash
+# restart AND boot restart in one setting, which is `Restart=always` plus
+# `WantedBy=default.target` without a systemd unit of ours to write and keep
+# correct.
+#
+# **But it only survives a reboot if the container runtime starts at boot**, and
+# that is the step that is invisible when it is missed:
+#
+#   Docker          sudo systemctl enable --now docker
+#   podman rootless systemctl --user enable podman-restart.service
+#                   sudo loginctl enable-linger $USER
+#
+# MEASURED 2026-09-20: `docker.service` and `podman-restart.service` were both
+# `disabled` by default on two different machines here, and a cloud VM's own
+# units are written with `Restart=always` and never `enable`d — so they never
+# start at boot either. `enable`, not `start`.
+
+services:
+  vilago:
+    image: localhost/vilago:dev
+    # Or build it: docker compose -f deploy/compose.yaml build
+    build:
+      context: ..
+      dockerfile: deploy/Containerfile
+      # The commit `vilago --version` names; see the Containerfile's ARG.
+      args:
+        VILAGO_BUILD_COMMIT: ${VILAGO_BUILD_COMMIT:-}
+
+    restart: always
+
+    # **The install's identity, not the image's.** Accounts, `config.toml`,
+    # `secrets/`, the timeline and every agent's workspace live here. The image
+    # is interchangeable; this is not. Keeping them apart is what makes an
+    # upgrade "pull a new image, keep the volume" rather than a migration.
+    #
+    # A named volume rather than a bind: on Linux both are bind mounts
+    # underneath, so this is not a performance choice — it avoids the uid
+    # mismatch a host path invites, since the image runs as uid 1000.
+    volumes:
+      - vilago-home:/home/vilago/.vilago
+
+    # **No ports.** The harness makes outbound connections only: IMAP and SMTP
+    # to chatmail, HTTPS to the model API. The invite is a URL, not a service.
+    # Nothing here should ever grow a `ports:` block — if it does, something
+    # has started listening and that is a decision, not a detail.
+    # **One exception, by decision**: `compose.pebble.yaml` publishes the Pebble
+    # ring's port on the host's loopback (#1023, docs/adr/0012-the-one-way-in.md).
+
+    environment:
+      # Read by `setup` and written to `secrets/<name>` before the config that
+      # references it. The install script or the cloud-init file passes this
+      # into the VM, so it is the one credential that arrives from outside.
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+
+      # **Set this to 1 for the first boot of a NEW install, and only then.**
+      # The entrypoint refuses to start on a home with no `state.json` unless
+      # this says a first run is what you meant. Without that, mounting the
+      # wrong volume -- a typo, a named volume that was never created, a bind
+      # mount to a path that does not exist yet -- would provision a second
+      # install: a new chatmail account, a new identity, a harness answering as
+      # somebody who has never existed, and `restart: always` means no crash to
+      # notice it by.
+      #
+      # Leaving it set afterwards is harmless: once `state.json` exists the
+      # entrypoint serves the install and ignores this.
+      - VILAGO_FIRST_RUN=${VILAGO_FIRST_RUN:-}
+
+      # **The chatmail relay a first run makes the install's accounts on.**
+      # Read by `setup`, which writes it into `config.toml` as `chatmail`;
+      # after that, `config.toml` is what counts. Empty means
+      # nine.testrun.org.
+      - VILAGO_CHATMAIL=${VILAGO_CHATMAIL:-}
+
+    # **Longer than the default ten seconds, and matched to
+    # `vilago.service`'s `TimeoutStopSec=30s` so the two behave alike.**
+    #
+    # On SIGTERM the harness hands back the dedupe claims of turns that have not
+    # delivered yet, then exits — `stop_without_dropping_a_message`. It does
+    # NOT wait for the in-flight turn: a work turn's ceiling is an hour and no
+    # supervisor waits that long, so waiting would end in SIGKILL with the claim
+    # still held, which is the same loss later. Releasing it means the next
+    # process answers that message, instead of every later copy being ignored as
+    # already-handled — which is what used to leave a person with a sign-of-life
+    # reaction and then nothing, permanently.
+    #
+    # So this is not a drain window. The handler's work is a few file writes;
+    # this is headroom for them to finish before SIGKILL.
+    stop_grace_period: 30s
+
+    # dc-core allows ONE process per accounts directory. Two containers on one
+    # volume would race on the ring, the dedupe claim and the task store, and
+    # every symptom reads as a harness defect rather than as two of it. The
+    # harness takes an flock and refuses the second — this makes it not happen.
+    deploy:
+      replicas: 1
+
+volumes:
+  vilago-home:

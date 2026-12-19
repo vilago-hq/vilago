@@ -1,0 +1,33 @@
+{
+  "selfAddr": "yukis-hash",
+  "selfName": "Yuki",
+  "updates": [
+    {"type": "facts", "v": 6,
+     "people": {"yuki": ["yukis-hash"]},
+     "standing": {"agent": "j1", "allowed": [{"forWhom": "sam", "name": "Sam"}]},
+     "rows": [
+       {"id": "t1", "verb": "do", "pointer": "", "title": "make a new agent", "state": "open",
+        "from": "j1", "to": "yuki", "fromName": "j1", "toName": "Yuki",
+        "legal": ["claim", "close", "decide", "decline", "fail", "reassign", "cancel"],
+        "notes": [{"by": "j1", "act": "asked", "at": 1790000000, "text": "Choose what it is for and what it runs on."}],
+        "updatedAt": 1790000000}
+     ]},
+    {"v": 1, "kind": "agentconfig.facts", "live": true, "start": null, "seat": "j1", "person": "Yuki",
+     "agents": [
+       {"agent": "j1", "name": "Unu - j1", "provider": "claude-yuki", "model": "opus", "effort": "high",
+        "pinned": null, "badge": {"solid": "#bc5a2d", "from": "tier"},
+        "soul": {"from": "edited", "sha": "aa", "auto": false},
+        "job": {"title": null, "sha": null},
+        "standing": [{"forWhom": "sam", "name": "Sam"}]},
+       {"agent": "j2", "name": "j2", "provider": "claude-yuki", "model": "sonnet", "effort": null,
+        "pinned": null, "badge": {"solid": "#5aa183", "from": "tier"},
+        "soul": {"from": "default", "sha": null, "auto": false},
+        "job": {"title": "Delta Chat developer", "sha": "bb"},
+        "standing": []}
+     ],
+     "providers": [{"name": "claude-yuki", "kind": "claude-code", "whose": "yours", "model": "sonnet"}],
+     "prefs": null, "colors": {}},
+    {"v": 1, "kind": "agentconfig.job", "agent": "j2", "title": "Delta Chat developer",
+     "details": "Expertise includes Rust and the Delta Chat core.", "sha": "bb"}
+  ]
+}

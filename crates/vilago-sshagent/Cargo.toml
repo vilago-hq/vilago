@@ -1,0 +1,25 @@
+[package]
+name = "vilago-sshagent"
+version.workspace = true
+edition.workspace = true
+# NOT the workspace default: this is the harness's own code, AGPL as
+# crates/vilago is (#1634). See LICENSE.
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+description = "The harness's confined child processes: one grant's SSH agent (`vilago ssh-agent`) and the clean-up of agents' build folders (`vilago clean-builds`)."
+
+# **Nothing here is new to the tree** (#1634): each is already in Cargo.lock,
+# at the version crates/vilago takes.
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.23.1"
+ed25519-dalek = "2.1.1"
+ring = "0.17"
+zeroize = "1.8"
+vilago-sandbox = { path = "../vilago-sandbox" }
+
+[dev-dependencies]
+vilago-core = { path = "../vilago-core", features = ["test-support"] }

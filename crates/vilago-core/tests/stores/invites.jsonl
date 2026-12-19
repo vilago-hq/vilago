@@ -1,0 +1,17 @@
+{"seq":1,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask@x","at":1759400000,"name":"Ann"}
+{"seq":2,"kind":"asked","proposal":1,"msg":90,"at":1759400001}
+{"seq":3,"kind":"declined","proposal":1,"at":1759400002}
+{"seq":4,"kind":"refused","proposal":1,"reason":"not in a one-to-one","at":1759400003}
+{"seq":5,"kind":"requested","proposal":1,"at":1759400004}
+{"seq":6,"kind":"made","request":5,"account":3,"id":"ann","prefix":"a","provider":"openrouter","model":"z-ai/glm-5.3-flash","at":1759400005}
+{"seq":7,"kind":"made","request":5,"account":4,"id":"bob","prefix":"b","provider":"claude-code","at":1759400006}
+{"seq":8,"kind":"joined","request":5,"key":"7C2D9E","profile":"Ann","address":"ann@x","at":1759400007}
+{"seq":9,"kind":"turned","request":5,"key":null,"profile":"Ann","address":"ann2@x","at":1759400008}
+{"seq":10,"kind":"cancel_asked","request":5,"at":1759400009}
+{"seq":11,"kind":"ended","request":5,"why":"cancelled","at":1759400010}
+{"seq":12,"kind":"ended","request":6,"why":"expired","at":1759400011}
+{"seq":13,"kind":"failed","request":5,"reason":"chatmail refused","at":1759400012}
+{"seq":14,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask@x","at":1759400000,"name":"Ann","confirm":true}
+{"seq":15,"kind":"asked","proposal":14,"msg":0,"at":1759400001,"row":"t5","line":9}
+{"seq":16,"kind":"declined","proposal":1,"at":1759400002,"reason":"lapsed before approvals moved to the Tasks app"}
+{"seq":17,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask@x","at":1759400013,"name":"Invitee","reason":"for the garden","labelled":true}

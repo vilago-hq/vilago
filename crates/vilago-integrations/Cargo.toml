@@ -1,0 +1,42 @@
+[package]
+name = "vilago-integrations"
+version.workspace = true
+edition.workspace = true
+# NOT the workspace default. This is the harness's own code, moved out of
+# crates/vilago as it was (#1633), and it keeps the harness's licence. See
+# LICENSE.
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+description = "A person's integrations in the Vilago harness: their connections, calendar, mail and Bluesky."
+
+[features]
+# **The stand-ins vilago's tests set** (#683's pattern): `calendar`'s
+# `reach_calendars_at` and the rest, checked at the top of production
+# functions, and `bluesky`'s stand-in Bluesky (`stand_ins`). `#[cfg(test)]` is off in a dependency, so they are built under
+# this instead, which vilago names only in its [dev-dependencies]: a build
+# that is not a test leaves them out.
+test-support = ["vilago-core/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+chrono = "0.4"
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+toml.workspace = true
+vilago-core = { path = "../vilago-core" }
+vilago-sandbox = { path = "../vilago-sandbox" }
+vilago-tools = { path = "../vilago-tools" }
+# **Bluesky's** (#1633), each at the version crates/vilago takes, so nothing
+# new comes into Cargo.lock.
+base64 = "0.23.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# **mxr's store, read, and its Gmail cursor put back** (#2012), at the
+# version and features vilago-core takes, so nothing new is built.
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[dev-dependencies]
+# A test in `mail_send` makes a token with it, as before the move.
+getrandom = "0.2"
+vilago-core = { path = "../vilago-core", features = ["test-support"] }

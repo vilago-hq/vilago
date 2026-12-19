@@ -1,0 +1,64 @@
+# **What the founder tries after an update** (#1014;
+# docs/designs/2026-10-11-live-checks-lld.md).
+#
+# Add a check with a PR whose change a person can see. At its first boot on
+# an install, each check here that the install has not posted becomes a row
+# for the founder: "Test: <title>", with the steps as its note.
+# - id: the issue it checks, one word. Never reuse one: an id posted before
+#   is not posted again.
+# - title: at most 54 characters ("Test: " is put before it).
+# - needs (optional): "pebble-door" holds it until a boot where
+#   VILAGO_PEBBLE_URL opens the ring's door, and "proxy" until a boot with
+#   the proxy running ([proxy] in config.toml).
+# - steps: at most 392 characters, in plain words, ending in something the
+#   founder can see happen. Every row's note then says how to answer, in the
+#   card's words: Done if it worked (the row is Closed), a note saying what
+#   happened if not (it stays open), Delete to skip it (deleted).
+# Remove a check once it has been tried on home and on base.
+
+[[check]]
+id = "884"
+title = "Answer a row an agent asked of you"
+steps = """
+1. In a chat with an agent, ask it: "Put a row on the board asking me to pick a color, and say in it that you'll write me a one-line poem about the color I pick."
+2. On the Board, open that row in Needs you, tap Decided…, write a color, and tap Decided… again.
+3. Within about a minute the agent should send you the poem, without being asked again.
+"""
+
+[[check]]
+id = "1017"
+title = "Link iCloud, then mail and a test event"
+steps = """
+1. In Setup, under Mail & Calendar, tap Set up beside iCloud Mail & Calendar and follow the steps.
+2. Ask an agent to email you a one-line hello from your iCloud address. Say yes when it asks.
+3. Ask it to put "vilago test" on your iCloud calendar tomorrow at noon, then to delete it.
+"""
+
+[[check]]
+id = "1023"
+title = "Connect your Pebble ring, then send a voice note"
+needs = "pebble-door"
+steps = """
+1. In Setup, under Connections, tap Set up beside Pebble Index, pick an agent and tap Make my link.
+2. In the Pebble app, open Index, then the webhook for Hold & talk. Paste the link from your chat, choose Transcription only, and tap Send test event.
+3. Hold your ring and say "call me in two minutes". The note shows in your chat with the agent you picked, and it calls you.
+"""
+
+[[check]]
+id = "1105"
+title = "The Board's icon bar, on every page"
+steps = """
+1. On the Board, open a task: the icon bar stays at the bottom, Work lit. Go back and tap +: the bar stays, Cancel and Add just above it.
+2. Type a few words, tap another icon, come back and tap +: your words are still there.
+3. Scroll to the end of a long task: its last line sits above the bar. With the keyboard up on New task, the notes box is still in view.
+"""
+
+[[check]]
+id = "1263"
+title = "Agents use GitHub through the proxy"
+needs = "proxy"
+steps = """
+1. In a chat with an agent that works on code, ask it to run `gh api user --jq .login`. It prints your GitHub name.
+2. Ask it to push an empty commit to a new branch of a repo it works in, then delete the branch. Both work.
+3. Ask it to run `echo $GH_TOKEN`. It shows vilago-secret:_github, never your token.
+"""

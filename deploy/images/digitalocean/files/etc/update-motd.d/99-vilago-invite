@@ -1,0 +1,29 @@
+#!/bin/sh
+# Vilago in the login message (#1794, #1795): the invite until you remove it;
+# that it's still being set up, on the first boot; and if the first boot
+# didn't set it up, how to try again. The same as deploy/cloud-init.yaml's
+# copy: keep the two in step.
+TRY="curl -fsSL https://vilago.dev/install.sh | sh"
+if [ -r /root/vilago-invite.txt ]; then
+  echo
+  echo "Vilago is running here. To join it:"
+  echo
+  cat /root/vilago-invite.txt
+  echo
+  echo "Once you've joined, you can remove this: rm /root/vilago-invite.txt"
+elif [ ! -e /var/lib/cloud/instance/boot-finished ]; then
+  echo
+  echo "Vilago is still being set up, which takes a few minutes after the"
+  echo "server is made. Its invite will be here, and on the server's console."
+  echo "To watch: tail -f /var/log/cloud-init-output.log"
+  exit 0
+elif ! docker container inspect vilago >/dev/null 2>&1; then
+  echo
+  echo "Vilago didn't finish setting up on this server's first boot. What went"
+  echo "wrong is in /var/log/cloud-init-output.log. To try again, run:"
+  echo
+  echo "  $TRY"
+  exit 0
+fi
+echo
+echo "To update Vilago: $TRY"

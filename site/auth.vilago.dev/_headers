@@ -1,0 +1,15 @@
+/*
+  Strict-Transport-Security: max-age=31536000
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+
+/
+  Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'sha256-PkpJA9Rux8x5yTH+ar0sWt3xNXczq2ZuEtWoAYcVI/8='
+
+/oauth/cb
+  Cache-Control: no-store
+  Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-MusfGKv3TtPP6ayR1ZUSEZGv3WvagNPuxoHFWjSZUyk='; style-src 'sha256-PkpJA9Rux8x5yTH+ar0sWt3xNXczq2ZuEtWoAYcVI/8='
+
+/oauth/client.json
+  Cache-Control: public, max-age=300

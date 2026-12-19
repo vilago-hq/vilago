@@ -1,0 +1,252 @@
+# Toolchain directories a command may reach, granted read-only and put on the
+# PATH of anything the harness runs. Optional, and empty is the ordinary case:
+# `/usr` is granted already, so anything the distribution ships -- python3,
+# node -- needs no entry.
+#
+# Two separate things are needed for a toolchain under $HOME and neither is
+# enough alone. MEASURED under `run`'s grants: `go` by its full path failed with
+# Permission denied (exit 126), because nothing grants $HOME; `go` by name
+# failed with command not found (exit 127), because PATH is fixed.
+#
+# Give the ROOT, not bin/: a compiler finds its lib/ and src/ beside the
+# executable, which is how go locates GOROOT and rustc its sysroot. A path that
+# is not a directory is refused at boot, by name -- a typo here would otherwise
+# do nothing at all and leave `go` missing with no indication why.
+#
+# toolchains = [
+#   "/home/you/.local/share/mise/installs/go/1.27.1",
+#   "/home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu",
+# ]
+
+# The chatmail relay this install's new accounts are made on: each agent's, and
+# an invited person's stand-in. A host name, not a URL; an account is made at
+# https://<chatmail>/new. `vilago setup --chatmail DOMAIN` writes it (without
+# --chatmail, VILAGO_CHATMAIL, else nine.testrun.org), and
+# `vilago config set chatmail DOMAIN` changes it for the accounts made after.
+#
+# chatmail = "nine.testrun.org"
+
+# The key proxy: real tokens stay with the harness, and agents hold placeholders.
+# Taking this section out turns it off, and agents then get real tokens.
+[proxy]
+
+# Vilago providers, and which agent runs on which.
+#
+# `vilago setup` writes a first provider for you, authenticates it, and keeps
+# the key out of this file (in secrets/, mode 600). Hand-editing is what this
+# example is for; both are supported.
+#
+# Lives at $VILAGO_HOME/config.toml, beside the accounts and the timelines,
+# because it holds API keys and the account databases already hold private
+# OpenPGP keys. chmod 600 this file; the directory is 700.
+#
+# Edit and `systemctl --user restart vilago` -- though the file is re-read every
+# turn, so moving an agent between providers takes effect without a restart. It
+# is also read and validated at boot, so a broken file refuses to start rather
+# than failing every turn with nothing saying which setting is wrong.
+
+# THERE IS NO DEFAULT PROVIDER, deliberately: a default is the setting nobody
+# remembers choosing. What an agent runs on is resolved most-deliberate-first:
+#
+#   1. a pin below -- "this one, whatever anyone asks for later"
+#   2. what that agent was created on, or was last switched to
+#   3. the last provider this person chose for anything -- what they mean when
+#      they ask for an agent and do not say
+#   4. the only provider there is, when there is exactly one
+#
+# Otherwise the harness refuses and says how to decide, because guessing between
+# two providers is guessing about somebody's bill. (2) and (3) live in
+# state.json, not here: an agent is put on a provider by being asked for on one
+# ("a developer agent on GLM 5.3 from OpenRouter"), which happens in a chat.
+#
+# OPTIONAL pins, in two forms, most specific first:
+#
+#   "yuki/scout" = "..."   one human's copy of that agent, and nobody else's
+#   scout       = "..."   every human's copy of it
+#
+# Several agents on several providers in the same room is the point: a cheap
+# model for high-frequency triage, a strong one for the work.
+[agents]
+# scout = "local"
+# "yuki/pa" = "openrouter"
+
+# ---------------------------------------------------------------- providers
+# The name on the left is yours to choose; it is what the boot log shows.
+
+[providers.claude-code]
+kind = "claude-code"
+# Sonnet deliberately: MEASURED that Haiku 4.5 does not call tools unprompted,
+# so memory and recall look broken on the cheaper model rather than slower.
+model = "claude-sonnet-5"
+# The REAL binary, never a version-manager shim -- a shim runs `mise use -g` and
+# re-downloads a 98 MB toolchain inside the sandbox on every turn. Omit to find
+# `claude` on PATH, which is still refused if it turns out to be a script.
+#   bin = "/home/you/.local/share/mise/installs/claude/latest/claude"
+bin = "/path/to/the/real/claude/binary"
+# Where to copy the model credential from. Omit for ~/.claude/.credentials.json.
+# credentials = "/path/to/.credentials.json"
+
+# Anything speaking OpenAI Chat Completions: OpenRouter, OpenAI, Ollama, and the
+# providers that adopted the same wire format. No process, so the harness runs
+# the tool loop and holds the conversation.
+#
+# NOTE: `model` here is the PROVIDER's id, not the bare name the Claude Code CLI
+# takes. This is the mistake to expect when switching over.
+
+# [providers.openrouter]
+# kind = "openai-compatible"
+# base_url = "https://openrouter.ai/api/v1"
+# api_key = "sk-or-..."
+# model = "z-ai/glm-5.3-flash"   # never an Anthropic model here: use claude-code for those
+
+# [providers.openai]
+# kind = "openai-compatible"
+# base_url = "https://api.openai.com/v1"
+# api_key = "sk-..."
+# model = "gpt-5.5"
+
+# Local, and no key: an empty bearer token is rejected by some servers and
+# ignored by others, so it is left off entirely rather than sent blank.
+# [providers.local]
+# kind = "openai-compatible"
+# base_url = "http://localhost:11434/v1"
+# model = "qwen3"
+
+# ── Calls ───────────────────────────────────────────────────────────────────
+#
+# The vendor that answers the phone. WITHOUT THIS SECTION NO AGENT CAN TAKE A
+# CALL -- it will hang up immediately and say so in the chat, which is better
+# than ringing out, but it is not the same as being configured.
+#
+# Separate from [providers] on purpose. A realtime voice session is not a chat
+# completion endpoint: it speaks a different protocol, and this is not a thing
+# to assign an agent to. It also means an install whose agents all chat through
+# a routed provider or a CLI adapter can still answer its phones through
+# OpenAI -- which is the case this section exists for.
+#
+# [realtime]
+# # Both optional; these are the defaults, and the only endpoint and model this
+# # has been measured against.
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-realtime-2.1"
+#
+# # One of these two. A file holding the key, one line, relative to $VILAGO_HOME:
+# api_key_file = "secrets/openai"
+# # ...or borrow a provider's key by name, for an install whose chat vendor is
+# # already the same company -- one key in one place, so rotating it is one edit:
+# # key_from = "openai"
+#
+# `key_from` only works for a provider that holds an API key. A SPAWNED provider
+# (claude-code, and whatever a Codex adapter ends up using) authenticates with a
+# copied credentials file scoped to that CLI's own backend, which the realtime
+# endpoint does not accept -- so give [realtime] its own api_key_file instead.
+# That case is refused when the config is read, with the reason, rather than
+# failing mid-call with a 401.
+
+# ---------------------------------------------------------------------------
+# The image model, if you want agents to make or change pictures at all.
+#
+# Like [realtime], it is separate from [providers] and NOT assignable to an
+# agent: an image endpoint is not a chat endpoint for an agent's own turns, and
+# pointing an agent at it for chat would fail naming the wrong thing.
+#
+# Absent is a normal state. The `generate_image` tool is still registered and
+# says it is unconfigured when called, rather than disappearing -- a tool that
+# vanishes teaches an agent it does not exist.
+#
+# **Adding this to a config the running binary predates will refuse the WHOLE
+# file** -- every provider and every agent -- because unknown keys are denied by
+# name. A config refused at boot exits 78 and leaves the service stopped
+# (#484), so the next restart takes the install down. Deploy the build that
+# knows `[images]` first, then add the section.
+#
+# [images]
+# # Both optional; these are the defaults.
+# base_url = "https://openrouter.ai/api/v1"
+# model = "google/gemini-2.5-flash-image"
+#
+# # One of these two, and NOT the inline `api_key = "..."` the provider blocks
+# # above accept -- this section takes a file or a borrowed name only, the same
+# # as [realtime]. Copying the provider pattern here is refused by name.
+# api_key_file = "secrets/openrouter"
+# # ...or borrow a provider's key, so there is one key in one place:
+# # key_from = "openrouter"
+#
+# `key_from` has the same limit it has for [realtime]: a SPAWNED provider
+# authenticates with a copied credentials file scoped to that CLI's own backend,
+# which an image endpoint will not take. Refused when the config is read, with
+# the reason.
+
+# ---------------------------------------------------------------------------
+# The model the rows step runs on, if not each agent's own (#544).
+#
+# After every reply, a step asks whether the message carried work for the
+# board. That is one small decision, and MEASURED on evals/single-turn's 27
+# messages it was right 25 times on deepseek/deepseek-v4.1-flash and 21 on
+# Sonnet. This sends that step to one model instead of the agent's.
+#
+# It applies only to an agent on one of THESE providers that is
+# OpenAI-compatible. An agent on a spawned CLI keeps its rows step there, and
+# an agent on a person's own provider keeps its rows on it, so the install
+# never pays for a person's rows. Absent, every rows step runs on the agent's
+# own model.
+#
+# An Anthropic model through OpenRouter is refused, as everywhere.
+#
+# **Adding this to a config the running binary predates will refuse the WHOLE
+# file** -- unknown keys are denied by name. A config refused at boot exits 78
+# and leaves the service stopped (#484), so the next restart takes the install
+# down. Deploy the build that knows `[rows]` first, then add the section.
+#
+# [rows]
+# provider = "openrouter"
+# model = "deepseek/deepseek-v4.1-flash"
+
+# ---------------------------------------------------------------------------
+# The supersession judge (#1296; docs/designs/2026-10-29-supersession.md).
+#
+# It answers one YES or NO: does a message that arrived while a turn ran
+# replace what the turn is doing? On YES the turn is stopped, and the next
+# turn answers both. `vilago supersede-check CASES.jsonl` runs it over
+# labelled cases and prints counts, never their text.
+#
+# **On by default** (step 8, docs/designs/2026-10-30-supersession-step8.md;
+# Yuki, 2026-10-30), with no section at all: the judge is the founder's first
+# connection with a default -- `claude -p` with claude-haiku-5-5 on Claude,
+# openai/gpt-6.1-sol on OpenRouter -- that resolves, Claude first, and within
+# a kind what they added in Setup or chat (newest first), then their
+# providers.toml, then these providers. Ollama Cloud, an Ollama of your own,
+# and Codex have none. Boot says which: "supersession: on (claude-yuki,
+# claude-haiku-5-5, by default)". `off = true` turns it off.
+#
+# Naming a provider here (one of the above) wins, on `model`, or on its
+# kind's default when `model` is left out. A provider that isn't above, a
+# Codex provider, a timeout of 0, or a Claude login that can't be read means
+# off, said at boot, and nothing else changes. A Claude Code judge whose CLI
+# refuses the judge's flags at boot is off.
+#
+# A binary from before step 8 needs `provider` and `model` and refuses `off`,
+# and one from before step 2 refuses the section: take out what it can't read
+# before rolling back.
+#
+# [supersede]
+# off = true
+# provider = "claude-code"
+# model = "claude-haiku-5-5"
+# timeout_secs = 30
+
+# **Files people send in chat** are copied into the conversation folder at
+# `inbox/chat/` so an agent can open them. `max_mib` is the largest one copied
+# (default 50); 0 turns copying off. A copy is also refused when less than 1 GiB
+# would stay free. Remove this section before rolling back to a binary that
+# predates it: unknown keys are denied.
+#
+# [attachments]
+# max_mib = 50
+
+# **Ponto's sign-ins on your own apps** (step 13b): a catalog entry's id, to
+# the public client id of an app you registered with device flow on. Used
+# instead of the one this build ships, or where it ships none. A public
+# client has no secret.
+# [ponto.client_ids]
+# github = "Ov23liExample0123"

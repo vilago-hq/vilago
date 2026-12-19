@@ -1,0 +1,52 @@
+Vilago is released under two licenses, split by what the code is.
+
+  crates/vilago                 GNU Affero General Public License v3.0 or later
+  (the harness binary)          see LICENSE-AGPL-3.0.txt
+  crates/vilago-integrations    (the harness's integrations, moved out of
+                                crates/vilago, #1633)
+  crates/vilago-sshagent        (its SSH broker and clean-up child, moved
+                                out of crates/vilago, #1634)
+  crates/vilago-home            (its state, config, accounts and dc-core door,
+                                moved out of crates/vilago, #1641)
+
+  crates/vilago-core            Mozilla Public License Version 2.0
+  crates/vilago-tools           see LICENSE-MPL-2.0.txt
+  crates/vilago-board
+  crates/vilago-mcp
+  crates/vilago-sandbox
+  crates/vilago-proxy
+  crates/vilago-openai
+  crates/vilago-browser
+  crates/vilago-calls
+  crates/vilago-reviewer
+  crates/vilago-voice
+
+Anything else in this repository — documentation, deploy scripts, spikes — is
+AGPL-3.0-or-later along with the harness.
+
+Except deploy/images/digitalocean/scripts/90-cleanup.sh and 99-img-check.sh,
+which are DigitalOcean's, unchanged, under the Apache License 2.0: see
+deploy/images/digitalocean/scripts/LICENSE-digitalocean.md.
+
+Why the split, so it is not rediscovered:
+
+  The harness is the product, and the realistic way for it to be taken closed
+  is for someone to host a modified copy and distribute nothing. Plain GPL does
+  not reach that, because its obligations trigger on conveying a copy; AGPL
+  section 13 does, because it triggers on letting users interact with a
+  modified version over a network.
+
+  The libraries are the opposite case. Copyleft on a Rust library makes it
+  unusable by most of the ecosystem, since depending on it would force the
+  dependent's whole work to the same terms. MPL-2.0 is file-level copyleft: a
+  company that modifies these files must publish those changes, while its own
+  code is untouched. That is the same license dc-core uses, so the tree is
+  coherent.
+
+  MPL-2.0 needs no "or later" suffix. Section 10.2 of the license already
+  allows use under later versions by its own terms, which is why there is no
+  MPL-2.0-or-later SPDX identifier.
+
+dc-core (deltachat-core-rust) is MPL-2.0 and is linked into the harness. MPL
+section 3.3 permits that combination under a Secondary License, which AGPL-3.0
+is; deltachat-desktop is GPL-3.0 over the same core.

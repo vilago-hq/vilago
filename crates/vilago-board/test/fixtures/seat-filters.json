@@ -1,0 +1,168 @@
+{
+ "selfAddr": "yukis-hash",
+ "selfName": "Yuki",
+ "updates": [
+  {
+   "type": "facts",
+   "v": 6,
+   "people": {
+    "yuki": [
+     "yukis-hash"
+    ]
+   },
+   "standing": {
+    "agent": "j1",
+    "allowed": []
+   },
+   "rows": [
+    {
+     "id": "t1",
+     "verb": "do",
+     "pointer": "docs/plan.md",
+     "title": "make a new agent",
+     "state": "open",
+     "from": "j1",
+     "to": "yuki",
+     "fromName": "j1",
+     "toName": "Yuki",
+     "legal": [
+      "claim",
+      "close",
+      "decide",
+      "decline",
+      "fail",
+      "reassign",
+      "cancel"
+     ],
+     "notes": [
+      {
+       "by": "j1",
+       "act": "asked",
+       "at": 1790000000,
+       "text": "Choose what it is for and what it runs on."
+      }
+     ],
+     "updatedAt": 1790000000
+    },
+    {
+     "id": "t2",
+     "verb": "do",
+     "pointer": "PR #812",
+     "title": "review the Rust core change",
+     "state": "claimed",
+     "from": "j1",
+     "to": "yuki",
+     "fromName": "j1",
+     "toName": "Yuki",
+     "legal": [
+      "claim",
+      "close",
+      "decide",
+      "decline",
+      "fail",
+      "reassign",
+      "cancel"
+     ],
+     "notes": [],
+     "updatedAt": 1790000000
+    },
+    {
+     "id": "t3",
+     "verb": "do",
+     "pointer": "release notes",
+     "title": "draft the release announcement",
+     "state": "open",
+     "from": "sam",
+     "to": "j1",
+     "fromName": "Sam",
+     "toName": "j1",
+     "legal": [
+      "claim",
+      "close",
+      "decide",
+      "decline",
+      "fail",
+      "reassign",
+      "cancel"
+     ],
+     "notes": [],
+     "updatedAt": 1790000000,
+     "room": "Release"
+    },
+    {
+     "id": "t4",
+     "verb": "do",
+     "pointer": "CI",
+     "title": "fix the flaky CI test",
+     "state": "failed",
+     "from": "yuki",
+     "to": "j1",
+     "fromName": "Yuki",
+     "toName": "j1",
+     "legal": [
+      "claim",
+      "close",
+      "decide",
+      "decline",
+      "fail",
+      "reassign",
+      "cancel"
+     ],
+     "notes": [
+      {
+       "by": "j1",
+       "act": "failed",
+       "at": 1790000000,
+       "text": "It passes alone and fails under load."
+      }
+     ],
+     "updatedAt": 1790000000,
+     "room": "Team"
+    },
+    {
+     "id": "t5",
+     "verb": "do",
+     "pointer": "live calls",
+     "title": "add a key for live calls",
+     "state": "closed",
+     "from": "j1",
+     "to": "yuki",
+     "fromName": "j1",
+     "toName": "Yuki",
+     "legal": [],
+     "notes": [
+      {
+       "by": "yuki",
+       "act": "closed",
+       "at": 1790000000,
+       "text": "Added."
+      }
+     ],
+     "updatedAt": 1790000000
+    },
+    {
+     "id": "t6",
+     "verb": "do",
+     "pointer": "venue",
+     "title": "book the venue",
+     "state": "cancelled",
+     "from": "sam",
+     "to": "j1",
+     "fromName": "Sam",
+     "toName": "j1",
+     "legal": [],
+     "notes": [
+      {
+       "by": "sam",
+       "act": "cancelled",
+       "at": 1790000000,
+       "text": "Sam booked it."
+      }
+     ],
+     "updatedAt": 1790000000,
+     "room": "Release"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,16 @@
+{
+  "selfAddr": "yukis-hash",
+  "selfName": "Yuki",
+  "updates": [
+    {"type": "facts", "v": 6,
+     "people": {"yuki": ["yukis-hash"]},
+     "standing": {"agent": "j1", "allowed": []},
+     "rows": [
+       {"id": "t1", "verb": "do", "pointer": "docs/plan.md", "title": "make a new agent", "state": "open",
+        "from": "j1", "to": "yuki", "fromName": "j1", "toName": "Yuki",
+        "legal": ["claim", "close", "decide", "decline", "fail", "reassign", "cancel"],
+        "notes": [{"by": "j1", "act": "asked", "at": 1790000000, "text": "Choose what it is for and what it runs on."}],
+        "updatedAt": 1790000000}
+     ]}
+  ]
+}

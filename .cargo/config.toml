@@ -1,0 +1,9 @@
+# **Test threads get the stack production's runtime workers get** (8 MiB,
+# `crates/vilago/src/main.rs` WORKER_STACK). A `#[tokio::test]`'s own future is
+# polled on the test thread, so a test that walks a message carries the whole
+# walk's poll chain on it -- MEASURED 2026-10-06: over 2 MiB in a debug build
+# once #882 grew `on_message`, where libtest's default thread is 2 MiB. Sized to
+# match production rather than to make a test pass: a test with less stack
+# than production fails for a reason production does not have.
+[env]
+RUST_MIN_STACK = "8388608"

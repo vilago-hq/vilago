@@ -1,0 +1,40 @@
+{
+  "selfAddr": "yukis-hash",
+  "selfName": "Yuki",
+  "updates": [
+    {"type": "facts", "v": 15,
+     "people": {"yuki": ["yukis-hash"], "sam": ["sams-hash"]},
+     "standing": {"agent": "j1", "allowed": []},
+     "confirms": [{"ref": "installs:13", "asked": {"kind": "install", "agent": "j1", "body": "Install agent-browser? npm:agent-browser 0.4.2", "yes": "Install it", "no": "Don't install it", "at": 1791400100}}],
+     "rows": [
+       {"id": "t5", "verb": "decide", "pointer": "aqua:BurntSushi/ripgrep", "room": "Dev Crew", "title": "install ripgrep", "state": "open",
+        "from": "j1", "to": "yuki", "fromName": "j1", "toName": "Yuki", "legal": [], "updatedAt": 1791400000,
+        "approval": {"ref": "installs:12", "decide": true, "asked": {"kind": "install", "agent": "j1", "body": "j1 asks to install ripgrep.", "yes": "Install it", "no": "Don't install it", "reason": "To search the logs faster.", "at": 1791400000}}},
+       {"id": "t9", "verb": "do", "pointer": "", "title": "set up Gmail & Calendar", "opens": "setup-gmail", "state": "open",
+        "from": "j1", "to": "yuki", "fromName": "j1", "toName": "Yuki",
+        "legal": ["claim", "close", "decide", "decline", "fail", "reassign", "cancel"],
+        "notes": [{"by": "j1", "act": "asked", "at": 1791300000, "text": "Your agents can read your Gmail and your Google Calendar."}],
+        "updatedAt": 1791300000},
+       {"id": "t4", "verb": "do", "pointer": "https://github.com/deltachat/core/pull/6789", "title": "review the Rust core change", "state": "claimed",
+        "from": "yuki", "to": "j1", "fromName": "Yuki", "toName": "j1", "room": "Dev Crew",
+        "legal": ["cancel"],
+        "notes": [{"by": "Yuki", "act": "asked", "at": 1791380000, "text": "Look at the key rotation part first."}, {"by": "j1", "act": "noted", "at": 1791390000, "text": "Reading it now. The keys change touches three modules."}],
+        "updatedAt": 1791390000},
+       {"id": "t3", "verb": "do", "pointer": "", "title": "draft the release announcement", "state": "open",
+        "from": "sam", "to": "s1", "fromName": "Sam", "toName": "s1", "room": "Dev Crew",
+        "legal": ["claim", "close", "decide", "decline", "fail", "reassign", "cancel"],
+        "notes": [{"by": "Sam", "act": "asked", "at": 1791200000, "text": "For Thursday's release."}],
+        "updatedAt": 1791200000},
+       {"id": "t2", "verb": "find_out", "pointer": "", "title": "find the Spotify sign-in link", "state": "closed",
+        "from": "yuki", "to": "j3", "fromName": "Yuki", "toName": "j3", "forName": "Yuki",
+        "legal": ["reopen"],
+        "notes": [{"by": "j3", "act": "finished", "at": 1791350000, "text": "Here it is: https://accounts.spotify.com/login It expires in 10 minutes."}],
+        "updatedAt": 1791350000},
+       {"id": "t1", "verb": "do", "pointer": "", "title": "book the meeting room", "state": "failed",
+        "from": "yuki", "to": "j1", "fromName": "Yuki", "toName": "j1",
+        "legal": ["reopen"],
+        "notes": [{"by": "j1", "act": "could not do it", "at": 1791100000, "text": "The calendar is read-only for me."}],
+        "updatedAt": 1791100000}
+     ]}
+  ]
+}

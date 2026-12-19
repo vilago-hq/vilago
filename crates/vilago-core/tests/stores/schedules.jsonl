@@ -1,0 +1,19 @@
+{"act":"created","seq":1,"at":1759400000,"schedule":{"id":"s1","conv":"room-1","cron":"0 8 * * *","prompt":"post the morning summary","recurring":true,"created_at":1759400000,"created_by":"yuki","expires_at":1760000000,"fire_at":null,"last_fired":1759390000,"told_refused":true,"may_call":true}}
+{"act":"created","seq":2,"at":1759400001,"schedule":{"id":"s2","conv":"room-1","cron":"","prompt":"remind me","recurring":false,"created_at":1759400001,"created_by":"ann","expires_at":null,"fire_at":1759410000,"last_fired":null}}
+{"act":"fired","seq":3,"at":1759400002,"id":"s1"}
+{"act":"refused","seq":4,"at":1759400003,"id":"s1"}
+{"act":"missed","seq":5,"at":1759400004,"id":"s1","why":"the harness was down"}
+{"act":"deleted","seq":6,"at":1759400005,"id":"s2"}
+{"act":"created","seq":7,"at":1759400006,"schedule":{"id":"s7","conv":"room-1","cron":"0 9 * * *","prompt":"remind me about the pool","recurring":true,"created_at":1759400006,"created_by":"yuki","expires_at":null,"fire_at":null,"last_fired":null,"told_refused":false,"envoy":{"human":"yuki","agent":"e1"},"visitor":{"key":"AAAA1111BBBB2222CCCC3333DDDD4444EEEE5555","name":"Ann"}}}
+{"act":"created","seq":8,"at":1759400007,"schedule":{"id":"s8","conv":"room-1","cron":"0 7 * * 1-5","prompt":"Morning news","recurring":true,"created_at":1759400007,"created_by":"yuki","expires_at":null,"fire_at":null,"last_fired":null,"told_refused":false,"timing":{"kind":"repeat","repeat":{"rule":{"type":"weekly","every":2,"days":["mon","wed"]},"until":"2027-06-30"},"times":["07:00","17:30"],"from":"2026-10-30"},"edited_at":1759400010}}
+{"act":"edited","seq":9,"at":1759400008,"id":"s8","by":"yuki","prompt":"Morning news, and the weather","timing":{"timing":{"kind":"hourly","every_min":30,"between":{"from":"07:00","to":"22:00"},"until":"2026-12-18"},"expires_at":1797580800}}
+{"act":"edited","seq":10,"at":1759400009,"id":"s8","by":"yuki","timing":{"timing":{"kind":"once","day":"2026-11-05","at":"08:30"},"fire_at":1793892600}}
+{"act":"edited","seq":11,"at":1759400010,"id":"s8","by":"yuki","prompt":"Morning news"}
+{"act":"created","seq":12,"at":1759400011,"schedule":{"id":"s12","conv":"room-1","cron":"*/15 * * * *","prompt":"Check UA 123","recurring":true,"created_at":1759400011,"created_by":"yuki","expires_at":null,"fire_at":null,"last_fired":null,"told_refused":false,"quiet":true,"news":"the time, gate or status changes"}}
+{"act":"noted","seq":13,"at":1759400012,"id":"s12","text":"on time, gate B9"}
+{"act":"told","seq":14,"at":1759400013,"id":"s12","text":"UA 123 now leaves from gate B12"}
+{"act":"failing","seq":15,"at":1759400014,"id":"s12","failing":true}
+{"act":"ended","seq":16,"at":1759400015,"id":"s12","line":"UA 123 landed at 5:32 pm. I've stopped checking."}
+{"act":"created","seq":17,"at":1759400016,"schedule":{"id":"s17","conv":"d:j2@x|yuki@x","cron":"","prompt":"Tell me when Ana emails me","recurring":false,"created_at":1759400016,"created_by":"yuki","expires_at":null,"fire_at":null,"last_fired":null,"told_refused":false,"quiet":true,"news":"a mail from Ana","on_mail":{"from":["ana@example.org"],"subject":["thursday"]}}}
+{"act":"looked","seq":18,"at":1759400017,"id":"s17","seen":["<m0@example.org>"]}
+{"act":"looked","seq":19,"at":1759400018,"id":"s17","seen":["<m1@example.org>"],"woke":true}

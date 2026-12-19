@@ -1,0 +1,11 @@
+{"seq":1,"kind":"proposed","human":"yuki","agent":"j1","conv":"room-1","at":1759400000,"task":"t1","for_whom":"ann","by":{"human":"ann","agent":"a1"},"title":"Review the plan","note":"by Friday","pointer":"docs/plan.md","three":true}
+{"seq":2,"kind":"proposed","human":"yuki","agent":"j1","conv":"room-1","at":1759400001,"task":"t2","for_whom":"ann","by":{"human":"ann","agent":"a1"},"title":"From before three","pointer":""}
+{"seq":3,"kind":"asked","proposal":1,"msg":110,"at":1759400002}
+{"seq":4,"kind":"declined","proposal":2,"at":1759400003}
+{"seq":5,"kind":"requested","proposal":1,"at":1759400004}
+{"seq":6,"kind":"expired","proposal":2,"at":1759400005}
+{"seq":7,"kind":"opened","request":5,"at":1759400006}
+{"seq":8,"kind":"failed","request":5,"reason":"the row could not be written","at":1759400007}
+{"seq":9,"kind":"proposed","human":"yuki","agent":"j1","conv":"room-1","at":1759400000,"task":"t1","for_whom":"ann","by":{"human":"ann","agent":"a1"},"title":"Review the plan","note":"by Friday","pointer":"docs/plan.md","three":true,"confirm":true}
+{"seq":10,"kind":"asked","proposal":9,"msg":0,"at":1759400002,"row":"t5","line":9}
+{"seq":11,"kind":"declined","proposal":2,"at":1759400003,"reason":"lapsed before approvals moved to the Tasks app"}

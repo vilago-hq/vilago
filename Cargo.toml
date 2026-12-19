@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "spikes/calls",
+  "crates/vilago-voice",
+]
+
+[workspace.package]
+# Release tags are `vX.Y.Z` and must match this (#488).
+version = "0.1.0"
+edition = "2021"
+# The DEFAULT, which the five library crates take. crates/vilago overrides it
+# with AGPL-3.0-or-later; see LICENSE for why the split exists.
+license = "MPL-2.0"
+repository = "https://github.com/vilago-hq/vilago"
+
+[workspace.dependencies]
+# dc-core is not published to crates.io, so this is a path/git dependency and
+# the workspace MUST carry dc-core's own Cargo.lock: a fresh resolution pulls
+# two semver-incompatible precis-core versions and stun-rs fails to compile
+# with errors that name the wrong crate entirely.
+# See docs/spikes/2026-09-12-dccore-linked.md
+deltachat = { path = "../deltachat-core-rust" }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Already in the tree via dc-core, which writes accounts.toml. TOML rather than
+# JSON for config.toml because an operator edits it by hand and JSON cannot
+# carry the comments that say what a setting is for.
+toml = "0.9"
+
+[profile.dev]
+# **Line tables only, for our own crates** (deploy, Yuki-approved 2026-10-19):
+# a panic's backtrace still names file and line, and the test profile, which
+# inherits this, links in a fraction of the time and space full DWARF took.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# And none for dependencies, which nobody steps through here.
+debug = false
+# **Built optimised** (#1219): dc-core with its crypto and SQLite runs under
+# every test, and our own crates stay unoptimised, so they still build fast.
+# MEASURED on 9f5bb24 in the gate's container: cargo test 957 s -> 797 s,
+# nextest at 12 threads 780 s -> 623 s; the tests built warm 309 s -> 298 s,
+# and 595 s once with the compile cache cold.
+opt-level = 2
+
+[profile.release]
+# Debug info goes; the symbol table stays, so a panic's backtrace names its
+# functions (#488, decided on #197). This is cargo's own default for a release
+# build without `debug` (MEASURED: the binary installed on 2026-09-24 had no
+# .debug_* sections and kept .symtab), written down so that turning `debug` on
+# cannot ship the DWARF.
+strip = "debuginfo"

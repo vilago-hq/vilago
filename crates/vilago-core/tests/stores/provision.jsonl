@@ -1,0 +1,15 @@
+{"seq":1,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"crew","token":"000001","turn":"m:first@x","at":1758900000,"purpose":"watch the deploys","room":false,"persona":{"preamble":"You watch deploys.","wants":["tell me when one fails"]},"provider":"openrouter","model":null}
+{"seq":2,"kind":"asked","proposal":1,"msg":9,"at":1758900001}
+{"seq":3,"kind":"requested","proposal":1,"provider":"openrouter","model":null,"room":false}
+{"seq":4,"kind":"created","request":3,"agent":"j2"}
+{"seq":5,"kind":"introduced","request":3}
+{"seq":6,"kind":"declined","proposal":1,"at":1758900002}
+{"seq":7,"kind":"failed","request":3,"reason":"chatmail refused"}
+{"seq":8,"kind":"requested","proposal":0,"provider":"claude-code","model":"opus","human":"ann","asked_by":"a1","conv":"room-2","purpose":"keep the notes","room":true,"persona":{"preamble":"You keep notes.","wants":["a summary each evening"]}}
+{"seq":9,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"crew","token":"000002","turn":"m:second@x","at":1758900003,"purpose":"a proposal from before room, persona, provider and model"}
+{"seq":10,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"yuki-j1","token":"00000a","turn":"g:the Tasks app:1759500000000000000:0","at":1759500000,"purpose":"Delta Chat developer","room":false,"persona":{"preamble":"","wants":[]},"provider":"router","model":null,"job":{"title":"Delta Chat developer","details":"Expertise includes Rust and the Delta Chat core."},"card":{"account":3,"msg":41},"request":"3f9a0c1d2e4b5a69","row":"t5"}
+{"seq":11,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"crew","token":"00000b","turn":"m:third@x","at":1759500001,"purpose":"present nulls for the fields #804 added","room":false,"persona":{"preamble":"You watch deploys.","wants":["tell me when one fails"]},"provider":"openrouter","model":null,"job":null,"card":null,"request":null,"row":null}
+{"seq":12,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"crew","token":"000001","turn":"m:first@x","at":1758900000,"purpose":"watch the deploys","room":false,"persona":{"preamble":"You watch deploys.","wants":["tell me when one fails"]},"provider":"openrouter","model":null,"confirm":true}
+{"seq":13,"kind":"asked","proposal":12,"msg":0,"at":1758900001,"row":"t5","line":9}
+{"seq":14,"kind":"declined","proposal":1,"at":1758900002,"reason":"lapsed before approvals moved to the Tasks app"}
+{"seq":15,"kind":"hello_failed","request":3,"reason":"the provider is down"}

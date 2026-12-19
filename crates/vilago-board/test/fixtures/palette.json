@@ -1,0 +1,154 @@
+{
+ "about": "Vilago's 14 warm colours for agent and group icons, tags and accents. 'hex' is the solid; 'pattern' is the lighter shade patterns are drawn in (style B, Yuki's pick). Ochre and Sage use richer pattern shades than the plain 42% mix toward cream #F8F5EE. 'darker' is style A's shade, kept for reference. L, C, h are OKLCH. See brand-guide.md and issue #1868.",
+ "colours": [
+  {
+   "name": "Rose",
+   "hex": "#C46F87",
+   "pattern": "#DDA7B1",
+   "darker": "#A3516A",
+   "L": 0.643,
+   "C": 0.11,
+   "h": 2.5
+  },
+  {
+   "name": "Brick",
+   "hex": "#A1383E",
+   "pattern": "#CB8884",
+   "darker": "#801623",
+   "L": 0.493,
+   "C": 0.139,
+   "h": 20.5
+  },
+  {
+   "name": "Terracotta",
+   "hex": "#BC5A2D",
+   "pattern": "#D99C80",
+   "darker": "#9B3C03",
+   "L": 0.58,
+   "C": 0.139,
+   "h": 43.4
+  },
+  {
+   "name": "Apricot",
+   "hex": "#C38654",
+   "pattern": "#DBB495",
+   "darker": "#A36836",
+   "L": 0.671,
+   "C": 0.1,
+   "h": 59.3
+  },
+  {
+   "name": "Walnut",
+   "hex": "#735740",
+   "pattern": "#A99685",
+   "darker": "#563C26",
+   "L": 0.48,
+   "C": 0.051,
+   "h": 60.6
+  },
+  {
+   "name": "Ochre",
+   "hex": "#987A00",
+   "pattern": "#D3AB4E",
+   "darker": "#765E00",
+   "L": 0.591,
+   "C": 0.121,
+   "h": 91.5
+  },
+  {
+   "name": "Moss",
+   "hex": "#527435",
+   "pattern": "#95A981",
+   "darker": "#375717",
+   "L": 0.518,
+   "C": 0.099,
+   "h": 132.4
+  },
+  {
+   "name": "Sage",
+   "hex": "#5AA183",
+   "pattern": "#8BC7A9",
+   "darker": "#3B8266",
+   "L": 0.654,
+   "C": 0.086,
+   "h": 164.8
+  },
+  {
+   "name": "Teal",
+   "hex": "#006869",
+   "pattern": "#78A19F",
+   "darker": "#00494A",
+   "L": 0.469,
+   "C": 0.08,
+   "h": 195.9
+  },
+  {
+   "name": "Lake",
+   "hex": "#378197",
+   "pattern": "#8BB1BB",
+   "darker": "#116479",
+   "L": 0.566,
+   "C": 0.08,
+   "h": 220.5
+  },
+  {
+   "name": "Sky",
+   "hex": "#7595BE",
+   "pattern": "#ABBDD3",
+   "darker": "#58779E",
+   "L": 0.661,
+   "C": 0.071,
+   "h": 254.9
+  },
+  {
+   "name": "Heather",
+   "hex": "#826EA5",
+   "pattern": "#B2A5C4",
+   "darker": "#655186",
+   "L": 0.579,
+   "C": 0.086,
+   "h": 300.5
+  },
+  {
+   "name": "Plum",
+   "hex": "#7F4A78",
+   "pattern": "#B28FA9",
+   "darker": "#612E5B",
+   "L": 0.488,
+   "C": 0.096,
+   "h": 331.9
+  },
+  {
+   "name": "Stone",
+   "hex": "#887F74",
+   "pattern": "#B6AFA5",
+   "darker": "#6B6258",
+   "L": 0.601,
+   "C": 0.02,
+   "h": 72.9
+  }
+ ],
+ "accents": {
+  "paper": "#F8F5EE",
+  "cream": "#EFE3CD",
+  "window_glow": "#FED675",
+  "gold": "#EFAD33",
+  "deep_teal": "#1E3D42"
+ },
+ "ui": {
+  "light": {
+   "page": "#F8F5EE",
+   "surface": "#FFFFFF",
+   "text": "#2A2622",
+   "rule": "#DDD6C9",
+   "link": "#A1383E"
+  },
+  "dark": {
+   "page": "#17181A",
+   "surface": "#1F2022",
+   "text": "#EDE8DF",
+   "rule": "#3A3835",
+   "link": "#D99C80"
+  }
+ }
+}

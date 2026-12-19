@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:caldav="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ical="http://apple.com/ns/ical/">
+ <D:response xmlns:carddav="urn:ietf:params:xml:ns:carddav" xmlns:cm="http://cal.me.com/_namespace/" xmlns:md="urn:mobileme:davservices">
+  <D:href>/calendar/dav/yuki%40gmail.com/user/</D:href>
+  <D:propstat>
+   <D:status>HTTP/1.1 200 OK</D:status>
+   <D:prop>
+    <D:group-membership>
+     <D:href>/calendar/dav/imp1@import.calendar.google.com/user/calendar-proxy-read/</D:href>
+     <D:href>/calendar/dav/friend1@gmail.com/user/calendar-proxy-write/</D:href>
+     <D:href>/calendar/dav/cal1@group.calendar.google.com/user/calendar-proxy-write/</D:href>
+     <D:href>/calendar/dav/friend2@gmail.com/user/calendar-proxy-write/</D:href>
+     <D:href>/calendar/dav/cal2@group.calendar.google.com/user/calendar-proxy-write/</D:href>
+     <D:href>/calendar/dav/imp2@import.calendar.google.com/user/calendar-proxy-read/</D:href>
+     <D:href>/calendar/dav/imp3@import.calendar.google.com/user/calendar-proxy-read/</D:href>
+     <D:href>/calendar/dav/imp4@import.calendar.google.com/user/calendar-proxy-read/</D:href>
+    </D:group-membership>
+   </D:prop>
+  </D:propstat>
+ </D:response>
+</D:multistatus>
+

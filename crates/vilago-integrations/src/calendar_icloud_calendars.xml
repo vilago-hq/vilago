@@ -1,0 +1,477 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<multistatus xmlns="DAV:">
+
+    
+    
+    <response xmlns="DAV:">
+        <href>/10000001/calendars/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/></resourcetype>
+                            
+                        
+                            
+                                <displayname xmlns="DAV:">Calendar 1</displayname>
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VEVENT' xmlns='urn:ietf:params:xml:ns:caldav'/><comp name='VTODO' xmlns='urn:ietf:params:xml:ns:caldav'/><comp name='VFREEBUSY' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><write/></privilege><privilege><write-properties/></privilege><privilege><write-content/></privilege><privilege><bind/></privilege><privilege><unbind/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+    </response>
+    
+    
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-1/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/></resourcetype>
+                            
+                        
+                            
+                                <displayname xmlns="DAV:">Calendar 2</displayname>
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VTODO' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><write/></privilege><privilege><write-properties/></privilege><privilege><write-content/></privilege><privilege><bind/></privilege><privilege><unbind/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-2/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/><shared-owner xmlns="http://calendarserver.org/ns/"/></resourcetype>
+                            
+                        
+                            
+                                <displayname xmlns="DAV:">Calendar 3</displayname>
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VTODO' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><write/></privilege><privilege><write-properties/></privilege><privilege><write-content/></privilege><privilege><bind/></privilege><privilege><unbind/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-3/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/></resourcetype>
+                            
+                        
+                            
+                                <displayname xmlns="DAV:">Calendar 4</displayname>
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VTODO' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><write/></privilege><privilege><write-properties/></privilege><privilege><write-content/></privilege><privilege><bind/></privilege><privilege><unbind/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-4/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/></resourcetype>
+                            
+                        
+                            
+                                <displayname xmlns="DAV:">Calendar 5</displayname>
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VTODO' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><write/></privilege><privilege><write-properties/></privilege><privilege><write-content/></privilege><privilege><bind/></privilege><privilege><unbind/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-5/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/></resourcetype>
+                            
+                        
+                            
+                                <displayname xmlns="DAV:">Calendar 6</displayname>
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VEVENT' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><write/></privilege><privilege><write-properties/></privilege><privilege><write-content/></privilege><privilege><bind/></privilege><privilege><unbind/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-6/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><schedule-inbox xmlns="urn:ietf:params:xml:ns:caldav"/></resourcetype>
+                            
+                        
+                            
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VEVENT' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><write/></privilege><privilege><write-properties/></privilege><privilege><write-content/></privilege><privilege><bind/></privilege><privilege><unbind/></privilege><privilege><schedule-deliver xmlns="urn:ietf:params:xml:ns:caldav"/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                                    <displayname xmlns="DAV:"/>
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-7/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><notification xmlns="http://calendarserver.org/ns/"/></resourcetype>
+                            
+                        
+                            
+                            
+                        
+                            
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><unbind/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                                    <displayname xmlns="DAV:"/>
+                                
+                            
+                                
+                                    <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"/>
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+        <response xmlns="DAV:">
+            <href>/10000001/calendars/cal-8/</href>
+            
+                <propstat>
+                    <prop>
+                        
+                            
+                                <resourcetype xmlns="DAV:"><collection/><schedule-outbox xmlns="urn:ietf:params:xml:ns:caldav"/></resourcetype>
+                            
+                        
+                            
+                            
+                        
+                            
+                                <supported-calendar-component-set xmlns="urn:ietf:params:xml:ns:caldav"><comp name='VEVENT' xmlns='urn:ietf:params:xml:ns:caldav'/><comp name='VTODO' xmlns='urn:ietf:params:xml:ns:caldav'/></supported-calendar-component-set>
+                            
+                        
+                            
+                                <current-user-privilege-set xmlns="DAV:"><privilege><read/></privilege><privilege><read-free-busy xmlns="urn:ietf:params:xml:ns:caldav"/></privilege><privilege><read-current-user-privilege-set/></privilege><privilege><schedule-send xmlns="urn:ietf:params:xml:ns:caldav"/></privilege></current-user-privilege-set>
+                            
+                        
+                            
+                            
+                        
+                    </prop>
+                    <status>HTTP/1.1 200 OK</status>
+                </propstat>
+                
+                    <propstat>
+                        <prop>
+                            
+                                
+                            
+                                
+                                    <displayname xmlns="DAV:"/>
+                                
+                            
+                                
+                            
+                                
+                            
+                                
+                                    <source xmlns="http://calendarserver.org/ns/"/>
+                                
+                            
+                        </prop>
+                        <status>HTTP/1.1 404 Not Found</status>
+                    </propstat>
+                
+            
+        </response>
+        
+    
+    
+    
+    
+
+
+</multistatus>

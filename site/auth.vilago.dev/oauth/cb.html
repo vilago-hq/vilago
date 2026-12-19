@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>vilago sign-in</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:2rem 1rem;color:#1d1d1f;background:#fafafa}main{max-width:36rem;margin:0 auto}h1{font-size:1.4rem}textarea{width:100%;box-sizing:border-box;min-height:7rem;font:13px/1.4 ui-monospace,monospace;word-break:break-all}button{font:inherit;padding:.5rem 1.2rem;margin-top:.5rem}.small{color:#666;font-size:.9rem;margin-top:2rem}</style>
+</head>
+<body>
+<main>
+<h1>vilago sign-in</h1>
+<p id="ok" hidden>Copy this, and paste it only into your own vilago's Setup, where you started this sign-in. <strong>Never send it to anyone.</strong></p>
+<textarea id="blob" readonly hidden></textarea>
+<button id="copy" type="button" hidden>Copy</button>
+<p id="err" hidden></p>
+<p id="none" hidden>There is nothing to copy here. This page shows the code a service sends back after you sign in to it with vilago.</p>
+<p class="small">This page keeps nothing and sends nothing anywhere. The code works only for the vilago install that asked for it, and only for a few minutes.</p>
+</main>
+<script>
+(function () {
+  var here = location.href;
+  var q = new URLSearchParams(location.search);
+  history.replaceState(null, "", location.pathname);
+  function show(id) { document.getElementById(id).hidden = false; }
+  if (q.has("error")) {
+    var e = document.getElementById("err");
+    var why = q.get("error_description");
+    e.textContent = "The service said: " + q.get("error") + (why ? " (" + why + ")" : "") +
+      ". Start the sign-in again in vilago's Setup.";
+    show("err");
+  } else if (q.has("code") && q.has("state")) {
+    var blob = document.getElementById("blob");
+    blob.value = here;
+    show("ok"); show("blob"); show("copy");
+    document.getElementById("copy").addEventListener("click", function () {
+      blob.select();
+      if (navigator.clipboard) { navigator.clipboard.writeText(blob.value); }
+      this.textContent = "Copied";
+    });
+  } else {
+    show("none");
+  }
+})();
+</script>
+</body>
+</html>

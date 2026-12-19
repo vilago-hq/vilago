@@ -1,0 +1,5 @@
+{"seq":1,"kind":"asked","by":"j1","conv":"room-1","path":"out/report.pdf","caption":"the report","review":{"title":"Weekly report","language":"en"}}
+{"seq":2,"kind":"asked","by":"j1","conv":"room-1","path":"out/old.txt"}
+{"seq":3,"kind":"sent","asked":1,"rfc724":"m9@x"}
+{"seq":4,"kind":"failed","asked":2,"why":"the file was gone"}
+{"seq":900,"kind":"claimed","asked":1}

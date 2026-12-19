@@ -1,0 +1,51 @@
+[Unit]
+Description=Vilago harness
+Documentation=https://github.com/vilago-hq/vilago
+# The harness needs the network to reach chatmail and the model API. This is a
+# hint, not a guarantee: it retries on its own, which is why Restart=always
+# below is the thing that actually makes a cold boot work.
+After=network-online.target
+Wants=network-online.target
+# Do not give up. A harness that stops restarting is indistinguishable, from a
+# person's side, from agents that have gone quiet — and nothing would say so.
+# The one exception is a configuration that will not load; see
+# RestartPreventExitStatus below.
+#
+# This MUST live in [Unit]. systemd reads the start-rate limit here only; in
+# [Service] it is parsed as an unknown key, logged once and IGNORED -- so the
+# default limit (5 starts in 10s, then give up) silently applied instead, which
+# is the exact outcome the paragraph above says must not happen. MEASURED in
+# the deploy log:
+#   vilago.service:23: Unknown key 'StartLimitIntervalSec' in section [Service]
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# %h expands HERE (a unit specifier) but NOT inside an EnvironmentFile, where it
+# would be passed through as the literal string "%h/.vilago".
+Environment=VILAGO_HOME=%h/.vilago
+EnvironmentFile=%h/.vilago/vilago.env
+# The binary is installed, NOT run out of the build tree: a `cargo build` would
+# otherwise swap the executable under a running service.
+ExecStart=%h/.local/bin/vilago run
+Restart=always
+RestartSec=5s
+# **Except a configuration it cannot load** (#256). `vilago run` exits 78
+# (EX_CONFIG) when config.toml, an agent's definition, a provider or its key
+# file is refused at boot, and for nothing else. Restarting cannot change a
+# file, and restarting it forever showed `activating (auto-restart)` -- a
+# service that reads as running -- with the reason only in the journal. With
+# this the unit is left `failed (Result: exit-code)`, main process status=78.
+# Fix the file, check it with `vilago config check`, then
+# `systemctl --user restart vilago`.
+RestartPreventExitStatus=78
+
+# dc-core allows ONE process per accounts directory (accounts.lock), so the old
+# process must be fully gone before the new one starts. The default control-group
+# kill does that, and takes any in-flight `claude -p` with it — which is correct:
+# a turn whose harness has exited has nowhere to deliver its reply.
+KillMode=control-group
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target

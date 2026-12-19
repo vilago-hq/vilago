@@ -1,0 +1,105 @@
+[package]
+name = "vilago"
+version.workspace = true
+edition.workspace = true
+# NOT the workspace default. This crate is the harness -- the thing a company
+# would host a modified copy of -- and AGPL section 13 is what reaches that,
+# where plain GPL does not. See LICENSE.
+license = "AGPL-3.0-or-later"
+repository.workspace = true
+description = "The Vilago harness."
+
+[[bin]]
+name = "vilago"
+path = "src/main.rs"
+
+[dependencies]
+# Already in the tree via vilago-core, so this costs no new download. Used to
+# put a wall-clock time on every line of a call, which is what makes ADR 0008
+# §3's note checkable against the log.
+chrono = "0.4"
+vilago-calls = { path = "../vilago-calls" }
+vilago-core = { path = "../vilago-core" }
+vilago-integrations = { path = "../vilago-integrations" }
+vilago-home = { path = "../vilago-home" }
+vilago-sandbox = { path = "../vilago-sandbox" }
+# An agent's Chrome, run by the harness (#1110).
+vilago-browser = { path = "../vilago-browser" }
+vilago-tools = { path = "../vilago-tools" }
+vilago-mcp = { path = "../vilago-mcp" }
+# **The way out** (Ponto, step 2): run as `vilago proxy`, a process of its own.
+vilago-proxy = { path = "../vilago-proxy" }
+# The SSH broker and the clean-up child, confined processes of their own
+# (#1634): AGPL, as this crate is.
+vilago-sshagent = { path = "../vilago-sshagent" }
+vilago-openai = { path = "../vilago-openai" }
+toml.workspace = true
+toml_edit = "0.22"
+vilago-board = { path = "../vilago-board" }
+vilago-reviewer = { path = "../vilago-reviewer" }
+# dc-core is vilago-home's now, behind its door (#1641). This crate names it
+# only in its tests, so it is a dev-dependency below.
+tokio.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+# Checking a Delta Chat key's OpenPGP signature (pgp_check.rs, #2112 PR D):
+# the rPGP and mailparse dc-core already builds, at its versions, so no new
+# crate. `pgp`'s default `bzip2` is left off, as dc-core leaves it.
+pgp = { version = "0.21.0", default-features = false }
+mailparse = "0.17"
+qrcodegen = "1.7.0"
+# **A codex login's access token checked against the keys OpenAI publishes**
+# (#1246): RS256, PKCS#1 v1.5 with SHA-256. Already in the tree via iroh and
+# rustls, so this adds a name, not a build.
+ring = "0.17"
+# For `join_all` in the chorus: several agents' answer turns awaited at once.
+# Already in the tree via deltachat, so this adds a name, not a build.
+futures = "0.3"
+# The reading is one HTTP round trip with no tools, so it does not go through
+# vilago-openai's tool loop. Already in the tree via dc-core; rustls so a build
+# does not need OpenSSL headers.
+reqwest = { version = "0.12", features = [
+  "blocking",
+  "json",
+  "rustls-tls",
+], default-features = false }
+vilago-voice = { path = "../vilago-voice" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# What of a group's name an envoy's name keeps (#971; deploy's review of
+# #1163): NFC and combining marks. Already in the tree via dc-core.
+unicode-normalization = "0.1.24"
+base64 = "0.23.1"
+# The key card a provider key is handed over in (#338, #340).
+# The encrypted handoff (#337): NaCl box, to interoperate with TweetNaCl.js's
+# `nacl.box`, and Ed25519 for the identity key. Both already in the tree via
+# dc-core (iroh, pgp), so nothing new is downloaded.
+crypto_box = { version = "0.9.1", default-features = false, features = ["alloc", "getrandom", "salsa20"] }
+ed25519-dalek = "2.1.1"
+getrandom = "0.2"
+zeroize = "1.8"
+# **The Pebble ring's one way in** (#1023, ADR 0012): an HTTP/1 server on
+# the hyper the tree already carries through reqwest -- no new crates.
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+# The bottom layer's stand-ins (`dc::give_test_address`, `state::onboarding_on_disk`), for this crate's tests only (#1641).
+vilago-home = { path = "../vilago-home", features = ["test-support"] }
+vilago-core = { path = "../vilago-core", features = ["test-support"] }
+# The integrations' stand-ins (`calendar::reach_calendars_at` and the rest,
+# and `bluesky::stand_ins`), for this crate's tests only (#1633).
+vilago-integrations = { path = "../vilago-integrations", features = ["test-support"] }
+vilago-tools = { path = "../vilago-tools", features = ["test-support"] }
+libc.workspace = true
+# `start_paused` for tests whose outcome is the order two timers fire in (#325).
+tokio = { workspace = true, features = ["test-util"] }
+# `Context::sql()`, so a test can read one offline account's outgoing queue and
+# hand it to another's `receive_imf` -- the hermetic tier (#11). Tests only.
+deltachat = { workspace = true, features = ["internals"] }
+# The launcher's end-to-end test dials the relay as agent-browser does (#1110).
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }

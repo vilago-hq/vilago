@@ -1,0 +1,34 @@
+[package]
+name = "vilago-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "An agent's Chrome, run by the Vilago harness (#1110)."
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+# The relay's WebSocket (#1110 LLD §4.4). 0.24 is already in the tree
+# through spikes/calls, so this downloads nothing.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+# The relay splits its socket into a sink and a stream. In the tree already.
+futures = "0.3"
+getrandom = "0.2"
+# The login's insertText call is built in a buffer zeroed when dropped
+# (deploy's review of #1153, M7). vilago's own, so in the tree already.
+zeroize = "1.8"
+# Addresses read as Chrome reads them (deploy's review of #1159, 6).
+# reqwest's, so in the tree already.
+url = "2.5"
+# Chrome for Testing's list and zip (LLD §4.3): the reqwest the harness
+# already builds, with rustls.
+reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
+vilago-sandbox = { path = "../vilago-sandbox" }
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+vilago-core = { path = "../vilago-core", features = ["test-support"] }

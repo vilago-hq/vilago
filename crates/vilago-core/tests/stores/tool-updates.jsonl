@@ -1,0 +1,4 @@
+{"seq":1,"at":1759740000,"kind":"pruned","tool":"claude","version":"2.1.286"}
+{"seq":2,"at":1759740001,"kind":"updated","tool":"claude","from":"2.1.288","to":"2.1.289"}
+{"seq":3,"at":1759740002,"kind":"failed","tool":"codex","from":"0.155.1","to":"0.156.0","reason":"`codex --version` failed (exit status: 3)"}
+{"seq":4,"at":1759740003,"kind":"ran","night":"2026-10-07"}

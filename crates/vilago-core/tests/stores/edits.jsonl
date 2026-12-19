@@ -1,0 +1,14 @@
+{"seq":1,"kind":"proposed","human":"yuki","asked_by":"j2","conv":"room-1","turn":"m:ask@x","at":1758900000,"changes":{"role":"reviewer"}}
+{"seq":2,"kind":"asked","proposal":1,"msg":11,"at":1758900001}
+{"seq":3,"kind":"requested","proposal":1,"at":1758900002}
+{"seq":4,"kind":"applied","request":3,"at":1758900003}
+{"seq":5,"kind":"proposed","human":"yuki","asked_by":"j2","conv":"room-1","turn":"m:ask2@x","at":1758900004,"changes":{"role":"writer","may_call":true}}
+{"seq":6,"kind":"refused","proposal":5,"reason":"no such effort","at":1758900005}
+{"seq":7,"kind":"declined","proposal":5,"at":1758900006}
+{"seq":8,"kind":"failed","request":3,"reason":"disk full","at":1758900007}
+{"seq":9,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"room-1","turn":"m:ask3@x","at":1758900008,"changes":{"persona":"You review carefully.","role":"reviewer","effort":"high","provider":"openrouter","model":"z-ai/glm-5.3","name":"Jo","clear_effort":true,"soul":"Curious and kind.","soul_was":{"state":"text","text":"Brisk."},"clear_soul":true}}
+{"seq":10,"kind":"requested","proposal":9,"at":1758900009,"by_setting":true}
+{"seq":11,"kind":"chosen_in_card","human":"yuki","agent":"j1","conv":"room-1","at":1758900010,"changes":{"effort":"low","soul_was":{"state":"default"}},"account":1,"msg":70}
+{"seq":12,"kind":"proposed","human":"yuki","asked_by":"j2","conv":"room-1","turn":"m:ask@x","at":1758900000,"changes":{"role":"reviewer"},"confirm":true}
+{"seq":13,"kind":"asked","proposal":12,"msg":0,"at":1758900001,"row":"t5","line":9}
+{"seq":14,"kind":"declined","proposal":5,"at":1758900006,"reason":"lapsed before approvals moved to the Tasks app"}

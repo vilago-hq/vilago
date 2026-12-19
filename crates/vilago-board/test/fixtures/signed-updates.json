@@ -1,0 +1,98 @@
+{
+  "samples": [
+    {
+      "canonical": "{\"rows\":[],\"type\":\"facts\",\"v\":7}",
+      "card": "",
+      "payload": {
+        "rows": [],
+        "sig": {
+          "n": 1,
+          "s": "VSqWc0Ec97kz3ITrkyJFp/dYx79Ag+HjnI2e5tuNz1yE4JQknyE8R7zAJrFxCcbntAj7hwS7GPX2+bbrvVu1Bg=="
+        },
+        "type": "facts",
+        "v": 7
+      }
+    },
+    {
+      "canonical": "{\"counts\":{\"done\":0,\"open\":3},\"people\":{\"yuki\":[\"yukis-hash\"],\"😀\":[],\"｡\":[]},\"rows\":[{\"id\":\"t1\",\"title\":\"Ünïcode ✓ \\\"quoted\\\" \\\\ back\\nline\\ttab\\u0001 \"}],\"type\":\"facts\",\"v\":7}",
+      "card": "00112233445566778899aabbccddeeff",
+      "payload": {
+        "counts": {
+          "done": 0,
+          "open": 3
+        },
+        "people": {
+          "yuki": [
+            "yukis-hash"
+          ],
+          "｡": [],
+          "😀": []
+        },
+        "rows": [
+          {
+            "id": "t1",
+            "title": "Ünïcode ✓ \"quoted\" \\ back\nline\ttab\u0001 "
+          }
+        ],
+        "sig": {
+          "n": 1761400000000,
+          "s": "BRsKOdRwz3OYBQ3DflHkliHfZDKy46eBPC0Z8sMdS/lD/hc3QHEWZTDH/HbomMXACavSBuisk8fsDrAp8DlRCQ=="
+        },
+        "type": "facts",
+        "v": 7
+      }
+    },
+    {
+      "canonical": "{\"row\":\"t1\",\"text\":\"no\",\"to\":\"yuki\",\"type\":\"refused\"}",
+      "card": "ffeeddccbbaa99887766554433221100",
+      "payload": {
+        "row": "t1",
+        "sig": {
+          "n": 9007199254740991,
+          "s": "+j97nKGGJ9HOnD31vq2dlu0KEhzHTJlke61r6/7MzDDc2I81eD6f99wf20gyjp3E72RDCErqZ950lmLbb3B6Bg=="
+        },
+        "text": "no",
+        "to": "yuki",
+        "type": "refused"
+      }
+    },
+    {
+      "canonical": "{\"code\":\"ABCD-EFGH\",\"empty\":{},\"kind\":\"codex.link\",\"least\":-9007199254740991,\"list\":[[],[null,true,false,0]],\"request\":\"r1\",\"url\":\"https://auth.openai.com/codex/device\",\"v\":1}",
+      "card": "00112233445566778899aabbccddeeff",
+      "payload": {
+        "code": "ABCD-EFGH",
+        "empty": {},
+        "kind": "codex.link",
+        "least": -9007199254740991,
+        "list": [
+          [],
+          [
+            null,
+            true,
+            false,
+            0
+          ]
+        ],
+        "request": "r1",
+        "sig": {
+          "n": 2,
+          "s": "wCMG8ieel39xTAsFW/vNnZdlWHw4V80RmRXTsSAgEgU7dgxlXib0hhfgt1GzXQaUCAhWBeqfEkfAk+r7/xVBDQ=="
+        },
+        "url": "https://auth.openai.com/codex/device",
+        "v": 1
+      }
+    },
+    {
+      "canonical": "{\"replaced\":true,\"type\":\"facts\"}",
+      "card": "00112233445566778899aabbccddeeff",
+      "payload": {
+        "replaced": true,
+        "sig": {
+          "n": 3,
+          "s": "lwRAgTT61Li+Kya5TJ+2JV4/FhhMs6heOLM1BqNNbGoN/IFQNqj8IjZ8GFE8MG03mtuiNI3SqQgcMhrWTP1QBg=="
+        },
+        "type": "facts"
+      }
+    }
+  ]
+}

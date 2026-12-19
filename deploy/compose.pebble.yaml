@@ -1,0 +1,16 @@
+# **The Pebble ring's one way in** (#1023, docs/adr/0012-the-one-way-in.md),
+# on top of compose.yaml:
+#
+#   VILAGO_PEBBLE_URL=https://<host>.<tailnet>.ts.net \
+#     docker compose -f deploy/compose.yaml -f deploy/compose.pebble.yaml up -d
+#
+# VILAGO_PEBBLE_URL is this host's public https address: its Tailscale Funnel
+# name, which `tailscale funnel --bg http://127.0.0.1:8790` points at the port
+# below. The port is published on the host's LOOPBACK only: Funnel reaches it;
+# the LAN and the internet do not.
+services:
+  vilago:
+    ports:
+      - "127.0.0.1:8790:8790"
+    environment:
+      - VILAGO_PEBBLE_URL=${VILAGO_PEBBLE_URL:?set VILAGO_PEBBLE_URL to this host's public https address}

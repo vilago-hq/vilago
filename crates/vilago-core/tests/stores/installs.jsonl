@@ -1,0 +1,15 @@
+{"seq":1,"kind":"proposed","human":"yuki","asked_by":"yuki/j1","conv":"room-1","token":"000001","turn":"m:ask@x","at":1758900000,"tool":"go","version":"1.27.1","spec":"core:go"}
+{"seq":2,"kind":"proposed","human":"yuki","asked_by":"yuki/j1","conv":"room-1","token":"000002","turn":"m:ask@x","at":1758900000,"tool":"go","version":"1.27.1","spec":"core:go","task":"t15"}
+{"seq":3,"kind":"asked","proposal":1,"msg":7,"at":1758900001}
+{"seq":4,"kind":"requested","proposal":1,"at":1758900002}
+{"seq":5,"kind":"declined","proposal":2,"at":1758900003}
+{"seq":6,"kind":"installed","request":4,"tool":"go","version":"1.27.1","at":1758900004}
+{"seq":7,"kind":"announced","request":4,"at":1758900005}
+{"seq":8,"kind":"resumed","proposal":2,"at":1758900006}
+{"seq":9,"kind":"failed","request":4,"tool":"go","reason":"mise could not reach the network","at":1758900007}
+{"seq":10,"kind":"proposed","human":"yuki","asked_by":"j1","conv":"room-1","token":"000003","turn":"m:ask3@x","at":1758900008,"tool":"node","version":"22"}
+{"seq":11,"kind":"proposed","human":"yuki","asked_by":"yuki/j1","conv":"room-1","token":"000001","turn":"m:ask@x","at":1758900000,"tool":"go","version":"1.27.1","spec":"core:go","confirm":true}
+{"seq":12,"kind":"asked","proposal":11,"msg":0,"at":1758900001,"row":"t5","line":9}
+{"seq":13,"kind":"declined","proposal":2,"at":1758900003,"reason":"lapsed before approvals moved to the Tasks app"}
+{"seq":14,"kind":"proposed","human":"yuki","asked_by":"j2","conv":"room-1","token":"0000aa","turn":"m:rm@x","at":1791600000,"tool":"ripgrep","version":"15.1.0","spec":"aqua:BurntSushi/ripgrep","confirm":true,"remove":true}
+{"seq":15,"kind":"removed","request":14,"tool":"ripgrep","at":1791600100}

@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local run state
+/.rig
+/.wt
+.env
+/.vilago
+
+# Python bytecode, from running the latency probe in place.
+__pycache__/
+*.pyc

@@ -1,0 +1,27 @@
+[package]
+name = "vilago-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+vilago-core = { path = "../vilago-core" }
+# The look-alike guard, so `send_file` refuses an imitation of the harness's
+# own app in the turn rather than after it (#1062).
+vilago-board = { path = "../vilago-board" }
+vilago-reviewer = { path = "../vilago-reviewer" }
+vilago-sandbox = { path = "../vilago-sandbox" }
+# `chrome_start` starts a turn's Chrome through it (#1110).
+vilago-browser = { path = "../vilago-browser" }
+
+[features]
+# `ToolCtx::for_test`, for other crates' tests: each names this in its
+# [dev-dependencies], so a build that is not a test leaves it out (#683).
+test-support = []
+
+[dev-dependencies]
+vilago-core = { path = "../vilago-core", features = ["test-support"] }

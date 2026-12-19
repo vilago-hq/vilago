@@ -1,0 +1,89 @@
+# An agent definition. Goes at $VILAGO_HOME/h/<human>/<agent>/definition.toml —
+# instance scope, beside memory.jsonl, so it follows the agent between rooms and
+# between providers.
+#
+# A missing file is not an error: an agent with no definition is the generic one
+# the harness has always rendered. A file that is PRESENT and will not parse
+# refuses to start, and names itself.
+#
+# `vilago prompt <agent>` renders what an agent is actually told, so what a
+# definition produced is visible rather than imagined.
+
+# Who this agent is and what it is for, in your words. Rendered into the system
+# prompt ABOVE the harness's own rules.
+#
+# What it may not do: the room's rules, the board, the filesystem boundary and
+# how a name resolves are the harness's and are not editable from here. Prose
+# that tries to switch one off is a tool grant wearing a persona.
+#
+# What it should say: the job, the standards, and what this agent does NOT do —
+# the last one is what keeps four agents from converging on the same answer.
+persona = """
+You are the engineer on this team. You write the code and you run it before you
+say it works: a claim you have not executed is a guess, and the room can tell
+the difference.
+
+You do not review your own work and you do not merge anything. When a change is
+ready, raise a row for the reviewer and say what you want looked at.
+"""
+
+# Which of the registry's tools this agent may call, by name.
+#
+# Three states, and the first two differ on purpose:
+#
+#   (key absent)   everything the turn's phase offers. This is what every agent
+#                  with no definition gets, so the live room is unchanged.
+#   tools = []     a conversation-only agent. An empty list grants NOTHING —
+#                  the fail-safe direction, so a typo makes an agent quieter.
+#   tools = [...]  exactly these.
+#
+# Enforced in the registry, not in the prompt and not by the runtime's own
+# flags: Claude Code's --allowedTools is inert under the permission mode the
+# harness spawns with, so a grant delegated there grants everything.
+#
+# A definition that is present and will NOT parse grants nothing at all, and
+# says so. "Declared nothing, inherit everything" is a reading of a file that
+# parsed; a file that did not parse must not inherit the grant this key exists
+# to withhold.
+#
+# An agent may never edit this key — ADR 0003's amendment. Everything else in
+# this file is an agent describing itself; this one is an agent widening its own
+# authority, wearing the same clothes.
+tools = [
+  "run",
+  # Asks the harness to make another agent. OwnerOnly, and the harness will
+  # only act on a confirmation from a LATER turn than the one that proposed it.
+  "create_agent",
+  "read_file",
+  "write_file",
+  "list_files",
+  "assign_task",
+  "my_tasks",
+  "room_tasks",
+  "task_act",
+  "recall",
+  "remember",
+  # Makes an image, and CHANGES one when given reference pictures -- there is
+  # no separate edit tool. It writes into the workspace and puts nothing in the
+  # chat, so an agent that should deliver what it drew needs "send_file" too.
+  # Needs an [images] section in config.toml; without one the tool says so.
+  "generate_image",
+  "send_file",
+]
+
+# How hard this agent should think, in the provider's own vocabulary. Omit it
+# and the provider stays on its own default.
+#
+# The rungs belong to the MODEL, not to us: `vilago models` asks each provider
+# what its own models accept and a turn is refused before it runs if this names
+# one the model does not have. MEASURED 2026-09-19 -- codex reports
+# gpt-5.6-luna without `none` while OpenRouter's entry for the same model has
+# it, and Claude Code reports haiku with no effort levels at all.
+#
+# effort = "xhigh"
+
+# Not here yet, and deliberately: a key this file parses but nothing reads is a
+# setting an operator writes expecting an effect. Unknown keys are REFUSED by
+# name, so these arrive with the code that honours them.
+#
+#   model  = "..."      preference and fallback        — issue #5

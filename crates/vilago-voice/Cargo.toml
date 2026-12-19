@@ -1,0 +1,35 @@
+[package]
+name = "vilago-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Turn a voice message into the words it contains, in Rust, with no ffmpeg."
+
+[dependencies]
+anyhow.workspace = true
+# In-tree, so no crate is added: `atomic::replace` installs the model (#356).
+vilago-core = { path = "../vilago-core" }
+# **Pure Rust, and only the pieces this needs.** MEASURED 2026-09-18 on a real
+# voice note from Delta Chat: `ftyp mp42`, codec `mp4a`, 44,100 Hz -- AAC in
+# MP4, not Opus. So the isomp4 reader and the AAC decoder cover it and no C
+# library is pulled in. n-way shells out to ffmpeg for this; the whole point of
+# the port is that it does not have to.
+symphonia = { version = "0.6", default-features = false, features = [
+  "isomp4",
+  "aac",
+] }
+# Whisper wants 16 kHz mono f32; a phone records 44.1 kHz.
+rubato = "0.16"
+whisper-rs = "0.16.0"
+# **Pinned to the version the rest of the tree already uses.** `cargo add`
+# reaches for the newest, and a second reqwest means a second hyper and a
+# second TLS stack in a workspace that already carries dc-core's pinned
+# resolution -- which AGENTS.md says must not be disturbed.
+reqwest = { version = "0.12", features = [
+  "blocking",
+  "rustls-tls",
+], default-features = false }
+
+[dev-dependencies]
+vilago-core = { path = "../vilago-core", features = ["test-support"] }

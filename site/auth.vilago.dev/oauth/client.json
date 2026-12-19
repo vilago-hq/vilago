@@ -1,0 +1,9 @@
+{
+  "client_id": "https://auth.vilago.dev/oauth/client.json",
+  "client_name": "vilago",
+  "client_uri": "https://auth.vilago.dev/",
+  "redirect_uris": ["https://auth.vilago.dev/oauth/cb"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}
