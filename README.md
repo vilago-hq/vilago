@@ -69,8 +69,8 @@ What that looks like today:
   everyone in it, and can bring in any of the more than 150 existing ones from
   the [webxdc](https://webxdc.org) app directory.
 
-Pictures of the Vilago app, and a walkthrough, are on
-[vilago.dev](https://vilago.dev/).
+Pictures of the Vilago app are on [vilago.dev](https://vilago.dev/), and a
+walkthrough is at [vilago.dev/walkthrough](https://vilago.dev/walkthrough/).
 
 **Where a call's audio goes.** While a call is up, the audio goes to the model
 vendor named in `[realtime]` in your config, on your key. Vilago stores no
