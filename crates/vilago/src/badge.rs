@@ -113,6 +113,10 @@ fn in_pattern(f: Family, n: u8, x: f64, y: f64) -> bool {
 /// premultiplied and `image::Rgba` is not, so summing straight colours would
 /// darken the ring's 28% track and every smoothed edge.
 pub(crate) fn render(spec: &Spec) -> Vec<u8> {
+    encode_png(&disc(spec))
+}
+
+pub(crate) fn disc(spec: &Spec) -> image::RgbaImage {
     let Spec {
         pair,
         pattern,
@@ -187,7 +191,7 @@ pub(crate) fn render(spec: &Spec) -> Vec<u8> {
             img.put_pixel(px, py, pixel);
         }
     }
-    encode_png(&img)
+    img
 }
 
 /// **A group's icon as a PNG** (#643): n-way's `RenderGroup`. The same
@@ -885,6 +889,11 @@ pub(crate) async fn draw_now(home: &Path, st: &State, accounts: &Accounts, key: 
     }
 }
 
+/// Calls use the same drawn disc even when the account avatar is a photo.
+pub(crate) fn call_spec(home: &Path, cfg: &config::Config, st: &State, key: &InstanceKey) -> Spec {
+    wanted(home, cfg, st, key, &drawn(home).load()).0
+}
+
 async fn reconcile_one(
     home: &Path,
     cfg: &config::Config,
@@ -894,6 +903,9 @@ async fn reconcile_one(
 ) -> Result<bool> {
     let all = drawn(home).load();
     let (spec, source) = wanted(home, cfg, st, key, &all);
+    // Before any avatar fast path, including a photo or a group split.
+    // Even an unchanged account may need its call cache filled at boot.
+    crate::call_video::reconcile(home, key, spec);
     let now = Drawn {
         pattern: spec.pattern,
         solid: spec.pair.solid.hex(),
@@ -2108,6 +2120,25 @@ mod on_the_account {
 
     async fn reconciled(i: &Install) -> usize {
         reconcile(&i.home, &i.st, i.agents_manager()).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unchanged_account_avatar_also_restores_missing_call_video() {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let i = two_agents("glow-reconcile", "bo1", "bo2").await;
+            let key = InstanceKey::new("yuki", "bo1");
+            let dir = instance_dir(&i.home, &key);
+            std::fs::create_dir_all(&dir).unwrap();
+            assert_eq!(reconciled(&i).await, 2);
+            let file = dir.join("call-video/pair.vp8");
+            crate::call_video::wait_for_test(&i.home);
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(reconciled(&i).await, 0);
+            crate::call_video::wait_for_test(&i.home);
+            assert!(file.is_file());
+        })
+        .await
+        .unwrap();
     }
 
     /// **Each agent gets an avatar, and a second pass with nothing changed

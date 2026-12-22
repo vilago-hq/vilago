@@ -490,8 +490,19 @@ async fn submitted(
     let checked = add(home, &person, &purpose, plain).await;
     let kind = vilago_core::keycards::provider_kind(&purpose);
     let result = match &checked {
-        Ok(_) => serde_json::json!({"v": 1, "kind": "handoff.result", "handoff": card.handoff,
-            "opened": true, "provider": {"ok": true}}),
+        Ok((_, added)) => {
+            let mut provider = serde_json::json!({"ok": true});
+            if kind.is_some_and(|k| k.answers_calls)
+                && matches!(
+                    added.call_backend(),
+                    Ok(vilago_core::calls::CallBackend::OpenaiRealtime)
+                )
+            {
+                provider["calls"] = "voice".into();
+            }
+            serde_json::json!({"v": 1, "kind": "handoff.result", "handoff": card.handoff,
+                "opened": true, "provider": provider})
+        }
         Err(e) => {
             eprintln!("vilago: {}'s key was not added: {e:#}", person.0);
             let reason = match kind.map(|k| k.takes) {
@@ -504,15 +515,29 @@ async fn submitted(
     };
     post(home, ctx, msg, result).await?;
     let kept = checked.is_ok();
-    if let Ok((name, model)) = checked {
+    if let Ok((name, added)) = checked {
+        let model = added.model;
         let display = kind.map(|k| k.display).unwrap_or("The provider");
         // What it is for decides what to do next: switch an agent onto it,
         // or call one (#416). Their own server says which of its models.
         let next = match kind {
-            Some(k) if !k.runs_agents && k.answers_calls => format!(
-                "{display} is added, as \"{name}\": you can call your agents now, and they \
-                 answer with it."
-            ),
+            Some(k) if !k.runs_agents && k.answers_calls => {
+                // **And its pictures** (#2219), following the person's choice.
+                let pictures = match crate::providers::picture_kind_of(home, &person) {
+                    Some(p) if k.makes_images && p.kind == k.kind => {
+                        " They make pictures with it too.".to_string()
+                    }
+                    Some(p) if k.makes_images => format!(
+                        " Their pictures use your {} key. You can change that in Setup.",
+                        p.display
+                    ),
+                    _ => String::new(),
+                };
+                format!(
+                    "{display} is added, as \"{name}\": you can call your agents now, and \
+                     they answer with it.{pictures}"
+                )
+            }
             Some(k) if k.takes == Takes::Address => format!(
                 "Your {display} is added for your agents, as \"{name}\", with {model}. Ask one \
                  of them to switch to it."
@@ -630,31 +655,28 @@ fn sealed_for(p: &Plain, purpose: &str) -> bool {
 }
 
 /// **Check what the card sealed, then keep it**: a key, or the address of
-/// the person's own server and one of its models. Returns the provider's name
-/// and its model.
+/// the person's own server and one of its models. Return the saved entry
+/// so the card can say what it will use, including an explicit backend.
 async fn add(
     home: &Path,
     person: &vilago_core::HumanId,
     kind: &str,
     sealed: Plain,
-) -> Result<(String, String)> {
+) -> Result<(String, crate::providers::Added)> {
     let k = vilago_core::keycards::provider_kind(kind)
         .with_context(|| format!("no card adds {kind:?}"))?;
     let name = k.name_for(person);
     // Before the provider is asked, so a name the store would refuse is not
     // reported as the provider refusing the key (deploy, on #398).
     crate::providers::is_a_name(&name)?;
-    match (k.takes, sealed.secret_type.as_str()) {
-        (Takes::Key, "provider-key") => {
-            add_key(home, person, k, &name, sealed.secret).await?;
-            Ok((name, k.model.to_string()))
-        }
+    let added = match (k.takes, sealed.secret_type.as_str()) {
+        (Takes::Key, "provider-key") => add_key(home, person, k, &name, sealed.secret).await?,
         (Takes::Address, "provider-address") => {
-            let model = add_address(home, person, &name, &sealed.secret, sealed.model).await?;
-            Ok((name, model))
+            add_address(home, person, &name, &sealed.secret, sealed.model).await?
         }
         (_, other) => bail!("the card sealed {other:?}, which is not what a card for {kind} takes"),
-    }
+    };
+    Ok((name, added))
 }
 
 /// **An Ollama the person runs** (#437): the address is made one again --
@@ -668,7 +690,7 @@ async fn add_address(
     name: &str,
     typed: &str,
     model: Option<String>,
-) -> Result<String> {
+) -> Result<crate::providers::Added> {
     let address = vilago_core::keycards::server_address(typed)?;
     let model = model
         .map(|m| m.trim().to_string())
@@ -713,12 +735,12 @@ async fn add_address(
         crate::providers::Added {
             kind: "openai-compatible".into(),
             base_url: format!("{address}/v1"),
-            model: model.clone(),
+            model,
+            backend: None,
             keyless: true,
             context: None,
         },
-    )?;
-    Ok(model)
+    )
 }
 
 /// **Check the key, then keep it.** Asked of the provider first, handed
@@ -729,9 +751,27 @@ async fn add_key(
     k: &ProviderKind,
     name: &str,
     key: String,
-) -> Result<()> {
+) -> Result<crate::providers::Added> {
     let name = name.to_string();
     let base_url = base_url_for(home, k);
+    // Replacing a call key checks the model it will actually use. Keep
+    // the card's trusted address, irrespective of the saved model.
+    let mut model = k.model.to_string();
+    let mut backend = None;
+    let mut new_openai = false;
+    if k.answers_calls {
+        if let Some(saved) = crate::providers::ChatProviders::open(home)
+            .of(person)?
+            .remove(&name)
+        {
+            saved.call_backend()?;
+            model = saved.model;
+            backend = saved.backend;
+        } else if k.kind == "openai" {
+            new_openai = true;
+            backend = Some("openai-live".into());
+        }
+    }
     match k.check {
         vilago_core::keycards::KeyCheck::Generation => {
             let probe = config::Provider::OpenaiCompatible {
@@ -746,22 +786,28 @@ async fn add_key(
                 .await
                 .context("the provider check")??;
         }
-        // **Asking for the model, with the key** (#416, #419): OpenAI's
-        // realtime model answers no chat request, and this costs nothing.
-        // OpenAI's reference says a key it does not accept gets a 401, and a
-        // model the key's project cannot use is not found; either way it is
-        // refused before anything is kept, rather than on the first call.
+        // The call models answer no chat request. Only a new key can
+        // step down, and only on a missing model. Never log the body.
         vilago_core::keycards::KeyCheck::SeesTheModel => {
-            let (url, secret) = (
-                format!("{base_url}/models/{}", k.model),
-                vilago_core::Secret::from(key.trim()),
-            );
-            tokio::task::spawn_blocking(move || {
-                vilago_core::http::get_json(&url, &secret, std::time::Duration::from_secs(30))
-            })
-            .await
-            .context("the provider check")?
-            .context("the provider did not accept the key")?;
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            let check = |model: &str| {
+                client
+                    .get(format!("{base_url}/models/{model}"))
+                    .bearer_auth(key.trim())
+                    .send()
+            };
+            let mut status = check(&model).await.map_err(|e| e.without_url())?.status();
+            if new_openai && status == reqwest::StatusCode::NOT_FOUND {
+                model = "gpt-realtime-2.1".into();
+                backend = None;
+                status = check(&model).await.map_err(|e| e.without_url())?.status();
+            }
+            if !status.is_success() {
+                bail!("the provider did not accept the key (HTTP {status})");
+            }
         }
         // A kind that takes a key is never checked by listing: an Ollama
         // the person runs takes no key, and comes through `add_address`.
@@ -781,7 +827,8 @@ async fn add_key(
         crate::providers::Added {
             kind: "openai-compatible".into(),
             base_url,
-            model: k.model.to_string(),
+            model,
+            backend,
             keyless: false,
             context: None,
         },
@@ -802,10 +849,13 @@ fn beside_the_installs(home: &Path, k: &vilago_core::keycards::ProviderKind) -> 
     let Some(first) = installs.first() else {
         return String::new();
     };
+    // **A kind that does both says both** (#2219): OpenAI's makes pictures
+    // and answers calls, and saying only "pictures" left its calls out.
     let uses = match (k.makes_images, k.answers_calls) {
-        (true, _) => " Your pictures use yours from now on, not the install's.",
-        (_, true) => " Your calls use yours from now on, not the install's.",
-        _ => "",
+        (true, true) => " Your pictures and calls use yours from now on, not the install's.",
+        (true, false) => " Your pictures use yours from now on, not the install's.",
+        (false, true) => " Your calls use yours from now on, not the install's.",
+        (false, false) => "",
     };
     format!(
         "\n\nThis install also has {} in config.toml, as \"{first}\". Your agents use \
@@ -822,20 +872,20 @@ fn keep(
     person: &vilago_core::HumanId,
     name: &str,
     added: crate::providers::Added,
-) -> Result<()> {
+) -> Result<crate::providers::Added> {
     let store = crate::providers::ChatProviders::open(home);
     let now = vilago_core::now();
     if store.of(person)?.contains_key(name) {
-        store.replace(person, name, added, now)?;
+        store.replace(person, name, added.clone(), now)?;
     } else {
-        store.add(person, name, added, now)?;
+        store.add(person, name, added.clone(), now)?;
     }
     // **Only a checked provider reaches here** (#819): a key was used against
     // its provider, and an address's server answered with its models -- for
     // a keyless provider, the most that can be checked.
     crate::health::checked(home, crate::health::Whose::Person(person), name, now);
     println!("vilago: {} added {name} from a key card", person.0);
-    Ok(())
+    Ok(added)
 }
 
 /// **Where what a card sets up is kept** (#445): the person's capabilities
@@ -2795,7 +2845,7 @@ pub(crate) mod end_to_end {
         );
     }
 
-    /// A stand-in for OpenAI's key check: `GET /v1/models/gpt-realtime-2.1`
+    /// A stand-in for OpenAI's key check: `GET /v1/models/gpt-live-1.2`
     /// with `key` gets the model, or a 404 when `sees` is false -- a key whose
     /// project cannot use it -- and anything else a 401. Each request under
     /// `/v1/`, where the harness's requests all go, is recorded as its first
@@ -2805,14 +2855,34 @@ pub(crate) mod end_to_end {
         key: &'static str,
         sees: bool,
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        models_available(key, sees, sees)
+    }
+
+    fn models_available(
+        key: &'static str,
+        live: bool,
+        voice: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead as _, Read as _, Write as _};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", l.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let s2 = seen.clone();
+        l.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            for s in l.incoming() {
-                let Ok(mut s) = s else { break };
+            use std::time::{Duration, Instant};
+            let until = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < until && Arc::strong_count(&s2) > 1 {
+                let (mut s, _) = match l.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut r = std::io::BufReader::new(s.try_clone().unwrap());
                 let (mut first, mut auth, mut len) = (String::new(), String::new(), 0usize);
                 loop {
@@ -2844,14 +2914,24 @@ pub(crate) mod end_to_end {
                     let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                     continue;
                 }
-                let ok =
-                    first == "GET /v1/models/gpt-realtime-2.1" && auth == format!("Bearer {key}");
+                let ok = matches!(
+                    first.as_str(),
+                    "GET /v1/models/gpt-realtime-2.1" | "GET /v1/models/gpt-live-1.2"
+                ) && auth == format!("Bearer {key}");
                 s2.lock().unwrap().push(format!("{first} {auth}"));
+                let sees = if first.ends_with("/gpt-live-1.2") {
+                    live
+                } else {
+                    voice
+                };
                 let (status, reply) = match (ok, sees) {
+                    (true, true) if first.ends_with("/gpt-live-1.2") => {
+                        ("200 OK", r#"{"id":"gpt-live-1.2","object":"model"}"#)
+                    }
                     (true, true) => ("200 OK", r#"{"id":"gpt-realtime-2.1","object":"model"}"#),
                     (true, false) => (
                         "404 Not Found",
-                        r#"{"error":{"message":"The model `gpt-realtime-2.1` does not exist or you do not have access to it."}}"#,
+                        r#"{"error":{"message":"The project cannot use this model."}}"#,
                     ),
                     _ => (
                         "401 Unauthorized",
@@ -2868,12 +2948,93 @@ pub(crate) mod end_to_end {
         (url, seen)
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_key_replacement_checks_and_keeps_the_configured_chat_model() {
+        let (url, seen) = a_models_endpoint(OPENAI_KEY, true);
+        let i = Install::new("call-key-replace", &[("test", &["k1"])]).await;
+        reach_providers_at(&i.home, &url);
+        let who = vilago_core::HumanId("test".into());
+        let k = vilago_core::keycards::provider_kind("openai").unwrap();
+        let name = k.name_for(&who);
+        let saved = serde_json::from_value(serde_json::json!({
+            "kind":"openai-compatible","model":"gpt-live-1.2","base_url":url,"backend":"openai-live"
+        }))
+        .unwrap();
+        crate::providers::ChatProviders::open(&i.home)
+            .add(&who, &name, saved, 1)
+            .unwrap();
+        // **Setup's Replace is this flow again** (#2250): the key saved
+        // before is overwritten, not refused as a name already taken.
+        let file = i.home.join(crate::providers::key_file(&who, &name));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "sk-proj-the-key-it-replaces").unwrap();
+        add_key(&i.home, &who, k, &name, OPENAI_KEY.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap().trim(),
+            OPENAI_KEY,
+            "the new key is the one kept"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![format!("GET /v1/models/gpt-live-1.2 Bearer {OPENAI_KEY}")]
+        );
+        let kept = serde_json::to_value(
+            &crate::providers::ChatProviders::open(&i.home)
+                .of(&who)
+                .unwrap()[&name],
+        )
+        .unwrap();
+        assert_eq!(kept["model"], "gpt-live-1.2");
+        assert_eq!(kept["backend"], "openai-live");
+    }
+
     const OPENAI_KEY: &str = "sk-proj-a-key-made-for-this-test-and-nothing-else-000000000000";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_call_key_without_live_checks_voice_and_tells_the_card() {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let (url, seen) = models_available(OPENAI_KEY, false, true);
+            let i = Install::new("voice-only-key", &[("test", &["k1"])]).await;
+            reach_providers_at(&i.home, &url);
+            let bundle = request_bundle(&i, "test", "openai", None).await.unwrap();
+            let (account, msg) = seat_card(&i, "test");
+            let plain = serde_json::json!({
+                "secret_type": "provider-key", "provider": "openai", "secret": OPENAI_KEY
+            })
+            .to_string();
+            assert!(submit(&i, sealed(&bundle, &plain), account, MsgId::new(msg)).await);
+            let result = results(&i, &card_at(account, msg, "")).await;
+            assert_eq!(result.last().unwrap()["provider"]["calls"], "voice");
+            let who = vilago_core::HumanId("test".into());
+            let store = crate::providers::ChatProviders::open(&i.home);
+            let saved = &store.of(&who).unwrap()["openai-test"];
+            assert_eq!(saved.model, "gpt-realtime-2.1");
+            assert_eq!(saved.backend, None);
+            // Replace keeps the saved choice and only probes that model.
+            let k = vilago_core::keycards::provider_kind("openai").unwrap();
+            add_key(&i.home, &who, k, "openai-test", OPENAI_KEY.into())
+                .await
+                .unwrap();
+            assert_eq!(&store.of(&who).unwrap()["openai-test"], saved);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![
+                    format!("GET /v1/models/gpt-live-1.2 Bearer {OPENAI_KEY}"),
+                    format!("GET /v1/models/gpt-realtime-2.1 Bearer {OPENAI_KEY}"),
+                    format!("GET /v1/models/gpt-realtime-2.1 Bearer {OPENAI_KEY}")
+                ]
+            );
+        })
+        .await
+        .expect("local call test finished");
+    }
 
     /// **An OpenAI key added from its card answers calls** (#416): the card
     /// opens on OpenAI, the key is checked by listing the models, it is kept
     /// as `openai-yuki` -- not offered to agents to run on -- and a call to
-    /// Yuki's agent is answered with it and the realtime model, where the
+    /// Yuki's agent is answered with it and GPT-Live, where the
     /// install has no `[realtime]`. Sam's agents are not.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_openai_key_added_from_its_card_answers_calls() {
@@ -2890,6 +3051,11 @@ pub(crate) mod end_to_end {
             .to_string();
         assert!(
             asked.contains("to add OpenAI") && asked.contains("they can call you"),
+            "{asked}"
+        );
+        // **And pictures** (#2219).
+        assert!(
+            asked.contains("You can make pictures with it too."),
             "{asked}"
         );
         let dm = i.one_to_one("yuki", "k1").await;
@@ -2909,9 +3075,7 @@ pub(crate) mod end_to_end {
         );
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![format!(
-                "GET /v1/models/gpt-realtime-2.1 Bearer {OPENAI_KEY}"
-            )],
+            vec![format!("GET /v1/models/gpt-live-1.2 Bearer {OPENAI_KEY}")],
             "checked by listing the models, with the key"
         );
         let r = results(&i, &card).await;
@@ -2919,13 +3083,20 @@ pub(crate) mod end_to_end {
         let kept = &recorded(&i)["openai-yuki"];
         assert_eq!(
             (kept.base_url.as_str(), kept.model.as_str()),
-            (url.as_str(), "gpt-realtime-2.1")
+            (url.as_str(), "gpt-live-1.2")
         );
+        assert_eq!(kept.backend, Some("openai-live".into()));
         let said = i.texts("yuki", dm).await;
         assert!(
             said.iter()
                 .any(|t| t
                     .contains("OpenAI is added, as \"openai-yuki\": you can call your agents now")),
+            "{said:?}"
+        );
+        // **It draws too** (#2219): Yuki has no OpenRouter key to come first.
+        assert!(
+            said.iter()
+                .any(|t| t.contains("answer with it. They make pictures with it too.")),
             "{said:?}"
         );
 
@@ -2940,11 +3111,13 @@ pub(crate) mod end_to_end {
 
         // A call to Yuki's agent is answered with it; to Sam's, not.
         assert_eq!(
-            crate::calls::can_take_a_call(&cfg, &i.home, &yuki),
+            crate::calls::can_take_a_call(&cfg, &i.home, &i.agent("k1").0.key().human)
+                .map(|(url, key, model, backend)| (url, key.secret().clone(), model, backend)),
             Ok((
                 url.clone(),
-                OPENAI_KEY.to_string(),
-                "gpt-realtime-2.1".to_string()
+                vilago_core::Secret::from(OPENAI_KEY),
+                "gpt-live-1.2".to_string(),
+                vilago_core::calls::CallBackend::OpenaiLive
             ))
         );
         let sams =
@@ -2963,7 +3136,8 @@ pub(crate) mod end_to_end {
             .to_string();
         assert!(
             again.contains("already has OpenAI added, as \"openai-yuki\"")
-                && again.contains("they can call you now"),
+                && again.contains("they can call you now")
+                && again.contains("You can make pictures with it too."),
             "{again}"
         );
     }
@@ -2998,7 +3172,7 @@ pub(crate) mod end_to_end {
         .await;
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![format!("GET /v1/models/gpt-realtime-2.1 Bearer {REFUSED}")],
+            vec![format!("GET /v1/models/gpt-live-1.2 Bearer {REFUSED}")],
             "checked once, by listing the models"
         );
         let r = results(&i, &card).await;
@@ -3018,7 +3192,7 @@ pub(crate) mod end_to_end {
         assert!(crate::calls::can_take_a_call(&cfg, &i.home, &yuki).is_err());
     }
 
-    /// **A key whose project cannot use the realtime model is kept nowhere**
+    /// **A key whose project cannot use either call model is kept nowhere**
     /// (#419): OpenAI accepts the key but does not find the model for it, so
     /// the first call would have failed. Refused at the card instead, and a
     /// call still has no key.
@@ -3046,9 +3220,10 @@ pub(crate) mod end_to_end {
         .await;
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![format!(
-                "GET /v1/models/gpt-realtime-2.1 Bearer {OPENAI_KEY}"
-            )],
+            vec![
+                format!("GET /v1/models/gpt-live-1.2 Bearer {OPENAI_KEY}"),
+                format!("GET /v1/models/gpt-realtime-2.1 Bearer {OPENAI_KEY}")
+            ],
             "asked for the model the calls use, with the key"
         );
         let r = results(&i, &card).await;
@@ -6385,7 +6560,8 @@ pub(crate) mod end_to_end {
                 crate::providers::Added {
                     kind: "openai-compatible".into(),
                     base_url: "https://api.openai.com/v1".into(),
-                    model: "gpt-realtime-2.1".into(),
+                    model: "gpt-live-1.2".into(),
+                    backend: Some("openai-live".into()),
                     keyless: false,
                     context: None,
                 },
@@ -6396,18 +6572,18 @@ pub(crate) mod end_to_end {
             .home
             .join(crate::providers::key_file(&yuki, "openai-yuki"));
         std::fs::create_dir_all(chat_key.parent().unwrap()).unwrap();
-        std::fs::write(&chat_key, "sk-yukis-key\n").unwrap();
+        std::fs::write(&chat_key, "sk-personal\n").unwrap();
         std::fs::write(i.home.join("secrets").join("openai"), "sk-the-installs\n").unwrap();
         let cfg: config::Config =
             toml::from_str("[providers]\n\n[realtime]\napi_key_file = \"secrets/openai\"\n")
                 .unwrap();
-        let (_, key, _) = crate::calls::can_take_a_call(&cfg, &i.home, &yuki).unwrap();
-        assert_eq!(key, "sk-yukis-key");
+        let (_, key, _, _) = crate::calls::can_take_a_call(&cfg, &i.home, &yuki).unwrap();
+        assert_eq!(key.secret(), &vilago_core::Secret::from("sk-personal"));
         crate::providers::ChatProviders::open(&i.home)
             .remove(&yuki, "openai-yuki", 2)
             .unwrap();
-        let (_, key, _) = crate::calls::can_take_a_call(&cfg, &i.home, &yuki).unwrap();
-        assert_eq!(key, "sk-the-installs");
+        let (_, key, _, _) = crate::calls::can_take_a_call(&cfg, &i.home, &yuki).unwrap();
+        assert_eq!(key.secret(), &vilago_core::Secret::from("sk-the-installs"));
     }
 
     /// **A key the provider refuses records nothing** and is written
@@ -6617,13 +6793,8 @@ pub(crate) mod end_to_end {
         let (inst, k1) = i.agent("k1");
         let chat = open_seat(&k1, &i.st.registry, &inst.key()).await.unwrap();
         let mut m = Message::new(Viewtype::Webxdc);
-        m.set_file_from_bytes(
-            &k1,
-            "review.xdc",
-            &vilago_reviewer::card(false).unwrap(),
-            None,
-        )
-        .unwrap();
+        m.set_file_from_bytes(&k1, "review.xdc", &vilago_reviewer::card(false).unwrap())
+            .unwrap();
         let other = chat::send_msg(&k1, chat, &mut m).await.unwrap();
         let handled = submit(&i, sealed(&bundle, &a_key()), inst.account, other).await;
         assert!(
@@ -7052,6 +7223,7 @@ pub(crate) mod end_to_end {
                     kind: "openai-compatible".into(),
                     base_url: url.into(),
                     model: "z-ai/glm-5.3-flash".into(),
+                    backend: None,
                     keyless: false,
                     context: None,
                 },
@@ -7195,6 +7367,26 @@ pub(crate) mod end_to_end {
         )
         .unwrap();
         assert_eq!(beside_the_installs(&home, k), "");
+    }
+
+    /// **OpenAI's says both pictures and calls** (#2219): its key does both,
+    /// and the line said only one.
+    #[test]
+    fn adding_openai_beside_the_installs_says_pictures_and_calls() {
+        let home = vilago_core::test_support::scratch("keycard-beside-openai");
+        std::fs::write(
+            home.join("config.toml"),
+            "[providers.oa]\nkind = \"openai-compatible\"\n\
+             base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let k = vilago_core::keycards::provider_kind("openai").unwrap();
+        let said = beside_the_installs(&home, k);
+        assert!(said.contains("as \"oa\""), "{said}");
+        assert!(
+            said.contains(" Your pictures and calls use yours from now on, not the install's."),
+            "{said}"
+        );
     }
 
     /// **A person's own key wins over the install's `[images]`** (#837, Yuki
@@ -7809,7 +8001,7 @@ pub(crate) mod end_to_end {
         let mut baked = serde_json::to_value(&bundle).unwrap();
         baked["provider"] = kind.into();
         let mut m = Message::new(Viewtype::Webxdc);
-        m.set_file_from_bytes(&ctx, "setup.xdc", &an_old_cards_bytes(&baked), None)
+        m.set_file_from_bytes(&ctx, "setup.xdc", &an_old_cards_bytes(&baked))
             .unwrap();
         let id = crate::dc::send(&ctx, chat, &mut m).await.unwrap();
         store
@@ -9380,7 +9572,9 @@ mod who_can_post {
         // Who calls `dc::send_webxdc_update`: `cards::post`, whose callers
         // are the last list's, and the reviewer's push.
         let door = [
-            ("cards.rs", "post"),
+            // The one send for `cards::post`, `cards::post_now` and a snapshot
+            // `cards::post` held back (#2221 part F2's review).
+            ("cards.rs", "signed_send"),
             // `reviews(home)`'s, or the one it just sent and recorded.
             ("reviews.rs", "give_for_review"),
         ];
@@ -9398,9 +9592,6 @@ mod who_can_post {
             // with `cards(home)`'s message or the one `card_for` just sent and
             // recorded.
             ("board.rs", "post_facts"),
-            // Only ever called by `card_for` with the card `cards(home)`
-            // recorded for the room, as it moves that card to `replaced`.
-            ("board.rs", "tell_replaced"),
             // Only ever called by `on_card_tap`, with the card it found in
             // `cards(home)`'s `by_conv` for the tap it is refusing.
             ("board.rs", "tell_refused"),
@@ -9457,14 +9648,15 @@ mod who_can_post {
             // The card an invite was asked from, recorded with its yes from
             // that same handler, told what came of it (#966).
             ("inviting.rs", "tell_the_card"),
-            // Only ever called by `work::on_card_tap`, with the card it found
-            // in `cards(home)` for the "Show 20 more" it is answering: a page
-            // for the card that asked (#1022 PR 3).
-            ("board.rs", "answer_more"),
             // Only ever called by `card_taps::on_card_tap`, with the card it
             // checked is the seat's current one in `cards(home)`, for the
             // `left` ask it is answering, on that seat card alone (#2080, §4).
             ("board.rs", "answer_left"),
+            // Only ever called by `card_taps::on_card_tap`, with the card it
+            // checked is the seat's current one in `cards(home)`, for the
+            // `rowNotes` ask it is answering, on that seat card alone (#2221
+            // part F3).
+            ("board.rs", "answer_row_notes"),
             // Only ever called by `work::on_card_tap`, with the card it found
             // in `cards(home)` for the `giving` ask it is answering, on that
             // seat card alone (#1022 PR 6).
@@ -9485,6 +9677,20 @@ mod who_can_post {
             // transparency).
             ("envoy_job.rs", "answer_asks"),
         ];
+        // **Who calls `cards::post_now`** (#2221 part F2's review): a snapshot
+        // at once, so only for an answer the person asked for.
+        let posts_now = [
+            // A tap on Show more or an info link (#2254), answered only
+            // on the current seat card that asked for the page.
+            ("board.rs", "answer_more"),
+            // With `at_once` only: `answer_facts` and `chose`, answering the
+            // card's own ask for facts, or a pick it showed out of date.
+            ("agentcard.rs", "post_facts"),
+            // Only ever called by `card_for` with the card `cards(home)`
+            // recorded for the room, as it moves that card to `replaced`: the
+            // facts that stop it.
+            ("board.rs", "tell_replaced"),
+        ];
         // Credited to file and function by the one reader the guards share
         // (#683), which also reads the code after a file's first test module.
         let sites_of = |call: &'static str| -> Vec<(String, String)> {
@@ -9499,10 +9705,20 @@ mod who_can_post {
         let sites = sites_of(".send_webxdc_status_update(");
         let door_sites = sites_of("send_webxdc_update(");
         let post_sites = sites_of("cards::post(");
+        let post_now_sites = sites_of("cards::post_now(");
+        // Only the recorded card for a board refresh, open or put-back.
+        let from = [("board.rs", "post_facts")];
+        let from_sites = sites_of("cards::post_from(");
         for (allowed, sites, what) in [
             (&allowed[..], &sites, "a status update is posted"),
             (&door[..], &door_sites, "`dc::send_webxdc_update` is called"),
             (&posts[..], &post_sites, "`cards::post` is called"),
+            (&from[..], &from_sites, "`cards::post_from` is called"),
+            (
+                &posts_now[..],
+                &post_now_sites,
+                "`cards::post_now` is called",
+            ),
         ] {
             for (file, _) in allowed {
                 assert!(
@@ -9665,31 +9881,17 @@ mod look_alikes {
         let log = turns(&mut i);
         let dm = i.one_to_one("yuki", "q1").await;
         let family = i.group("yuki", "family", &["q1", "q2"]).await;
-        // **Yuki's own export**, as his device writes it, kept outside the home.
-        let device = i.home.with_extension("device");
-        std::fs::create_dir_all(&device).unwrap();
-        deltachat::imex::imex(
-            i.person("yuki"),
-            deltachat::imex::ImexMode::ExportSelfKeys,
-            &device,
-            None,
-        )
-        .await
-        .unwrap();
-        let exported = |prefix: &str| -> (String, String) {
-            let p = std::fs::read_dir(&device)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
-                .unwrap_or_else(|| panic!("no {prefix} in the export"));
-            (
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read_to_string(&p).unwrap(),
-            )
-        };
-        let (export_name, secret) = exported("private-key-");
-        let (public_name, public) = exported("public-key-");
-        std::fs::remove_dir_all(&device).unwrap();
+        // **Yuki's own key**, the one his account holds, as his device's
+        // export wrote it before dc-core 2.72 took self-key export out: the
+        // file names are the ones that export used.
+        let key = i.device_key("yuki");
+        let secret = key.to_armored_string(Default::default()).unwrap();
+        let public = key
+            .to_public_key()
+            .to_armored_string(Default::default())
+            .unwrap();
+        let export_name = "private-key-default-1.asc".to_string();
+        let public_name = "public-key-default-1.asc".to_string();
         let binary = {
             use pgp::composed::Deserializable as _;
             use pgp::ser::Serialize as _;

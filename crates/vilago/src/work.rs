@@ -11,7 +11,6 @@ use crate::ring::what_the_room_is_told;
 use crate::rooms::conv_name_on;
 use crate::rooms::seat_of;
 use crate::rooms::InRoom;
-use crate::serve::recording_a_panic;
 use crate::state::State;
 use crate::turn::take_turn_bounded;
 use crate::turn_spawned::turn_seed;
@@ -42,6 +41,26 @@ use vilago_tools::Requester;
 /// registered list.
 pub(crate) mod parked;
 
+/// **Turn slots, counted** (#2256 PR 1): what runs, and what the design's
+/// rules say of it.
+pub(crate) mod slots;
+
+/// **The dispatcher** (#2256 PR 2): what starts a work turn, in place of
+/// the work lanes.
+pub(crate) mod dispatcher;
+
+/// **Trunk, fork and fold** (#2256 PR 3): which session a work turn gets
+/// when another of its agent's is working in its chat.
+pub(crate) mod branches;
+
+/// **Siblings** (#2256 PR 4): an agent's work turns at once, each told of
+/// the others, kept off their rows, and warned of a shared file changed.
+pub(crate) mod siblings;
+
+/// **Slots on** (#2256 PR 5): section 10's tests at `"slots"`.
+#[cfg(test)]
+mod slots_on;
+
 /// **This module's state, the install's** (#1666, step 1 of #1661): what
 /// were statics keyed by home, each read through its install now. Every one
 /// keeps its key, home included, and its doc where the static was.
@@ -61,10 +80,16 @@ struct WorkState {
     owed_work: vilago_core::held::Held<(PathBuf, InstanceKey)>,
     /// [`row_turns`].
     row_turns: std::sync::Mutex<std::collections::BTreeMap<RowKey, RowTurns>>,
-    /// [`WORK_LANES`].
-    work_lanes: vilago_core::held::KeyedLocks<(PathBuf, InstanceKey, ConvId)>,
-    /// [`SAME_WORK`].
-    same_work: vilago_core::held::KeyedLocks<(PathBuf, InstanceKey, String)>,
+    /// A moved row can reach another lane before its old turn exits.
+    assignments: vilago_core::held::KeyedLocks<vilago_core::TaskId>,
+    /// [`slots::Slots`].
+    slots: slots::Slots,
+    /// The install's hand-out order, for [`LaneQueue`]'s rows and next
+    /// steps (`dispatcher::came`).
+    handed: std::sync::atomic::AtomicU64,
+    /// Whether the dispatcher will look again for a hold no event ends
+    /// (`dispatcher::look_again`).
+    relook: std::sync::atomic::AtomicBool,
     /// [`lane_runs`].
     lane_runs: std::sync::Mutex<
         std::collections::BTreeMap<LaneKey, (vilago_core::TaskId, std::time::Instant)>,
@@ -86,6 +111,12 @@ struct WorkState {
     /// [`post_turn_waits`].
     #[cfg(test)]
     post_turn_waits: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Duration>>,
+    /// [`dispatcher::before_the_hold`].
+    #[cfg(test)]
+    before_the_hold: std::sync::Mutex<Option<dispatcher::BeforeTheHold>>,
+    /// [`dispatcher::no_looks_again`].
+    #[cfg(test)]
+    no_looks: std::sync::atomic::AtomicBool,
     /// [`work_ceiling`].
     #[cfg(test)]
     work_ceilings: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Duration>>,
@@ -107,8 +138,10 @@ impl Default for WorkState {
             live_sessions: Default::default(),
             owed_work: Default::default(),
             row_turns: Default::default(),
-            work_lanes: Default::default(),
-            same_work: Default::default(),
+            assignments: Default::default(),
+            slots: Default::default(),
+            handed: Default::default(),
+            relook: Default::default(),
             lane_runs: Default::default(),
             lane_queues: Default::default(),
             held: Default::default(),
@@ -120,6 +153,10 @@ impl Default for WorkState {
             post_turn_ceilings: Default::default(),
             #[cfg(test)]
             post_turn_waits: Default::default(),
+            #[cfg(test)]
+            before_the_hold: Default::default(),
+            #[cfg(test)]
+            no_looks: Default::default(),
             #[cfg(test)]
             work_ceilings: Default::default(),
         }
@@ -1039,6 +1076,15 @@ impl InFlightTurns {
     }
 }
 
+/// **Whether `agent` has a turn running in `home`** (#2214): what a removal
+/// waits out before it takes the agent's account away.
+pub(crate) fn has_a_turn_running(home: &Path, agent: &vilago_core::AgentId) -> bool {
+    IN_FLIGHT
+        .keys()
+        .iter()
+        .any(|(h, a)| h == home && *a == agent.0)
+}
+
 /// Marks an agent as having a turn running for as long as this value lives.
 ///
 /// RAII rather than a matching remove, because the walk `continue`s out of its
@@ -1108,12 +1154,26 @@ impl SessionInUse {
             // and a turn warned that its conversation may vanish would spend
             // the turn on that. This is for whoever reads the journal later
             // wondering why an agent has no memory of a turn it took.
-            println!(
+            let said = format!(
                 "vilago: {n} turns are running on session {skey} at once -- \
                  one of their conversations will be dropped (#239)"
             );
+            // **A test can't pass with two** (#2256, D4): the #239 case is a
+            // hard rule, MEASURED again on claude 2.1.352. It fails the test
+            // even from a spawned turn, whose panic `recording_a_panic`
+            // catches (j2's review of #2271).
+            slots::broke(home, "#239", said);
         }
         Self { _held: held }
+    }
+
+    /// **The session, if nothing holds it** (#2256 PR 3, D4): the try-take
+    /// on a work turn's trunk. A turn that loses doesn't wait, and holds
+    /// nothing: it forks (`branches::choose`).
+    pub(crate) fn try_take(home: &Path, skey: &str) -> Option<Self> {
+        live_sessions(home)
+            .claim((home.to_path_buf(), skey.to_string()))
+            .map(|held| Self { _held: held })
     }
 }
 
@@ -1424,63 +1484,7 @@ fn unmark_in_flight_dir((home, agent): &(PathBuf, String)) {
     let _ = std::fs::remove_file(in_flight_dir(home).join(agent));
 }
 
-/// One work turn at a time per agent **in each room**.
-///
-/// The runtime keeps ONE conversation per (agent, room) and resumes it by
-/// handle. Two turns resuming the same handle at once is not slow, it is
-/// wrong -- `claude -p --session-id` refuses an id that already has a session,
-/// permanently. The room lane does not cover this: work turns are spawned
-/// precisely so they do NOT hold it.
-///
-/// **Keyed by the agent and the row's `origin`**, which is the room
-/// `work_turn` runs the row in and so the room its session belongs to. It was
-/// keyed by the agent alone until #618: a row in one room waited for the
-/// agent's work in every other room, up to `Phase::Work`'s hour each, although
-/// the two turns resume different sessions. [`work_each_room`] is the only
-/// place that takes it.
-///
-/// A lane is removed once nothing holds or waits for it; it was kept for the
-/// life of the process before #353.
-///
-/// By home as well (#683): a one-to-one's room is named by its two addresses,
-/// the same in every test install, so one test's work waited for another's.
-///
-/// **Each install's** (#1666), by the home it is locked for ([`ByHome`]).
-pub(crate) static WORK_LANES: ByHome<(PathBuf, InstanceKey, ConvId)> = ByHome {
-    locks: |s| &s.work_lanes,
-    home: |k| k.0.as_path(),
-};
-
-/// **One work turn at a time per agent on one thing** (#1802; Yuki,
-/// 2026-11-19): held around each work turn by (install, agent, the work the
-/// row's pointer names, [`pointer_of`]), after its room's [`WORK_LANES`].
-/// Two turns of one builder on two rows on one thing, in two rooms, worked
-/// one worktree together (t7719 and t7752, whose pointer was t7719's issue
-/// with a `#fragment`; #1800, #1761, #1798). An agent's rows on different pointers
-/// still run side by side, one per room: work in two chats at once is
-/// normal. The pointer as `raise_row`'s heads-up compares it, so the rows it
-/// names are the rows this keeps apart. Taken after the lane's lock and let
-/// go before the next, and a turn holding it waits on no lane, so it can't
-/// deadlock with one.
-pub(crate) static SAME_WORK: ByHome<(PathBuf, InstanceKey, String)> = ByHome {
-    locks: |s| &s.same_work,
-    home: |k| k.0.as_path(),
-};
-
-/// **What `id` is on** (#1802): its pointer, for [`SAME_WORK`], as the
-/// work it names ([`vilago_core::Pointer::work`]): a web address without
-/// its `#fragment`, which t7752 added to t7719's issue (#1798).
-fn pointer_of(home: &Path, id: &vilago_core::TaskId) -> Option<String> {
-    vilago_core::Tasks::open(home)
-        .and_then(|t| t.sweep(vilago_core::Sweep::HandOut))
-        .ok()?
-        .rows
-        .into_iter()
-        .find(|r| &r.id == id)
-        .map(|r| r.pointer.work().to_string())
-}
-
-/// Start `ids` as `w.key`'s work: one task per room, each on that room's lane.
+/// Start `ids` as `w.key`'s work: queued per room, for the dispatcher.
 ///
 /// **Per room, not per batch** (#618). One batch can hold rows from several
 /// rooms -- `wakes_for` folds a party's wakes into one with no room check, and
@@ -1489,9 +1493,9 @@ fn pointer_of(home: &Path, id: &vilago_core::TaskId) -> Option<String> {
 /// sessions. Within a room the rows run one at a time, in the order given,
 /// which is the order they were asked for.
 ///
-/// [`OwedWork`] is taken for each room **before** its task is spawned, so the
-/// agent counts as owed work from here until its last row is done, with no
-/// window in which `sweep_stranded_rows` sees it idle.
+/// [`OwedWork`] is taken for each row **as it is queued**, so the agent
+/// counts as owed work from here until its last row is done, with no window
+/// in which `sweep_stranded_rows` sees it idle.
 pub(crate) fn work_each_room(
     w: Work,
     ids: Vec<vilago_core::TaskId>,
@@ -1536,6 +1540,10 @@ pub(crate) fn work_each_room(
         }
     }
     let w = std::sync::Arc::new(w);
+    slots::note_operator(&w.home, &w.st.registry);
+    // **At `"slots"` a row in a busy chat may start beside what runs** (#2256
+    // PR 5): the dispatcher says why when one waits (D8), not this.
+    let per_chat = slots::Settings::read(&w.home).mode == crate::config::WorkMode::PerChat;
     for (room, ids) in by_room(&rows, handed.clone()) {
         let mine: Vec<(vilago_core::TaskId, RowTurn)> = ids
             .into_iter()
@@ -1548,7 +1556,7 @@ pub(crate) fn work_each_room(
         // **Said before this batch queues** (#838): whatever is running on
         // the lane now is what these rows wait for.
         // A sweep handing back the running row itself is not waiting on it.
-        if let Some((running, for_how_long)) = running_on(&lane) {
+        if let Some((running, for_how_long)) = running_on(&lane).filter(|_| per_chat) {
             let waiting: Vec<vilago_core::TaskId> = mine
                 .iter()
                 .map(|(id, _)| id.clone())
@@ -1572,24 +1580,38 @@ pub(crate) fn work_each_room(
     handed
 }
 
-/// **The rows waiting on one work lane** (#1649), and whether a task is
-/// taking them. Each waits with its own turn and owed work ([`Queued`]).
+/// **The turns waiting for one agent in one room** (#1649; #2256 PR 2):
+/// its rows, each with its own turn and owed work ([`Queued`]), and its next
+/// steps, at the front. The dispatcher starts them (`dispatcher::dispatch`).
 #[derive(Default)]
 pub(crate) struct LaneQueue {
     waiting: Vec<Queued>,
-    /// Whether [`take_the_lane`] is running for it.
-    taking: bool,
+    /// Next steps (`|next`), asked before the rows, as they ran between
+    /// rows on the lane.
+    steps: Vec<dispatcher::QueuedStep>,
+    /// How many of its turns run now: the queue is kept while one does,
+    /// for its watch's `joined` and `paused_now`.
+    running: usize,
     /// Bumped whenever a row joins, so a running turn's watch looks again.
     joined: u64,
-    /// How many have come, for the order the unmarked go in.
-    came: u64,
-    /// **The row running now that its watch paused for a stat** (j2's
-    /// review of #1819): set by the watch as it pauses it, read and cleared
-    /// by [`take_the_lane`] when its run ends. Only a pause during this run
-    /// puts a row back: `Row::paused` lasts until the row moves, and a row
-    /// paused once and stopped later for another reason is left as any
-    /// stopped row is.
-    paused_now: Option<vilago_core::TaskId>,
+    /// **The rows running now that their watch paused for a stat** (j2's
+    /// review of #1819): set by the watch as it pauses one, read and cleared
+    /// when its run ends (`dispatcher::run_a_row`). Only a pause during this
+    /// run puts a row back: `Row::paused` lasts until the row moves, and a
+    /// row paused once and stopped later for another reason is left as any
+    /// stopped row is. A set, by row (#2256 PR 5): at `"slots"` a lane runs
+    /// several rows, and another's run ending, or starting, must not take
+    /// a paused row's mark with it.
+    paused_now: std::collections::BTreeSet<vilago_core::TaskId>,
+    /// **The rows running now that their agent's pause stopped** (#2256 PR
+    /// 6; D6): set before each is stopped (`dispatcher::stop_every_turn_of`),
+    /// read and cleared when its run ends, as [`Self::paused_now`] is. Apart
+    /// from it, since a held row goes back saying nothing.
+    held_now: std::collections::BTreeSet<vilago_core::TaskId>,
+    /// Why each waiting row waits, as the last pass said (D3).
+    why: std::collections::BTreeMap<vilago_core::TaskId, slots::Wait>,
+    /// The rows told they wait for their pointer (D8): once each.
+    told: std::collections::BTreeSet<vilago_core::TaskId>,
 }
 
 /// **A row waiting on its lane** (#1649): the `Work` it was handed with,
@@ -1610,10 +1632,10 @@ fn lane_queues(
     &state(home).lane_queues
 }
 
-/// **`rows` join `lane`'s queue** (#1649), and a task takes it if none is.
-/// A row already waiting there keeps its place, and its new turn is let go.
+/// **`rows` join `lane`'s queue** (#1649), and the dispatcher is asked. A
+/// row already waiting there keeps its place, and its new turn is let go.
 fn enqueue(lane: &LaneKey, w: &std::sync::Arc<Work>, rows: Vec<(vilago_core::TaskId, RowTurn)>) {
-    let start = {
+    {
         let mut all = lane_queues(&lane.0)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1622,26 +1644,23 @@ fn enqueue(lane: &LaneKey, w: &std::sync::Arc<Work>, rows: Vec<(vilago_core::Tas
             if q.waiting.iter().any(|o| o.id == id) {
                 continue;
             }
-            q.came += 1;
             q.waiting.push(Queued {
                 id,
                 w: std::sync::Arc::clone(w),
-                came: q.came,
+                came: dispatcher::came(&lane.0),
                 _turn: turn,
                 _owed: OwedWork::on(&w.home, &w.key),
             });
         }
         q.joined += 1;
-        !std::mem::replace(&mut q.taking, true)
-    };
-    if start {
-        tokio::spawn(take_the_lane(lane.clone()));
     }
+    dispatcher::dispatch(&lane.0);
 }
 
-/// **Where a waiting row goes in its lane** (#1649), lowest first: a stat,
-/// then a row a stat paused, then urgent rows by when they were marked, then
-/// the rest by when they came.
+/// **Where a waiting row goes in its queue** (#1649), lowest first: a stat,
+/// then a row a stat paused or its agent's pause held (#2256 PR 6), then
+/// urgent rows by when they were marked, then the rest by when they came,
+/// install-wide (D3).
 fn place(row: Option<&vilago_core::Row>, came: u64) -> (u8, u64) {
     use vilago_core::Urgency;
     let Some(r) = row else {
@@ -1649,118 +1668,57 @@ fn place(row: Option<&vilago_core::Row>, came: u64) -> (u8, u64) {
     };
     match &r.mark {
         Some(m) if m.level == Urgency::Stat => (0, m.seq),
-        _ if r.paused.is_some() => (1, came),
+        _ if r.paused.is_some() || r.held.is_some() => (1, came),
         Some(m) => (2, m.seq),
         None => (3, came),
     }
 }
 
-/// **The next row `lane` runs** (#1649), taken from its queue by
-/// [`place`]; `None`, and the lane let go, when nothing waits.
-fn next_on(lane: &LaneKey) -> Option<Queued> {
-    // Read before the queue is locked: the store is a file.
-    let rows = vilago_core::Tasks::open(&lane.0)
-        .and_then(|t| t.sweep(vilago_core::Sweep::HandOut))
-        .map(|s| s.rows)
-        .unwrap_or_default();
-    let mut all = lane_queues(&lane.0)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let q = all.get_mut(lane)?;
-    let at = q
-        .waiting
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, o)| place(rows.iter().find(|r| r.id == o.id), o.came))
-        .map(|(at, _)| at);
-    match at {
-        Some(at) => {
-            q.paused_now = None;
-            Some(q.waiting.remove(at))
-        }
-        None => {
-            all.remove(lane);
-            None
-        }
-    }
+/// **Whether a row whose run just ended goes back in its queue**
+/// (#1649; #2256 PR 6), and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Back {
+    /// It doesn't.
+    No,
+    /// Paused for a stat during the run: back, and its chat is told.
+    Paused,
+    /// Held by its agent's pause during the run (D6): back, first, and
+    /// nothing is said.
+    Held,
 }
 
-/// **The task that takes a lane's rows, one at a time** (#1649), holding
-/// [`WORK_LANES`] for each, so a next step queued on the lane between two
-/// rows still runs between them. A row paused for a stat goes back on the
-/// queue, first after the stat.
-async fn take_the_lane(lane: LaneKey) {
-    loop {
-        let _lane = WORK_LANES.lock(lane.clone()).await;
-        let Some(q) = next_on(&lane) else {
-            break;
-        };
-        // **Not beside its agent's turn on the same thing** (#1802): a row
-        // on a pointer its agent is working in another room waits here for
-        // it, as this room's rows wait on its lane.
-        let _same = match pointer_of(&q.w.home, &q.id) {
-            Some(p) => Some(SAME_WORK.lock((lane.0.clone(), lane.1.clone(), p)).await),
-            None => None,
-        };
-        {
-            let _running = LaneRun::start(lane.clone(), &q.id);
-            // For the panic record alone, which is built before the turn
-            // opens the row. A row this cannot read still gets its panic
-            // said, which is what `recording_a_panic`'s `Option` is for.
-            let conv = vilago_core::Tasks::open(&q.w.home)
-                .and_then(|t| row_conv(&t, &q.id))
-                .ok()
-                .flatten();
-            recording_a_panic(&q.w.home, conv.as_ref(), &q.w.key, async {
-                if let Err(e) = work_turn(&q.w, &q.id).await {
-                    eprintln!("vilago: {} could not work {}: {e:#}", q.w.key, q.id.0);
-                }
-            })
-            .await;
-        }
-        if paused_this_run(&lane, &q) {
-            tokio::spawn(say_paused(
-                std::sync::Arc::clone(&q.w),
-                lane.2.clone(),
-                q.id.clone(),
-            ));
-            let mut all = lane_queues(&lane.0)
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let back = all.entry(lane.clone()).or_default();
-            back.taking = true;
-            // **Once**, as [`enqueue`] keeps it: the wake pass after the
-            // stopped turn may have handed it to the lane already.
-            if !back.waiting.iter().any(|o| o.id == q.id) {
-                back.waiting.push(q);
-            }
-        }
-    }
-}
-
-/// **Whether `q`'s row was paused for a stat during the run that just
-/// ended** (#1649; j2's review of #1819): the watch said so, and the row is
-/// still its agent's, `Claimed` and paused.
-fn paused_this_run(lane: &LaneKey, q: &Queued) -> bool {
-    let said = lane_queues(&lane.0)
+/// **Whether `q`'s row was paused for a stat, or held by its agent's pause,
+/// during the run that just ended** (#1649; j2's review of #1819; #2256 PR
+/// 6): the watch, or the pause, said so, and the row is still its agent's
+/// and `Claimed` -- paused, for a stat; and for a hold, not waiting for its
+/// person's reply, which hands it back itself. A held row's `Held` line may
+/// land after its turn has ended, so it isn't asked for. **Never a row of
+/// an agent that is going or gone** (#2256 PR 6, must 1): a removal cancels
+/// its rows, and none goes back.
+fn paused_this_run(lane: &LaneKey, q: &Queued) -> Back {
+    let (said, held) = lane_queues(&lane.0)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(lane)
-        .and_then(|l| l.paused_now.take())
-        .is_some_and(|id| id == q.id);
-    if !said {
-        return false;
+        .map_or((false, false), |l| {
+            (l.paused_now.remove(&q.id), l.held_now.remove(&q.id))
+        });
+    if !(said || held) || crate::paused::is_gone(&q.w.home, &q.w.key) {
+        return Back::No;
     }
     let me = vilago_core::Party::Agent {
         instance: q.w.key.clone(),
     };
-    vilago_core::Tasks::open(&q.w.home)
+    let row = vilago_core::Tasks::open(&q.w.home)
         .and_then(|t| t.sweep(vilago_core::Sweep::HandOut))
         .ok()
         .and_then(|s| s.rows.into_iter().find(|r| r.id == q.id))
-        .is_some_and(|r| {
-            r.state == vilago_core::State::Claimed && r.addressee == me && r.paused.is_some()
-        })
+        .filter(|r| r.state == vilago_core::State::Claimed && r.addressee == me);
+    match row {
+        Some(r) if held && r.waiting.is_none() => Back::Held,
+        Some(r) if said && r.paused.is_some() => Back::Paused,
+        _ => Back::No,
+    }
 }
 
 /// **How many times a row has joined `lane`** (#1649), for a running
@@ -1803,10 +1761,87 @@ fn stat_waiting<'a>(
     })
 }
 
+/// **The stat this running row is paused for, if it is** (#1649; D6).
+///
+/// At `"per-chat"`, a stat waiting in its own lane, as before. **At
+/// `"slots"`** (#2256 PR 5), a stat with a slot free starts at once and
+/// pauses nothing. **One told to wait at a cap** (its agent's, the
+/// install's, its login's or the taper) pauses exactly one running row of
+/// its agent's: the newest started that isn't stat or urgent, in the stat's
+/// chat if one runs there, else in any. Each running row's watch asks, and
+/// only that one is told yes. With none such, the stat waits first in its
+/// queue: a stat never pauses a stat.
+fn stat_pauses<'a>(
+    home: &Path,
+    lane: &LaneKey,
+    running: &vilago_core::TaskId,
+    rows: &'a [vilago_core::Row],
+) -> Option<&'a vilago_core::Row> {
+    if slots::Settings::read(home).mode == crate::config::WorkMode::PerChat {
+        return stat_waiting(lane, running, rows);
+    }
+    let me = vilago_core::Party::Agent {
+        instance: lane.1.clone(),
+    };
+    let at_a_cap: Vec<(vilago_core::TaskId, ConvId)> = lane_queues(home)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(l, _)| l.1 == lane.1)
+        .flat_map(|(l, q)| {
+            q.waiting
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        q.why.get(&o.id),
+                        Some(
+                            slots::Wait::Agent(_)
+                                | slots::Wait::Install(_)
+                                | slots::Wait::Login(_)
+                                | slots::Wait::Taper
+                        )
+                    )
+                })
+                .map(|o| (o.id.clone(), l.2.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let (stat, room) = at_a_cap.iter().find_map(|(id, room)| {
+        rows.iter()
+            .find(|r| {
+                r.id == *id
+                    && r.addressee == me
+                    && matches!(
+                        r.state,
+                        vilago_core::State::Open | vilago_core::State::Claimed
+                    )
+                    && r.mark
+                        .as_ref()
+                        .is_some_and(|m| m.level == vilago_core::Urgency::Stat)
+            })
+            .map(|r| (r, room))
+    })?;
+    let plain = |id: &vilago_core::TaskId| {
+        rows.iter()
+            .find(|r| r.id == *id)
+            .is_some_and(|r| r.mark.is_none())
+    };
+    let mine: Vec<slots::Running> = slots::running(home)
+        .into_iter()
+        .filter(|r| r.agent == lane.1 && !r.row.0.starts_with("|next ") && plain(&r.row))
+        .collect();
+    let newest = mine
+        .iter()
+        .rev()
+        .find(|r| r.room == *room)
+        .or_else(|| mine.last())?;
+    (newest.row == *running).then_some(stat)
+}
+
 /// **Which row each work lane is running, and since when** (#838), so a row
 /// handed to a busy lane can say what it is waiting for.
 ///
-/// A lane is (home, agent, room), the same key as [`WORK_LANES`]. Rows in one
+/// A lane is (home, agent, room), the key of its [`LaneQueue`]. Rows in one
 /// room run one at a time on it, so a one-second job waits behind whatever is
 /// running, which can be a work turn of hours. The wait itself is kept: two
 /// turns must never resume one session (`session_key` is per agent, room and
@@ -1973,7 +2008,7 @@ pub(crate) fn result_line(
 ///
 /// dc-core queues the board's status update in `smtp_status_updates`, and
 /// its SMTP loop flushes that into the send queue only at the start of its
-/// next pass (`send_smtp_messages`, smtp.rs at 2.63.0) -- behind any text
+/// next pass (`send_smtp_messages`, smtp.rs at 2.72.0) -- behind any text
 /// already queued. So a text sent straight after the board's line goes out
 /// FIRST, and lands above the line it belongs under. The status update wakes
 /// the loop at once, and the flush comes before any network, so a few
@@ -2994,6 +3029,10 @@ async fn watch_the_row(
             .iter()
             .filter(|t| &t.id == id && t.seq > since)
             .collect();
+        // Leave the cursor alone until a move's tool reply is out.
+        if own.reply_pending() {
+            continue;
+        }
         if let Some(cause) = stops_the_work(&moves, me, &own, registry) {
             // Its cause says "stopped: …".
             println!("vilago: the work on {}: {cause}", id.0);
@@ -3011,7 +3050,7 @@ async fn watch_the_row(
         // its agent's, `Claimed`, with a note naming the stat, and goes back
         // on the lane first after it. Written only while it is still the
         // agent's and running, and never on a stat row itself.
-        if let Some(stat) = stat_waiting(lane, id, &swept.rows) {
+        if let Some(stat) = stat_pauses(home, lane, id, &swept.rows) {
             let origin = swept
                 .rows
                 .iter()
@@ -3045,7 +3084,7 @@ async fn watch_the_row(
                     .unwrap_or_else(|e| e.into_inner())
                     .get_mut(lane)
                 {
-                    l.paused_now = Some(id.clone());
+                    l.paused_now.insert(id.clone());
                 }
                 let by = stat.mark.as_ref().map_or_else(
                     || "the harness".to_string(),
@@ -3090,14 +3129,32 @@ fn stops_the_work(
     use vilago_core::TaskAct;
     let (mut cancelled, mut given) = (None, None);
     let (mut cancel_decided, mut given_decided) = (false, false);
-    for t in moves.iter().rev().filter(|t| !own.is_own(t.seq)) {
+    for t in moves.iter().rev() {
+        // A move retires the assignment, even if the work came back
+        // between polls. A turn's own cancel still does not stop it.
+        if let TaskAct::Reassigned {
+            to,
+            reason: Some(_),
+            ..
+        } = &t.act
+        {
+            if to != me && !given_decided {
+                given = Some(*t);
+                given_decided = true;
+            }
+            continue;
+        }
+        if own.is_own(t.seq) {
+            continue;
+        }
+
         match &t.act {
             TaskAct::Cancelled { .. } if !cancel_decided => {
                 cancel_decided = true;
                 cancelled = Some(*t);
             }
             TaskAct::Reopened { .. } if !cancel_decided => cancel_decided = true,
-            TaskAct::Reassigned { to } if !given_decided => {
+            TaskAct::Reassigned { to, .. } if !given_decided => {
                 given_decided = true;
                 if to != me {
                     given = Some(*t);
@@ -3108,7 +3165,7 @@ fn stops_the_work(
     }
     let t = cancelled.or(given)?;
     let how = match &t.act {
-        vilago_core::TaskAct::Reassigned { to } => How::HandedTo(registry.party_name(to)),
+        vilago_core::TaskAct::Reassigned { to, .. } => How::HandedTo(registry.party_name(to)),
         // **Its agent stopped it for its person** (#1296, step 5).
         vilago_core::TaskAct::Cancelled {
             stopped_for: Some(them),
@@ -3129,7 +3186,11 @@ fn stops_the_work(
 /// read** (#1529, B7): live, and addressed as it was. Checked under the
 /// store's lock, by [`work_turn`]'s writes.
 fn still_as_read(now: &vilago_core::Row, read: &vilago_core::Row) -> bool {
-    !now.state.is_terminal() && now.addressee == read.addressee
+    matches!(
+        now.state,
+        vilago_core::State::Open | vilago_core::State::Claimed
+    ) && now.addressee == read.addressee
+        && now.handed_seq == read.handed_seq
 }
 
 /// **A test's hook between [`work_turn`]'s read of its row and its claim**
@@ -3146,19 +3207,28 @@ pub(crate) fn before_the_claim(
     &state(home).before_the_claim
 }
 
+tokio::task_local! {
+    /// The assignment read before the claim, passed into this turn's tools.
+    pub(crate) static WORK_ASSIGNMENT: u64;
+}
+
 /// One row, one turn: [prepared](prepare_work_turn), [run](run_work_turn)
 /// and [settled](settle_work_turn), then the steps after it.
 async fn work_turn_once(w: &Work, id: &vilago_core::TaskId) -> Result<bool> {
     let Some(Prepared {
         the,
         given,
+        assignment: _assignment,
         in_flight: _in_flight,
     }) = prepare_work_turn(w, id).await?
     else {
         return Ok(false);
     };
-    let ran = run_work_turn(w, id, &the, given).await;
+    let ran = WORK_ASSIGNMENT
+        .scope(the.row.handed_seq, run_work_turn(w, id, &the, given))
+        .await;
     let (stopped, carrying) = settle_work_turn(w, id, &the, ran).await?;
+    drop(_assignment);
     let WorkRow { conv, .. } = the;
     // The board is how the room hears about it, and nothing else is going to
     // arrive to trigger a refresh. Silent when the turn WORKED, for the same
@@ -3267,6 +3337,8 @@ struct Prepared {
     /// **Its in-flight mark**, held by [`work_turn_once`] to the end of its
     /// post-turn steps.
     in_flight: InFlight,
+    /// Held through the turn and settlement across all agents in this install.
+    assignment: vilago_core::held::KeyGuard<vilago_core::TaskId>,
 }
 
 /// **Whether a row is worked now, and what its turn is given** (#1699):
@@ -3276,16 +3348,34 @@ async fn prepare_work_turn(w: &Work, id: &vilago_core::TaskId) -> Result<Option<
     // and unclaimed, until the hold is over. A restart meanwhile finds it at
     // boot, as any row whose turn hadn't begun.
     crate::updating::wait_out(&w.home).await;
+    // **Nor while its agent is paused** (#2214): the row stays open and
+    // untouched until it is resumed.
+    // A removal ends the wait: the turn is not run for an agent that is going.
+    if !crate::paused::wait_out(&w.home, &w.key).await {
+        return Ok(None);
+    }
+    // Wait for the old turn only after any agent pause. A stale queue
+    // entry must never claim work now addressed to someone else.
+    let assignment = state(&w.home).assignments.lock(id.clone()).await;
     let tasks = vilago_core::Tasks::open(&w.home)?;
-    // **A sweep** (#1022): the row handed to this turn, as the store has it now.
-    let Some(row) = tasks
-        .sweep(vilago_core::Sweep::HandOut)?
-        .rows
-        .into_iter()
-        .find(|r| &r.id == id)
-    else {
+    let sweep = tasks.sweep(vilago_core::Sweep::HandOut)?;
+    let Some(row) = sweep.rows.iter().find(|r| &r.id == id) else {
         return Ok(None);
     };
+    if !matches!(&row.addressee, vilago_core::Party::Agent { instance } if *instance == w.key)
+        || !matches!(
+            row.state,
+            vilago_core::State::Open | vilago_core::State::Claimed
+        )
+        || row.waiting.is_some()
+        || (row.handed_seq != 0
+            && !vilago_core::named_waits(id, &sweep.all, &sweep.rows).is_empty())
+    {
+        return Ok(None);
+    }
+    let row = row.clone();
+    drop(sweep);
+    let tasks = tasks.working_on(id.clone(), row.handed_seq);
     // **This row's own room, and the one it BELONGS to.**
     //
     // Per row, not per batch: one `Work` runs several rows and they need not
@@ -3325,12 +3415,6 @@ async fn prepare_work_turn(w: &Work, id: &vilago_core::TaskId) -> Result<Option<
         Some(_) => w.unattended,
         None => unattended_by_its_row(&row),
     };
-    // Re-read rather than trusted from when the turn was queued: an earlier row
-    // in this same run may have reassigned or closed it, and a wake from
-    // another room may have too.
-    if row.state.is_terminal() {
-        return Ok(None);
-    }
     // **Only envoys work a visitor's task** (#971 §4.4, PR 4b): one given an
     // ordinary agent before this, or by a way that missed the rule, isn't
     // started. It is handed back, saying why, and its round asks envoys.
@@ -3513,6 +3597,7 @@ async fn prepare_work_turn(w: &Work, id: &vilago_core::TaskId) -> Result<Option<
         w.key, id.0
     );
     Ok(Some(Prepared {
+        assignment,
         the: WorkRow {
             tasks,
             row,
@@ -3589,7 +3674,7 @@ async fn run_work_turn(w: &Work, id: &vilago_core::TaskId, the: &WorkRow, given:
     // the prompt and `link_note` both (the board speed PR).
     let item = crate::handing::item_of(&tasks, &row, &w.st.registry, &w.key);
     // **Its row is watched while it runs** (#1296, step 1): a cancel, or the
-    // row given to somebody else, by any move but this turn's own, stops it.
+    // row given to somebody else, stops it. Its own handoff counts too.
     // See `watch_the_row`.
     let watched = crate::stops::StopKey::for_work(&w.home, &conv, &w.key, id);
     let me = vilago_core::Party::Agent {
@@ -3604,16 +3689,28 @@ async fn run_work_turn(w: &Work, id: &vilago_core::TaskId, the: &WorkRow, given:
     let this_turn = vilago_core::TurnId::generated("work");
     // **And what it does is seen** (#1821), for its row if it stalls.
     seeing(&w.home, &this_turn);
+    // The room the work is happening in. Its audience was `Vec::new()`
+    // once, with no comment saying why -- so every memory a work turn
+    // wrote was labelled with no audience at all, and a work turn is the
+    // one most likely to learn something worth remembering.
+    let room = room
+        .for_phase(&w.accounts, &w.st, &inst, &conv, &phase)
+        .await;
+    // **Its agent's other running rows** (#2256 PR 4, D10), named as the
+    // crossing rule lets this chat read their chats (#296).
+    let siblings = siblings::note(&w.home, &w.key, id, &conv, &room.others)
+        .map(|n| format!("\n{n}"))
+        .unwrap_or_default();
+    // **Watched for a shared file changed** (D10) while another turn of its
+    // agent runs in its room, in the room's own folder.
+    let clash = room_folder
+        .as_deref()
+        .filter(|_| seated_in_the_room)
+        .map(|folder| siblings::Clash::start(&w.home, &w.key, &conv, id, folder));
     let turn = crate::turn::BUDGET_SPENT.scope(
         spent.clone(),
         take_turn_bounded(Turn {
-            // The room the work is happening in. Its audience was `Vec::new()`
-            // once, with no comment saying why -- so every memory a work turn
-            // wrote was labelled with no audience at all, and a work turn is the
-            // one most likely to learn something worth remembering.
-            room: room
-                .for_phase(&w.accounts, &w.st, &inst, &conv, &phase)
-                .await,
+            room,
             home: &w.home,
             key: &w.key,
             conv: &conv,
@@ -3626,7 +3723,7 @@ async fn run_work_turn(w: &Work, id: &vilago_core::TaskId, the: &WorkRow, given:
             tail: &tail,
             offer: false,
             prompt: Some(format!(
-                "{}{}{}",
+                "{}{}{}{siblings}",
                 work_text(
                     &row,
                     item.as_ref().map(|(it, kin)| (it, kin.as_slice())),
@@ -3660,6 +3757,9 @@ async fn run_work_turn(w: &Work, id: &vilago_core::TaskId, the: &WorkRow, given:
             match never {}
         }
     };
+    if let Some(c) = clash {
+        c.end();
+    }
     Ran {
         outcome,
         spent,
@@ -3691,6 +3791,37 @@ async fn settle_work_turn(
         began,
         turn,
     } = ran;
+    // A runtime can return immediately after the tool, before the first
+    // watch tick. Use the normal post-turn read to settle the handoff too.
+    let (after, tip, handed) = {
+        let sweep = tasks.sweep(vilago_core::Sweep::HandOut)?;
+        let tip = sweep.all.last().map_or(0, |t| t.seq);
+        let after = sweep.rows.into_iter().find(|r| &r.id == id);
+        let moves: Vec<_> = sweep
+            .all
+            .iter()
+            .filter(|t| {
+                t.seq > row.last_moved
+                    && &t.id == id
+                    && matches!(
+                        t.act,
+                        vilago_core::TaskAct::Reassigned {
+                            reason: Some(_),
+                            ..
+                        }
+                    )
+            })
+            .collect();
+        let me = vilago_core::Party::Agent {
+            instance: w.key.clone(),
+        };
+        let handed = stops_the_work(&moves, &me, &Default::default(), &w.st.registry);
+        (after, tip, handed)
+    };
+    let outcome = match handed {
+        Some(cause) => Err(vilago_core::stop::Superseded(cause).into()),
+        None => outcome,
+    };
     // Read whatever the turn came to, so it's said once.
     let withheld = act_was_withheld(&w.home, &turn);
     // **What it was seen to do** (#1821), for the note its row carries on
@@ -3884,11 +4015,16 @@ async fn settle_work_turn(
     // check written to report it.
     //
     // A terminal state is what "finished" means, and no claim can fake one.
-    let after = tasks
-        .sweep(vilago_core::Sweep::HandOut)?
-        .rows
-        .into_iter()
-        .find(|r| &r.id == id);
+    // A decline above or another turn may have moved it since that read.
+    let after = if tasks.tip()? == tip {
+        after
+    } else {
+        tasks
+            .sweep(vilago_core::Sweep::HandOut)?
+            .rows
+            .into_iter()
+            .find(|r| &r.id == id)
+    };
     // **Not after a stop** (#1296, step 1): a row given to somebody else isn't
     // left open by this agent, and a cancelled one is finished.
     // **A turn that ran out of tool calls carries its row on** (#1646), or
@@ -4299,14 +4435,24 @@ pub(crate) fn as_if_its_wake_started_it(home: &Path) {
 ///
 /// Bounded at a minute, which no turn on the stand-in comes near; a turn that
 /// never ends is its own failure and is named.
+///
+/// **A broken rule fails it at once** (j2's review of #2271): two turns on
+/// one session, or a slot the rules refuse, in a turn whose panic
+/// `recording_a_panic` caught (`slots::broke`). And a wait that runs out
+/// says what each queued turn waits for.
 #[cfg(test)]
 pub(crate) async fn until_no_work_is_owed(home: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !OwedWork::busy(home).is_empty() {
+    loop {
+        slots::no_rule_was_broken(home);
+        if OwedWork::busy(home).is_empty() {
+            return;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "work is still owed after a minute: {:?}",
-            OwedWork::busy(home)
+            "work is still owed after a minute: {:?}; queued: {:?}",
+            OwedWork::busy(home),
+            dispatcher::waiting(home)
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -5346,7 +5492,7 @@ mod work_this_process_still_owes {
                 &id,
                 &room,
                 Some(yuki.clone()),
-                vilago_core::TaskAct::Reassigned { to: me.clone() },
+                vilago_core::TaskAct::reassigned(me.clone()),
             )
             .unwrap();
         let news = take(Again::IfNew).expect("somebody else moved it since");
@@ -5527,18 +5673,49 @@ mod sessions_in_use {
         format!("room1|yuki/j1-{}-{tag}", std::process::id())
     }
 
+    /// **A second turn on one session fails a test** (#2256 PR 1, D4):
+    /// the #239 case, which no test may pass with. In production it is
+    /// still a line in the log.
     #[test]
-    fn a_second_turn_on_one_session_is_counted() {
+    #[should_panic(expected = "turns are running on session")]
+    fn a_second_turn_on_one_session_fails_a_test() {
         let k = key("two");
+        let _a = SessionInUse::mark(&home(), &k);
+        let _b = SessionInUse::mark(&home(), &k);
+    }
+
+    /// **And from a turn's own task** (j2's review of #2271, 1): a turn runs
+    /// spawned, inside `recording_a_panic`, which catches the panic. The
+    /// test's wait for its work says it, so the test still fails.
+    #[tokio::test]
+    #[should_panic(expected = "one of their conversations will be dropped (#239)")]
+    async fn a_second_turn_on_one_session_in_a_spawned_turn_fails_its_test() {
+        let home = vilago_core::test_support::scratch("sessions-in-a-turn");
+        let k = key("spawned");
+        let _first = SessionInUse::mark(&home, &k);
+        let h = home.clone();
+        tokio::spawn(async move {
+            let who = vilago_core::InstanceKey::new("yuki", "j1");
+            crate::serve::recording_a_panic(&h, None, &who, async {
+                let _second = SessionInUse::mark(&h, &k);
+            })
+            .await;
+        })
+        .await
+        .expect("its panic was caught where it happened");
+        crate::work::until_no_work_is_owed(&home).await;
+    }
+
+    /// One turn on a session is counted, and the count comes back down to
+    /// nothing, not to a stuck one.
+    #[test]
+    fn a_turn_on_a_session_is_counted_and_let_go() {
+        let k = key("one");
         assert_eq!(count(&k), 0, "nothing before");
         let a = SessionInUse::mark(&home(), &k);
         assert_eq!(count(&k), 1);
-        let b = SessionInUse::mark(&home(), &k);
-        assert_eq!(count(&k), 2, "both turns are on it -- the #239 case");
-        drop(b);
-        assert_eq!(count(&k), 1, "and the count comes back down");
         drop(a);
-        assert_eq!(count(&k), 0, "to nothing, not to a stuck one");
+        assert_eq!(count(&k), 0);
     }
 
     /// **The mark is removed, not left behind.** A spawned turn returns early
@@ -7114,6 +7291,7 @@ mod rows_a_turn_raised_or_took {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
         };
@@ -7185,6 +7363,7 @@ mod rows_a_turn_raised_or_took {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
         };
@@ -7472,7 +7651,7 @@ mod what_stops_the_work {
     }
 
     fn to(a: &str) -> TaskAct {
-        TaskAct::Reassigned { to: agent(a) }
+        TaskAct::reassigned(agent(a))
     }
 
     #[test]
@@ -7870,7 +8049,11 @@ mod urgent_and_stat_lanes {
     }
 
     async fn lane(tag: &str) -> Lane {
-        let mut i = Install::new(tag, &[("yuki", &["q1"])]).await;
+        lane_with(tag, &["q1"]).await
+    }
+
+    async fn lane_with(tag: &str, agents: &[&str]) -> Lane {
+        let mut i = Install::new(tag, &[("yuki", agents)]).await;
         let key = i.agent("q1").0.key();
         let seat = seat_of(&i.st.registry, &key).unwrap();
         let (let_go, held) = std::sync::mpsc::channel();
@@ -8007,6 +8190,60 @@ mod urgent_and_stat_lanes {
         rows.iter().map(|r| r.0.clone()).collect()
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_move_queues_in_its_room_and_skips_the_old_queue() {
+        let l = tokio::time::timeout(
+            Duration::from_secs(120),
+            lane_with("move-queue", &["q1", "q2"]),
+        )
+        .await
+        .unwrap();
+        let busy = l.row("baking");
+        let stale = l.row("packing");
+        let next = l.row("icing");
+        as_if_its_wake_started_it(&l.i.home);
+        l.running(&busy).await;
+        l.hand(&[&stale]);
+        let t = vilago_core::Tasks::open(&l.i.home).unwrap();
+        let owner = Party::Human {
+            human: HumanId("yuki".into()),
+        };
+        let give = |id: &TaskId, agent: &str| {
+            t.move_to(
+                &l.row_now(id),
+                &owner,
+                Party::Agent {
+                    instance: l.i.agent(agent).0.key(),
+                },
+                "take over",
+                Default::default(),
+                &l.i.st.registry,
+            )
+            .unwrap();
+        };
+        give(&stale, "q2");
+        give(&next, "q2");
+        give(&next, "q1");
+        tokio::time::timeout(WITHIN, deliver_wakes(&l.i.home, &l.i.accounts, &l.i.st))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.so_far(Duration::from_millis(100)).await, ids(&[&busy]));
+        assert_eq!(l.row_now(&next).state, vilago_core::State::Open);
+        l.let_go.send(()).unwrap();
+        assert_eq!(l.done().await, ids(&[&busy, &next]));
+        assert_eq!(l.row_now(&next).state, vilago_core::State::Closed);
+        let claims: Vec<_> = t
+            .sweep(vilago_core::Sweep::Watch)
+            .unwrap()
+            .all
+            .into_iter()
+            .filter(|tr| tr.id == stale && matches!(tr.act, vilago_core::TaskAct::Claimed))
+            .map(|tr| tr.by)
+            .collect();
+        assert_eq!(claims, vec![Some(l.row_now(&stale).addressee)]);
+    }
+
     /// **Urgent rows go next, after the running one, in the order they were
     /// marked**, ahead of the three that were waiting.
     #[tokio::test(flavor = "multi_thread")]
@@ -8122,6 +8359,52 @@ mod urgent_and_stat_lanes {
         assert_eq!(l.row_now(&here).state, vilago_core::State::Claimed);
         l.let_go.send(()).unwrap();
         assert_eq!(l.done().await, ids(&[&here, &there]));
+    }
+
+    /// **The slots count what the lanes run** (#2256 PR 1; section 10's
+    /// tests 1 to 3 at `"per-chat"`): q1's row here is in the slots, with
+    /// its room and pointer, while it runs. Its next row here waits on the
+    /// lane and isn't in them. Its row on another thing in another room runs
+    /// beside it, which the slots let through (a disagreement panics). Once
+    /// the work is done, the slots are empty.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_slots_count_what_the_lanes_run() {
+        let l = lane("lane-slots").await;
+        let crew = l.another_room().await;
+        let here = l.row("here.md");
+        l.running(&here).await;
+        let next = l.row("next.md");
+        let there = l.row_in(&crew, "there.md");
+        l.hand(&[&next, &there]);
+        // Closed by its turn, and that turn over: its slot given back.
+        let until = std::time::Instant::now() + WITHIN;
+        while l.row_now(&there).state != vilago_core::State::Closed
+            || slots::running(&l.i.home).iter().any(|r| r.row == there)
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "the other room's row waited"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let now = slots::running(&l.i.home);
+        assert_eq!(
+            now,
+            vec![slots::Running {
+                row: here.clone(),
+                agent: l.key.clone(),
+                room: l.seat.clone(),
+                pointer: Some("here.md".into()),
+                login: None,
+            }],
+            "only the row running, and not its room's next"
+        );
+        l.let_go.send(()).unwrap();
+        assert_eq!(l.done().await, ids(&[&here, &there, &next]));
+        assert!(
+            slots::running(&l.i.home).is_empty(),
+            "every slot given back"
+        );
     }
 
     /// The issue t7719 was on, and t7752's pointer for its continuation.
@@ -8301,6 +8584,724 @@ mod urgent_and_stat_lanes {
         let r = l.row_now(&long);
         assert_eq!(r.state, vilago_core::State::Claimed, "left as it was");
         assert!(r.paused.is_some(), "still paused, as the row reads");
+    }
+
+    /// The decisions said in `room` that hold `part`, once there is one, or
+    /// none after [`WITHIN`].
+    async fn said_in(l: &Lane, room: &ConvId, part: &str) -> Vec<String> {
+        let until = std::time::Instant::now() + WITHIN;
+        loop {
+            let said: Vec<String> = Timeline::open(&l.i.home, room)
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::Decision { what, .. } if what.contains(part) => Some(what),
+                    _ => None,
+                })
+                .collect();
+            if !said.is_empty() || std::time::Instant::now() > until {
+                return said;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Why `id` waits in its queue, once the dispatcher has said.
+    async fn waits_for(l: &Lane, id: &TaskId) -> slots::Wait {
+        let until = std::time::Instant::now() + WITHIN;
+        loop {
+            let now = dispatcher::waiting(&l.i.home);
+            if let Some((_, Some(w))) = now.iter().find(|(r, _)| *r == id.0) {
+                return w.clone();
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "{} never waited: {now:?}",
+                id.0
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// **A row waiting for its pointer holds up nothing behind it** (#2256
+    /// PR 2; section 10's test 3, D3 and D8): q1 works `here.md` in another
+    /// room. Its row on `here.md` in Yuki's one-to-one waits for that one,
+    /// unclaimed and with no slot, and says so once: "another task", since
+    /// this chat may not see the other's row. Its row on another thing,
+    /// handed after it in the same chat, runs and ends meanwhile:
+    /// before, it waited on the chat's lane behind the waiting row. Once
+    /// the first ends, the waiting row runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_waiting_for_its_pointer_holds_up_nothing_behind_it() {
+        let l = lane("lane-pointer-aside").await;
+        let crew = l.another_room().await;
+        let there = l.row_in(&crew, "here.md");
+        l.running(&there).await;
+        let same = l.row("here.md");
+        let other = l.row("other.md");
+        l.hand(&[&same, &other]);
+        let until = std::time::Instant::now() + WITHIN;
+        while l.row_now(&other).state != vilago_core::State::Closed {
+            assert!(
+                std::time::Instant::now() < until,
+                "the row behind the waiting one waited with it: {:?}",
+                dispatcher::waiting(&l.i.home)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            l.row_now(&there).state,
+            vilago_core::State::Claimed,
+            "the first is still running"
+        );
+        assert_eq!(
+            waits_for(&l, &same).await,
+            slots::Wait::SameWork(there.clone())
+        );
+        assert_eq!(
+            l.row_now(&same).state,
+            vilago_core::State::Open,
+            "unclaimed"
+        );
+        assert!(
+            !slots::running(&l.i.home).iter().any(|r| r.row == same),
+            "a slot held while it waits"
+        );
+        assert_eq!(
+            said_in(&l, &l.seat, "which is on the same thing").await,
+            vec![
+                "[q1] ⏸️ \"here.md\" waits for another task, which is on the same thing."
+                    .to_string()
+            ]
+        );
+        l.let_go.send(()).unwrap();
+        assert_eq!(l.done().await, ids(&[&there, &other, &same]));
+        assert_eq!(
+            said_in(&l, &l.seat, "which is on the same thing")
+                .await
+                .len(),
+            1,
+            "said once"
+        );
+    }
+
+    /// **A routed runtime for two turns at once** (#2256 PR 3; section 10's
+    /// test 5): each turn remembers its row and closes it, and hands back its
+    /// whole exchange. The turn on `hold` waits for `let_go` after it has
+    /// remembered.
+    struct Remembers {
+        hold: Mutex<Option<String>>,
+        held: Mutex<std::sync::mpsc::Receiver<()>>,
+        started: AtomicBool,
+    }
+
+    impl vilago_core::Runtime for Remembers {
+        fn name(&self) -> &str {
+            "remembers"
+        }
+        fn continuity(&self) -> vilago_core::Continuity {
+            vilago_core::Continuity::Harness
+        }
+        fn tool_reach(&self) -> vilago_core::ToolReach {
+            vilago_core::ToolReach::Surface
+        }
+        fn ask(&self, ask: vilago_core::Ask<'_>) -> Result<vilago_core::Answer> {
+            let id = ask
+                .message
+                .split('[')
+                .filter_map(|s| s.split(']').next())
+                .find(|s| s.starts_with('t') && s[1..].chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or("?")
+                .to_string();
+            ask.tools.call(
+                "remember",
+                &serde_json::json!({"content": format!("learned on {id}")}),
+            );
+            if self.hold.lock().unwrap().take_if(|h| *h == id).is_some() {
+                self.started.store(true, Ordering::SeqCst);
+                let _ = self
+                    .held
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(60));
+            }
+            ask.tools.call(
+                "task_act",
+                &serde_json::json!({"id": id, "act": "close", "note": "Done."}),
+            );
+            Ok(vilago_core::Answer {
+                text: "done".into(),
+                added: vec![
+                    vilago_core::history::Entry::user(ask.message),
+                    vilago_core::history::Entry::assistant(format!("did {id}")),
+                ],
+                handle: None,
+                usage: None,
+                tool_calls: 2,
+            })
+        }
+    }
+
+    /// **Two routed turns at once in one chat each remember, and each leave
+    /// their whole exchange in `History`** (#2256 PR 3; section 10's test 5;
+    /// D4's "routed agents keep `History` `main`"). At `"slots"`, q1's
+    /// second row runs and ends while its first is still running. Both
+    /// memories are kept, and the chat's conversation holds each exchange
+    /// whole, the second's first. Green before this PR too, by design: a
+    /// routed turn has no session to fork, and this guards that it needs none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_routed_turns_at_once_each_remember_and_keep_their_exchange_whole() {
+        let mut i = Install::new("lane-routed-at-once", &[("yuki", &["q1"])]).await;
+        let key = i.agent("q1").0.key();
+        let seat = seat_of(&i.st.registry, &key).unwrap();
+        let (let_go, held) = std::sync::mpsc::channel();
+        let rt = Arc::new(Remembers {
+            hold: Mutex::new(None),
+            held: Mutex::new(held),
+            started: AtomicBool::new(false),
+        });
+        let (r, mine) = (rt.clone(), key.clone());
+        i.answer_with(
+            move |k, phase| -> Arc<dyn vilago_core::Runtime + Send + Sync> {
+                match phase {
+                    Phase::Work { .. } if *k == mine => r.clone(),
+                    _ => Arc::new(Says::new("done")),
+                }
+            },
+        );
+        as_if_its_wake_started_it(&i.home);
+        // A file that loads: `[work]` alone has no `providers`, and the
+        // dispatcher reads a file that doesn't load as `"per-chat"`.
+        std::fs::write(
+            i.home.join("config.toml"),
+            "[providers.local]\nkind = \"openai-compatible\"\n\
+             base_url = \"http://127.0.0.1:9/v1\"\napi_key = \"k\"\nmodel = \"m\"\n\
+             [work]\nmode = \"slots\"\n",
+        )
+        .unwrap();
+        let row = |pointer: &str| {
+            vilago_core::Tasks::open(&i.home)
+                .unwrap()
+                .create(vilago_core::NewRow {
+                    conv: seat.clone(),
+                    by: Some(Party::Human {
+                        human: HumanId("yuki".into()),
+                    }),
+                    verb: vilago_core::Verb::Do,
+                    pointer: Pointer::new(pointer).unwrap(),
+                    to: Party::Agent {
+                        instance: key.clone(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap()
+                .id
+        };
+        let (first, second) = (row("first.md"), row("second.md"));
+        *rt.hold.lock().unwrap() = Some(first.0.clone());
+        work_each_room(
+            Work {
+                handed_on: false,
+                home: i.home.clone(),
+                accounts: i.accounts.clone(),
+                st: Arc::new(i.st.clone()),
+                key: key.clone(),
+                requester: Some(Requester::Owner),
+                unattended: false,
+            },
+            vec![first.clone(), second.clone()],
+            Again::Always,
+        );
+        let done = |id: &TaskId| {
+            vilago_core::Tasks::open(&i.home)
+                .unwrap()
+                .row(id)
+                .unwrap()
+                .unwrap()
+                .state
+                == vilago_core::State::Closed
+        };
+        let until = std::time::Instant::now() + WITHIN;
+        while !done(&second) {
+            assert!(
+                std::time::Instant::now() < until,
+                "the second row waited for the first: {:?}",
+                dispatcher::waiting(&i.home)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Under load the first may reach its runtime after the second
+        // ended (#2256 PR 5): it's held there, so it can't have ended.
+        let until = std::time::Instant::now() + WITHIN;
+        while !rt.started.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < until, "the first never ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!done(&first), "the first is still running");
+        let_go.send(()).unwrap();
+        tokio::time::timeout(WITHIN, until_no_work_is_owed(&i.home))
+            .await
+            .expect("both ended");
+        let kept: Vec<String> = vilago_core::Memory::open(&i.home, &key)
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.text)
+            .collect();
+        for id in [&first, &second] {
+            assert!(kept.contains(&format!("learned on {}", id.0)), "{kept:?}");
+        }
+        let path = vilago_core::history::History::path_for(
+            &crate::state::instance_dir(&i.home, &key),
+            &seat,
+            Phase::Work {
+                task: first.clone(),
+                handed_on: false,
+                hops: 0,
+                about: None,
+            }
+            .history_name()
+            .expect("a work turn keeps one"),
+        );
+        let (h, _) = vilago_core::history::History::open(path).unwrap();
+        let entries: Vec<String> = h.entries().iter().map(|e| format!("{e:?}")).collect();
+        let at = |what: &str| entries.iter().position(|e| e.contains(what));
+        for id in [&second, &first] {
+            let answered = at(&format!("did {}", id.0)).expect("its answer is kept");
+            assert!(
+                answered > 0 && entries[answered - 1].contains(&format!("[{}]", id.0)),
+                "its exchange isn't whole: {entries:#?}"
+            );
+        }
+        assert!(
+            at(&format!("did {}", second.0)) < at(&format!("did {}", first.0)),
+            "the second ended first: {entries:#?}"
+        );
+    }
+
+    /// **A routed runtime for siblings** (#2256 PR 4, D10): each turn
+    /// records what it was told, tries to close every other row it was told
+    /// of and records what it was answered, then closes its own. The turn on
+    /// `hold` waits for `let_go` first.
+    struct Siblings {
+        hold: Mutex<Option<String>>,
+        held: Mutex<std::sync::mpsc::Receiver<()>>,
+        told: Mutex<Vec<(String, String)>>,
+        refused: Mutex<Vec<String>>,
+    }
+
+    impl vilago_core::Runtime for Siblings {
+        fn name(&self) -> &str {
+            "siblings"
+        }
+        fn continuity(&self) -> vilago_core::Continuity {
+            vilago_core::Continuity::Harness
+        }
+        fn tool_reach(&self) -> vilago_core::ToolReach {
+            vilago_core::ToolReach::Surface
+        }
+        fn ask(&self, ask: vilago_core::Ask<'_>) -> Result<vilago_core::Answer> {
+            let ids: Vec<String> = ask
+                .message
+                .split(|c: char| !(c.is_ascii_alphanumeric()))
+                .filter(|s| {
+                    s.len() > 1 && s.starts_with('t') && s[1..].chars().all(|c| c.is_ascii_digit())
+                })
+                .map(str::to_string)
+                .collect();
+            let id = ids.first().cloned().unwrap_or_default();
+            self.told
+                .lock()
+                .unwrap()
+                .push((id.clone(), ask.message.to_string()));
+            if self.hold.lock().unwrap().take_if(|h| *h == id).is_some() {
+                let _ = self
+                    .held
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(60));
+            }
+            for other in ids.iter().filter(|o| **o != id) {
+                let told = ask.tools.call(
+                    "task_act",
+                    &serde_json::json!({"id": other, "act": "close", "note": "Done."}),
+                );
+                self.refused.lock().unwrap().push(told.text);
+            }
+            ask.tools.call(
+                "task_act",
+                &serde_json::json!({"id": id, "act": "close", "note": "Done."}),
+            );
+            Ok(vilago_core::Answer {
+                text: "done".into(),
+                added: Vec::new(),
+                handle: None,
+                usage: None,
+                tool_calls: 2,
+            })
+        }
+    }
+
+    /// **A second turn in a chat is told its sibling, and kept off its row**
+    /// (#2256 PR 4, D10). At `"slots"`, q1's first row is held while its
+    /// second runs. The second is told the first by id, chat, pointer and
+    /// scratch, and to leave it be; its close of the first is refused, and
+    /// the first is still running when the second ends. Each is told its own
+    /// scratch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_turn_in_a_chat_is_told_its_sibling_and_kept_off_its_row() {
+        let mut i = Install::new("lane-siblings", &[("yuki", &["q1"])]).await;
+        let key = i.agent("q1").0.key();
+        let seat = seat_of(&i.st.registry, &key).unwrap();
+        let (let_go, held) = std::sync::mpsc::channel();
+        let rt = Arc::new(Siblings {
+            hold: Mutex::new(None),
+            held: Mutex::new(held),
+            told: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
+        });
+        let (r, mine) = (rt.clone(), key.clone());
+        i.answer_with(
+            move |k, phase| -> Arc<dyn vilago_core::Runtime + Send + Sync> {
+                match phase {
+                    Phase::Work { .. } if *k == mine => r.clone(),
+                    _ => Arc::new(Says::new("done")),
+                }
+            },
+        );
+        as_if_its_wake_started_it(&i.home);
+        std::fs::write(
+            i.home.join("config.toml"),
+            "[providers.local]\nkind = \"openai-compatible\"\n\
+             base_url = \"http://127.0.0.1:9/v1\"\napi_key = \"k\"\nmodel = \"m\"\n\
+             [work]\nmode = \"slots\"\n",
+        )
+        .unwrap();
+        let row = |pointer: &str| {
+            vilago_core::Tasks::open(&i.home)
+                .unwrap()
+                .create(vilago_core::NewRow {
+                    conv: seat.clone(),
+                    by: Some(Party::Human {
+                        human: HumanId("yuki".into()),
+                    }),
+                    verb: vilago_core::Verb::Do,
+                    pointer: Pointer::new(pointer).unwrap(),
+                    to: Party::Agent {
+                        instance: key.clone(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap()
+                .id
+        };
+        let (first, second) = (row("first.md"), row("second.md"));
+        *rt.hold.lock().unwrap() = Some(first.0.clone());
+        work_each_room(
+            Work {
+                handed_on: false,
+                home: i.home.clone(),
+                accounts: i.accounts.clone(),
+                st: Arc::new(i.st.clone()),
+                key: key.clone(),
+                requester: Some(Requester::Owner),
+                unattended: false,
+            },
+            vec![first.clone(), second.clone()],
+            Again::Always,
+        );
+        let state = |id: &TaskId| {
+            vilago_core::Tasks::open(&i.home)
+                .unwrap()
+                .row(id)
+                .unwrap()
+                .unwrap()
+                .state
+        };
+        let until = std::time::Instant::now() + WITHIN;
+        while state(&second) != vilago_core::State::Closed {
+            assert!(
+                std::time::Instant::now() < until,
+                "the second row waited for the first: {:?}",
+                dispatcher::waiting(&i.home)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(
+            state(&first),
+            vilago_core::State::Closed,
+            "its sibling's close was refused"
+        );
+        let_go.send(()).unwrap();
+        tokio::time::timeout(WITHIN, until_no_work_is_owed(&i.home))
+            .await
+            .expect("both ended");
+        let told: std::collections::BTreeMap<String, String> =
+            rt.told.lock().unwrap().iter().cloned().collect();
+        let to_second = &told[&second.0];
+        assert!(
+            to_second.contains(&format!(
+                "Your other turns are working on these rows now:\n- {}, in this chat, on \
+                 first.md; its scratch is `tmp/q1/{}/`",
+                first.0, first.0
+            )),
+            "{to_second}"
+        );
+        assert!(
+            to_second.contains("Leave their rows to them. Add a note there if you must."),
+            "{to_second}"
+        );
+        assert!(
+            to_second.contains(&format!(
+                "Your scratch for this row is `tmp/q1/{}/`.",
+                second.0
+            )),
+            "{to_second}"
+        );
+        let to_first = &told[&first.0];
+        assert!(
+            to_first.contains(&format!(
+                "Your scratch for this row is `tmp/q1/{}/`.",
+                first.0
+            )),
+            "{to_first}"
+        );
+        assert!(
+            rt.refused
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.contains(&format!(
+                    "#{} is being worked by your other turn: add a note instead.",
+                    first.0
+                ))),
+            "{:?}",
+            rt.refused.lock().unwrap()
+        );
+        assert_eq!(state(&first), vilago_core::State::Closed, "by its own turn");
+    }
+
+    /// **Two rows on one thing in one chat get the queued-behind line
+    /// alone** (j2's review of #2276): the second waits for its pointer,
+    /// which `admit` asks before the chat, but the turn it waits for is the
+    /// one its chat waits for. So its chat is told that once, as before
+    /// (#838), and not D8's line as well. It runs once the first ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_rows_on_one_thing_in_one_chat_are_told_the_queue_alone() {
+        let l = lane("lane-pointer-here").await;
+        let first = l.row("here.md");
+        l.running(&first).await;
+        let second = l.row("here.md");
+        l.hand(&[&second]);
+        assert_eq!(
+            waits_for(&l, &second).await,
+            slots::Wait::SameWork(first.clone())
+        );
+        let behind = said_in(&l, &l.seat, "1 task waits for").await;
+        assert_eq!(behind.len(), 1, "{behind:?}");
+        assert!(
+            behind[0].starts_with("[q1] ⏸️ 1 task waits for \"here.md\", which I started"),
+            "{behind:?}"
+        );
+        l.let_go.send(()).unwrap();
+        assert_eq!(l.done().await, ids(&[&first, &second]));
+        let pointer: Vec<String> = Timeline::open(&l.i.home, &l.seat)
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Decision { what, .. } if what.contains("which is on the same thing") => {
+                    Some(what)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            pointer.is_empty(),
+            "D8's line said in the chat the queue was said in: {pointer:?}"
+        );
+    }
+
+    /// **An `after` chain runs in turn, across two chats** (#2256 PR 2;
+    /// section 10's test 3): q1's row in another room, after its row here,
+    /// as the wake pass hands them both, isn't started while that one runs,
+    /// though its own chat is free, and holds no slot. It runs once that
+    /// one has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_after_chain_runs_in_turn_across_two_chats() {
+        let l = lane("lane-after").await;
+        let crew = l.another_room().await;
+        as_if_its_wake_started_it(&l.i.home);
+        let first = l.row("first.md");
+        let then = vilago_core::Tasks::open(&l.i.home)
+            .unwrap()
+            .create(vilago_core::NewRow {
+                conv: crew.clone(),
+                by: Some(Party::Human {
+                    human: HumanId("yuki".into()),
+                }),
+                verb: vilago_core::Verb::Do,
+                pointer: Pointer::new("then.md").unwrap(),
+                to: Party::Agent {
+                    instance: l.key.clone(),
+                },
+                after: vec![first.clone()],
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        *l.order.hold.lock().unwrap() = Some(first.0.clone());
+        tokio::time::timeout(WITHIN, deliver_wakes(&l.i.home, &l.i.accounts, &l.i.st))
+            .await
+            .unwrap()
+            .unwrap();
+        let until = std::time::Instant::now() + WITHIN;
+        while !l.order.started.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < until, "the first never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            l.so_far(Duration::from_millis(1500)).await,
+            ids(&[&first]),
+            "it started before what it comes after ended"
+        );
+        assert!(!slots::running(&l.i.home).iter().any(|r| r.row == then));
+        assert_eq!(l.row_now(&then).state, vilago_core::State::Open);
+        l.let_go.send(()).unwrap();
+        assert_eq!(l.done().await, ids(&[&first, &then]));
+    }
+
+    /// **A row on the update's hold, or its agent's pause, waits in its
+    /// queue with no slot** (#2256 PR 2, D3's holds): unclaimed and
+    /// unasked, saying why, and it runs once the hold is over. Before, it
+    /// waited inside its turn, on its lane and its slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_on_a_hold_waits_in_its_queue_with_no_slot() {
+        let l = lane("lane-holds").await;
+        crate::updating::hold_since(&l.i.home, vilago_core::now());
+        let a = l.row("a.md");
+        l.hand(&[&a]);
+        assert_eq!(waits_for(&l, &a).await, slots::Wait::Update);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            slots::running(&l.i.home).is_empty(),
+            "a slot held for the update"
+        );
+        assert_eq!(l.row_now(&a).state, vilago_core::State::Open);
+        std::fs::remove_file(l.i.home.join(crate::updating::MARKER)).unwrap();
+        assert_eq!(l.done().await, ids(&[&a]));
+        assert!(crate::paused::ask(
+            &l.i.home,
+            &l.i.st.registry,
+            &l.key,
+            crate::paused::Want::Pause
+        ));
+        let b = l.row("b.md");
+        l.hand(&[&b]);
+        assert_eq!(waits_for(&l, &b).await, slots::Wait::Paused);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            slots::running(&l.i.home).is_empty(),
+            "a slot held for the pause"
+        );
+        assert_eq!(l.row_now(&b).state, vilago_core::State::Open);
+        assert!(crate::paused::ask(
+            &l.i.home,
+            &l.i.st.registry,
+            &l.key,
+            crate::paused::Want::Resume
+        ));
+        assert_eq!(l.done().await, ids(&[&a, &b]));
+    }
+
+    /// **A row whose provider entry is held waits on the hold, unclaimed**
+    /// (#2256 PR 2, D3's holds; #957 PR 2): no slot, nothing asked, kept by
+    /// the hold for its reset to hand back, and its chat hears what a held
+    /// job's chat hears. Before, its turn claimed it and stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_on_a_held_entry_waits_on_the_hold_unclaimed() {
+        let l = lane("lane-held").await;
+        std::fs::write(
+            l.i.home.join("config.toml"),
+            "[providers.local]\nkind = \"openai-compatible\"\n\
+             base_url = \"http://127.0.0.1:9/v1\"\napi_key = \"k\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let e = crate::holds::Entry {
+            paid_by: None,
+            name: "local".into(),
+        };
+        let r = vilago_core::Refused {
+            service: vilago_core::Service::Claude,
+            kind: vilago_core::Kind::UsageLimit,
+            until: Some(vilago_core::now() + 3600),
+            raw: "x".into(),
+        };
+        crate::holds::record(&l.i.home, &e, Err(&r), vilago_core::now());
+        let a = l.row("a.md");
+        l.hand(&[&a]);
+        let said = said_in(&l, &l.seat, "waits for").await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("[q1] \"a.md\" waits for Claude's usage limit to reset"),
+            "{said:?}"
+        );
+        assert!(crate::holds::held_rows(&l.i.home).contains(&a.0));
+        assert_eq!(l.row_now(&a).state, vilago_core::State::Open, "claimed");
+        assert!(slots::running(&l.i.home).is_empty());
+        assert_eq!(l.done().await, Vec::<String>::new(), "asked while held");
+    }
+
+    /// **A next step takes a slot, before the rows of its chat** (#2256 PR
+    /// 2, D3): queued while a row runs, it runs when that ends, ahead of the
+    /// row handed before it, and the row waits for it, as on the lane.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_next_step_takes_a_slot_before_the_rows_of_its_chat() {
+        let l = lane("lane-next-step").await;
+        let first = l.row("first.md");
+        l.running(&first).await;
+        let then = l.row("then.md");
+        l.hand(&[&then]);
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        let order = l.order.clone();
+        dispatcher::queue_step(
+            &l.i.home,
+            &l.key,
+            &l.seat,
+            OwedWork::on(&l.i.home, &l.key),
+            Box::new(move || {
+                Box::pin(async move {
+                    order.seen.lock().unwrap().push("next".into());
+                    let _ = gone.await;
+                })
+            }),
+        );
+        l.let_go.send(()).unwrap();
+        let until = std::time::Instant::now() + WITHIN;
+        while !slots::running(&l.i.home)
+            .iter()
+            .any(|r| r.row.0.starts_with("|next ") && r.room == l.seat)
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "the next step took no slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            l.so_far(Duration::from_millis(300)).await,
+            vec![first.0.clone(), "next".to_string()],
+            "the row went before the next step, or beside it"
+        );
+        go.send(()).unwrap();
+        assert_eq!(
+            l.done().await,
+            vec![first.0.clone(), "next".to_string(), then.0.clone()]
+        );
     }
 }
 

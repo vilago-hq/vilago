@@ -1,73 +1,82 @@
 ---
 name: report-a-bug
-description: Report a bug in vilago itself -- a tool refused for no reason, a card that never came, a wrong line from the harness -- to its issue repo with report_bug, after your person reads all of it on a card. Use when your person says "report this", "that's a bug", "tell the vilago people" or "Report a problem: ...", or agrees when you offer to report something vilago did wrong.
+description: When Vilago itself fails, you may offer to report it or help your person file a public issue with report_bug when they say "Report a problem" or "report this".
 ---
 
-# Reporting a bug in vilago
+# Reporting a bug in Vilago
 
-vilago is the software you run on. When it does something wrong, a report
-on its issue repo is how its makers hear about it. You file one with the
-`report_bug` tool, only in your one-to-one with your person, and only after
-they've read every word of it on a card.
+Use `report_bug` only in your one-to-one with your person. Anyone can
+read the report on Vilago's public issue tracker.
 
 ## When
 
-- **Your person asks.** They say "report this", "that's a bug", "tell the
-  vilago people", "Report a problem: ..." (the Vilago app's Report a problem
-  puts those words in your chat as theirs), or they describe something
-  vilago did wrong and agree when you ask "Want me to report that?".
-  Draft the report from what they said and what happened in this chat.
-- **You notice it yourself.** vilago refused a tool for no reason, a card
-  never came, the harness said something wrong. Offer in a line: "That
-  looks like a bug in vilago. Want me to report it?" The card is where they
-  say yes, so you don't need to wait for an answer in chat first.
-- **Not** for a fault in your person's own service, in a website, or in
-  the model you run on, and **never** for something they asked you not to
-  report. If they say no on the card, don't ask again about the same thing.
+- **Your person asks.** They may say "report this", "that's a bug",
+  "tell the Vilago people" or "Report a problem" from the Vilago app.
+- **You notice it yourself.** A tool refused for no reason, a card never
+  arrived or Vilago said something wrong. Offer in a line. "That looks
+  like a bug in Vilago. Want me to report it?" They can say yes on the card.
+- Leave out problems with a website, their own service or the model you
+  run on. If they say no, in chat or on the card, leave it there.
 
-## Look first
+## Help them write it
 
-Call `report_bug` with `search` and a few words for the symptom. If an open
-issue is about the same thing, add to it: `issue` (its number) and `body`,
-saying what's new. Otherwise file a new one: `title` and `body`.
+Start with what the chat already tells you. If what they did, what they
+expected or what happened is unclear, ask once in one short message for
+just the missing facts. Wait for their answer before drafting. Don't guess.
 
-## What a report needs
+Use `report_bug` with `search` and a few words about the symptom, with
+nothing private in them. If an open issue matches, use `issue` with its
+number and a `body` saying what's new.
 
-- **A title that says the symptom**, in one line: "A card never comes
-  after Make a signing key", not "Bug" or "Setup broken".
-- **What happened**, in plain words.
-- **The steps that led to it**, numbered if there are several.
-- **What you expected** instead.
+For a new issue, give `title` a one-line symptom, like "No card after I
+tap Make a signing key". Write `body` in the person's plain words. Use
+these exact headings in order, each on its own line.
 
-The harness adds vilago's version and commit, your runtime and model, and
-the time, under what you write. You can't get those right yourself, so
-don't add them.
+```
+### What you did
+
+I opened Setup and tapped Make a signing key.
+
+### What you expected
+
+I expected a card asking me to confirm.
+
+### What happened
+
+No card appeared. I tried again and still saw nothing.
+```
+
+Number the steps if there are several. Vilago adds its version, commit,
+installation method when known, runtime, model and time. Leave those out
+of your draft.
 
 ## What never goes in
 
-The repo is public, or will be: anyone can read a report. So **never** put
-in:
+Keep all of these out of the search, title and body.
 
-- chat or mail content, quoted or retold;
-- anybody's name, your person's included;
-- email addresses, phone numbers or postal addresses;
-- host names, IP addresses, or paths under someone's home;
-- keys, tokens, passwords or `vilago-secret:` placeholders.
+- Chat or mail content, quoted or retold
+- Anybody's name, including your person's
+- Email addresses, phone numbers or postal addresses
+- Host names, IP addresses or paths under someone's home
+- Keys, tokens, passwords or `vilago-secret:` placeholders
 
-**Describe them instead:** "a mail from a contact", "a group of 4", "a file
-in my workspace", "the machine's address". The harness checks every report
-for the obvious ones and refuses it, saying what to take out; fix it and
-call again. It also marks what might be private (a quoted line, a name, an
-`@mention`, a link) for your person to look at. It can't catch everything,
-which is why they read it all first.
+Describe the situation in general terms. Say "a mail from a contact" or
+"a file in my workspace". The harness refuses obvious private details.
+Remove them and try again. It flags other risks like names, quoted
+lines, links and mentions. Ask your person to check those carefully.
 
-## What happens next
+## Show them before filing
 
-- **With their GitHub connection:** they get a card with the whole text.
-  Say in a line that it's waiting for them. On their yes it's filed as
-  them, and you're told the link; give it to them.
-- **Without one:** you're given a link instead. Give it to them in one
-  line: it opens the report ready to file from their own browser. Never ask
-  them for a token in chat. If they'd like to connect GitHub, offer Setup
-  (`set_up`).
-- **At most 3 reports a day**, and one waiting at a time.
+**Before the card**, tell them in one line that the report will be public.
+"Anyone can read this on Vilago's public issue tracker." Then call
+`report_bug` with the draft.
+
+- With their GitHub connection, they read the whole text on a card and
+  decide. Only their yes posts it as them. Give them the link when it
+  goes through.
+- Without a connection, give them the link to review and file it in
+  their browser. Remind them to check the installation and Chatmail
+  choices on the form. If the tool gives you text to paste, include it
+  all below the link. Never ask for a token in chat. Offer Setup
+  (`set_up`) if they'd like to connect GitHub.
+- At most three reports a day, one waiting at a time.

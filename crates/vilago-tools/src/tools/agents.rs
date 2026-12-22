@@ -706,7 +706,8 @@ pub(crate) fn add_provider_tool() -> Tool {
         name: "add_provider",
         description: "Ask the harness to open Setup in your person's Vilago app on a provider \
              for their own agents: `openrouter`, which their agents can run on and \
-             which makes pictures, `openai`, which lets them call their agents live, \
+             which makes pictures, `openai`, which lets them call their agents live \
+             and makes pictures too, \
              `ollama-cloud`, Ollama's hosted models on their own Ollama account, or \
              `ollama`, an Ollama they run themselves, on their own computer or this \
              one, which takes no key: Setup asks where it is running and which of \
@@ -718,8 +719,9 @@ pub(crate) fn add_provider_tool() -> Tool {
              is sealed, so neither you nor anyone in the chat ever sees it. Never \
              ask for a key in the chat. Once Setup says it worked, you can be \
              switched to an OpenRouter or Ollama one with edit_agent, and an OpenAI \
-             one answers their calls. If they already have that provider, nothing \
-             is opened: you are told its name. `claude` is Claude on their own \
+             one answers their calls and makes pictures. If they already have that \
+             provider, nothing is opened: you are told its name. `claude` is Claude \
+             on their own \
              Claude subscription: Setup signs them in, and they paste the code \
              Claude shows into the Vilago app. Ask for it only in your one-to-one \
              with them, when they ask in a message.",
@@ -790,6 +792,11 @@ pub(crate) fn add_provider_tool() -> Tool {
                         "To run on it, ask to switch with edit_agent, provider \
                          \"{name}\"."
                     )
+                } else if k.makes_images {
+                    // OpenAI's draws too (#2219).
+                    "It answers their calls: they can call you now. You can make pictures \
+                     with it too."
+                        .to_string()
                 } else {
                     "It answers their calls: they can call you now.".to_string()
                 };
@@ -809,11 +816,17 @@ pub(crate) fn add_provider_tool() -> Tool {
                 &ctx.turn,
                 k.kind,
             )?;
-            let then = if k.runs_agents {
-                "Once Setup says it worked, you can switch to it with edit_agent."
-            } else {
-                "Once Setup says it worked, they can call you, and you answer with \
-                 it."
+            let then = match (k.runs_agents, k.makes_images) {
+                (true, _) => "Once Setup says it worked, you can switch to it with edit_agent.",
+                // OpenAI's draws too (#2219).
+                (false, true) => {
+                    "Once Setup says it worked, they can call you, and you answer with \
+                     it. You can make pictures with it too."
+                }
+                (false, false) => {
+                    "Once Setup says it worked, they can call you, and you answer with \
+                     it."
+                }
             };
             let fill = match k.takes {
                 vilago_core::keycards::Takes::Key => {
@@ -1113,8 +1126,7 @@ pub(crate) fn draft_connection_tool() -> Tool {
              Services, Nextcloud, Mastodon, Figma, monday.com, HubSpot, Slack, Calendly, \
              ClickUp, Smartsheet, Coda (Superhuman Docs), PagerDuty, Tailscale, Wrike, \
              ElevenLabs, \
-             Notion, Sentry, Fastmail, Airtable MCP, Gmail, Google Drive and Google \
-             Calendar are on that list, so tell \
+             Notion, Sentry, Fastmail and Airtable MCP are on that list, so tell \
              them to connect those from Setup instead; so are the MCP servers Memory, \
              Sequential Thinking, Time, Context7, Brave Search and Firecrawl, which \
              run on this machine. Give its name, what agents can do with \

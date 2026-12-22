@@ -51,13 +51,8 @@ fn raised(t: &Tasks, verb: Verb, choices: Option<Choices>) -> Row {
 fn a_rows_kind_follows_its_addressee_after_a_reassign() {
     let t = Tasks::open(&crate::test_support::scratch("kinds-reassign")).unwrap();
     let r = raised(&t, Verb::Do, None);
-    t.append(
-        &r.id,
-        &r.origin,
-        Some(j1()),
-        TaskAct::Reassigned { to: s1() },
-    )
-    .unwrap();
+    t.append(&r.id, &r.origin, Some(j1()), TaskAct::reassigned(s1()))
+        .unwrap();
     let r = t.row_raw(&r.id).unwrap().unwrap();
     assert_eq!(r.kind, RowKind::Agent);
     assert!(
@@ -78,7 +73,7 @@ fn a_rows_kind_follows_its_addressee_after_a_reassign() {
         &mine.id,
         &mine.conv,
         Some(j1()),
-        TaskAct::Reassigned { to: yuki() },
+        TaskAct::reassigned(yuki()),
     )
     .unwrap();
     let r = t.row_raw(&mine.id).unwrap().unwrap();

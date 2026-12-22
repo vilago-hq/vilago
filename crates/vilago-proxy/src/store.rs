@@ -221,58 +221,68 @@ pub(crate) fn put(value: &mut Value, places: &[Vec<Step>], secret: &str) -> Opti
     Some(())
 }
 
-/// **Whether every place of a paste stand-in is a listed store's value
-/// place** (#1981): then the card names the key as (a) does, by what the
-/// request calls it there, and says where it goes. `None` where any place
-/// isn't one.
-pub(crate) fn listed(
+/// A covered service is closed except at a described secret field.
+/// A failed sibling check is a refusal, never an unlisted destination.
+/// Check every occurrence, including on the send with a previous yes.
+pub(crate) fn paste_fields(
+    stores: &[crate::Store],
     service: &Entry,
     method: &str,
     path: &str,
     body: &[u8],
-    stand_in: &str,
-    places: &[Vec<Step>],
-) -> Option<(Vec<String>, Option<String>)> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let mut at: Vec<Vec<Step>> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut target: Option<String> = None;
-    for store in service
-        .stores
+    f: &crate::paste::Found,
+) -> Result<(Vec<String>, Option<String>), &'static str> {
+    const UNSAFE: &str = "this service could return the pasted key later. Use only a listed secret field with its explicit secret type. Never ask for a key in chat";
+    let mut routes = stores
         .iter()
-        .filter(|s| rules::route_matches(&s.route, method, path))
-    {
-        target = target.or_else(|| target_of(&store.route, path));
-        for p in &store.paths {
-            let pat: Vec<&str> = p.path.split('.').collect();
-            let mut leaves = Vec::new();
-            walk(&value, &pat, &mut Vec::new(), &mut leaves);
-            for (steps, parent, text) in leaves {
-                let secret = p.when.as_ref().is_none_or(|(k, v)| {
-                    parent
-                        .as_object()
-                        .and_then(|m| m.get(k))
-                        .and_then(Value::as_str)
-                        == Some(v.as_str())
-                });
-                if !secret || text != stand_in {
-                    continue;
-                }
-                if let Some(n) = p
-                    .name
-                    .as_deref()
-                    .and_then(|n| name_of(n, parent, &steps, &store.route, path))
-                    .filter(|n| crate::paste::name_ok(n))
-                {
-                    if !names.contains(&n) {
-                        names.push(n);
-                    }
-                }
-                at.push(steps);
+        .filter(|s| rules::route_matches(&s.route, method, path));
+    let store = routes.next().ok_or(UNSAFE)?;
+    if routes.next().is_some() || !service.stores.iter().any(|s| s.route == store.route) {
+        return Err(UNSAFE);
+    }
+    let target = target_of(&store.route, path);
+    if target.as_ref().is_some_and(|t| t.len() > 200) {
+        return Err("the destination is too long to show on the card");
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| UNSAFE)?;
+    let mut names = Vec::new();
+    for place in &f.places {
+        let mut matches = store.paths.iter().filter(|p| {
+            let mut steps = place.iter();
+            p.path.split('.').all(|part| match steps.next() {
+                Some(Step::Key(k)) => part == "*" || k == part,
+                Some(Step::Index(_)) => part == "*",
+                None => false,
+            }) && steps.next().is_none()
+        });
+        let field = matches.next().ok_or(UNSAFE)?;
+        if matches.next().is_some() {
+            return Err(UNSAFE);
+        }
+        let (_, parents) = place.split_last().ok_or(UNSAFE)?;
+        let mut parent = &value;
+        for step in parents {
+            parent = match step {
+                Step::Key(k) => parent.get(k),
+                Step::Index(i) => parent.get(*i),
+            }
+            .ok_or(UNSAFE)?;
+        }
+        if let Some((key, expected)) = &field.when {
+            if parent.get(key).and_then(Value::as_str) != Some(expected) {
+                return Err(UNSAFE);
+            }
+        }
+        if let Some(how) = &field.name {
+            let name = name_of(how, parent, place, &store.route, path)
+                .filter(|n| crate::paste::name_ok(n))
+                .ok_or(UNSAFE)?;
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
     }
-    (!places.is_empty() && places.iter().all(|p| at.contains(p))).then_some((names, target))
+    Ok((names, target))
 }
 
 /// The strings at `pat` under `v`, with their steps and what holds them.

@@ -6,7 +6,7 @@ members = ["crates/*", "spikes/calls",
 
 [workspace.package]
 # Release tags are `vX.Y.Z` and must match this (#488).
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # The DEFAULT, which the five library crates take. crates/vilago overrides it
 # with AGPL-3.0-or-later; see LICENSE for why the split exists.

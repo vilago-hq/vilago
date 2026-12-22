@@ -279,6 +279,9 @@ function openPage(id) {
   }
   PAGE = id;
   FOCUS = { sel: "[data-page-back]" };
+  // **Opened again, asked again** (#2221 part F3): an answer that never
+  // came is asked for once more.
+  if (r.lean) NOTES_ASKED.delete(r.id + ":" + r.lean);
   render();
 }
 function closePage() {
@@ -289,12 +292,21 @@ function closePage() {
   EDIT = null;
   PICKED = null;
   render();
+  // After placing the row, release the fragment without adding a history
+  // entry. Otherwise the same tap again cannot fire hashchange (#2254).
+  if (LINK_HASH.startsWith("row-") && typeof history !== "undefined") {
+    try {
+      history.replaceState(null, "", "#work");
+      // A webview can silently ignore replaceState. Keep this visit consumed.
+      LINK_HASH = fragment();
+      PAGES.delete("linked");
+    } catch { /* Some embedded views leave the fragment in place. */ }
+  }
 }
 // **Where Back goes from a page**: What's left, when it was opened from there.
 function backWord() {
-  const h = typeof location === "undefined" ? "" : (location.hash || "").replace(/^#/, "");
-  const m = /^left-([a-z][a-z0-9_-]{0,31})$/.exec(h);
-  return m && ownChat() ? "#" + m[1] : "Tasks";
+  const sc = screen();
+  return sc.page === "left" ? "#" + sc.tag : "Tasks";
 }
 function kindWord(r) {
   return r.kind === "decision" ? (question(r) ? "Question" : "Decision") : "Task";
@@ -370,8 +382,10 @@ function Values({ r }) {
     ? value("in", r.room, true) : null}</div>`;
 }
 // One line of the notes box: yours plain, anyone else's with their name.
-function Line({ by, byName, text }) {
-  return html`<div class="pline">${by && MINE.has(by) ? null : html`<span class="pby">${String(byName || by || "") + ": "}</span>`}<${Linked}
+function Line({ by, byName, text, moved }) {
+  const mine = by && MINE.has(by);
+  const stamp = moved ? " · " + dayShort(ymdIn(personZone(), moved * 1000)) + " " + timeShort(hmIn(personZone(), moved * 1000)) : "";
+  return html`<div class="pline">${mine && !moved ? null : html`<span class="pby">${(mine ? "You" : String(byName || by || "")) + stamp + ": "}</span>`}<${Linked}
     text=${text}/></div>`;
 }
 // **The notes box** (#1071, boards 3a-5e): the old private notes first,
@@ -381,6 +395,9 @@ function Line({ by, byName, text }) {
 // and said nothing shows only those. What an act older than the lines the
 // card carries made comes first, after "and N earlier".
 function Notes({ r }) {
+  // **An ended row's notes, on their way** (#2221 part F3): a lean row's
+  // are asked for when it is opened, and its line count is all of them.
+  const waiting = !!r.lean;
   const lines = (Array.isArray(r.lines) ? r.lines : []).filter((l) => l && typeof l.text === "string");
   const ids = (l, key) => (Array.isArray(l[key]) ? l[key].filter(Number.isInteger) : []);
   const files = filesOf(r);
@@ -393,10 +410,12 @@ function Notes({ r }) {
   // done: it may be reopened. Add shows once something is written. The
   // field is the person's: drawn again, it keeps what's typed, its caret
   // and an input method's word in progress (#1869 PR 7c).
-  return html`<div class="lbl">Notes</div><div class="pnotes">${r.personNotes ? html`<div class="pline"><${Linked} text=${r.personNotes}/></div>`
-    : null}${Number.isInteger(r.linesMore) && r.linesMore > 0 ? html`<div class="pmore">${"and " + r.linesMore + " earlier"}</div>` : null}<${Results}
+  return html`<div class="lbl">Notes</div><div class="pnotes">${waiting ? html`<div class="pmore">${notesLost(r) ? "Couldn't get the notes. Open it again to try once more." : "Getting the notes…"}</div>`
+    : null}${r.personNotes
+    ? html`<div class="pline"><${Linked} text=${r.personNotes}/></div>` : null}${!waiting && Number.isInteger(r.linesMore) && r.linesMore > 0
+    ? html`<div class="pmore">${"and " + r.linesMore + " earlier"}</div>` : null}<${Results}
     r=${r} rs=${files.filter((x) => !madeBy.has(x.i))} ls=${links.filter((x) => !linkedBy.has(x.k)).map((x) => x.l)}/>${lines.map((l) => html`${l.text
-    ? html`<${Line} by=${l.by} byName=${l.byName} text=${l.text}/>` : null}<${Results} r=${r} rs=${ids(l, "made").map((i) => files.find((x) => x.i === i))
+    ? html`<${Line} by=${l.by} byName=${l.byName} text=${l.text} moved=${l.moved}/>` : null}<${Results} r=${r} rs=${ids(l, "made").map((i) => files.find((x) => x.i === i))
     .filter(Boolean)} ls=${ids(l, "linked").map((k) => links.find((x) => x.k === k)).filter(Boolean).map((x) => x.l)}/>`)}<${Results} r=${r} rs=${[]}
     ls=${[]} more=${Number.isInteger(r.resultsMore) && r.resultsMore > 0 ? r.resultsMore : 0}/>${canNote(r) ? html`<textarea class="pnote"
     data-pnote=${r.id} rows="1" placeholder="Add a note" aria-label="Add a note" value=${typed}></textarea><button class="pnadd" data-note-add=${r.id}
@@ -538,11 +557,15 @@ function Ended({ r }) {
 }
 // **An agent's own task, live** (boards 5b, 5c): the agent, how it stands,
 // how long since it was asked, then what was asked.
+function agentAge(r) {
+  const moved = r.handedBy && r.handedBy.at;
+  return (moved ? "moved " : "") + relStamp(moved || r.createdAt, Math.floor(Date.now() / 1000));
+}
 function AgentAbout({ r }) {
   const waiting = r.state === "claimed" && r.waitName;
   const how = waiting ? standsMid("waiting", r.waitName) : r.state === "claimed" ? standsMid("started") : r.state === "asked"
-    ? (r.okName ? "waiting on " + r.okName + "'s OK" : "waiting for an OK") : standsMid(isMarker(r) ? "added" : "asked");
-  const age = relStamp(r.createdAt, Math.floor(Date.now() / 1000));
+    ? (r.okName ? "waiting on " + r.okName + "'s OK" : "waiting for an OK") : standsMid(!r.handedBy && isMarker(r) ? "added" : "asked");
+  const age = agentAge(r);
   const a = r.ask && typeof r.ask.text === "string" ? r.ask.text : "";
   // **What it waits for** (#1337), in the agent's words, under the ask.
   const [pre, post] = standsAs("waiting", "\u0000").split("\u0000");
@@ -550,11 +573,14 @@ function AgentAbout({ r }) {
     ? html`<${Linked} text=${a}/>` : null}</div>${waiting && r.waitWhat ? html`<div class="pstatus">${pre}<b>${String(r.waitName)}</b><${Linked}
     text=${post + ": " + r.waitWhat}/></div>` : null}`;
 }
+function canOpenMove(r) {
+  return ownChat() && !r.moving && (r.legal || []).includes("move") && actorMayAct(r, "move");
+}
 // **Who asked and where, and which agent** (boards 5b-5e): an agent's task
 // has no day, time or repeat.
 function AgentLine({ r }) {
   return html`<${WhoWhere} who=${r.forName || (r.from && !isMarker(r) ? r.fromName || r.from : "")} room=${r.room}/><div class="pagent"><${Glyph}
-    kind="for" size="17"/>${String(r.toName || r.to)}</div>`;
+    kind="for" size="17"/>${String(r.toName || r.to)}${canOpenMove(r) ? html`<button class="pbtn" style="margin-left:auto" data-pvalue="move">Move to…</button>` : null}</div>`;
 }
 // **How it stands** (boards 3a, 4a, 4e, 5a-5e), under the title.
 function Status({ r }) {

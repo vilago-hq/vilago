@@ -24,6 +24,21 @@ pub fn post_json(url: &str, key: &Secret, body: Vec<u8>, timeout: Duration) -> R
     post_json_as(url, key, body, timeout, is_openrouter(url))
 }
 
+/// [`post_json`], but **the answer whatever its status**: the status and the
+/// body, for a caller that reads a refusal's reason out of the body itself.
+/// OpenAI's Images API says a picture it won't draw (`moderation_blocked`) in
+/// a 400, and a key it won't draw for in a 403 (#2219). An error is only a
+/// request that got no answer.
+pub fn post_json_answer(
+    url: &str,
+    key: &Secret,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> Result<(u16, String)> {
+    let (status, text) = send_json(url, key, body, timeout, is_openrouter(url))?;
+    Ok((status.as_u16(), text))
+}
+
 /// [`post_json`], with whether to add `data_collection: "deny"` given rather
 /// than read from the host, so a stand-in server can be told to.
 fn post_json_as(
@@ -33,6 +48,21 @@ fn post_json_as(
     timeout: Duration,
     deny: bool,
 ) -> Result<String> {
+    let (status, text) = send_json(url, key, body, timeout, deny)?;
+    if !status.is_success() {
+        bail!("{status}: {}", text.chars().take(400).collect::<String>());
+    }
+    Ok(text)
+}
+
+/// The one POST both of those make: the status and the body as text.
+fn send_json(
+    url: &str,
+    key: &Secret,
+    body: Vec<u8>,
+    timeout: Duration,
+    deny: bool,
+) -> Result<(reqwest::StatusCode, String)> {
     // A body that is not JSON is sent as it is: there is nothing to add to.
     let body = match deny.then(|| serde_json::from_slice::<serde_json::Value>(&body)) {
         Some(Ok(v)) => serde_json::to_vec(&deny_data_collection(v))?,
@@ -54,10 +84,7 @@ fn post_json_as(
     let text = resp
         .text()
         .with_context(|| format!("reading the answer from {url}"))?;
-    if !status.is_success() {
-        bail!("{status}: {}", text.chars().take(400).collect::<String>());
-    }
-    Ok(text)
+    Ok((status, text))
 }
 
 /// **Whether `url` is OpenRouter's**, by its host: not a substring of the
@@ -385,6 +412,29 @@ pub(crate) mod tests {
         assert!(lower.contains("authorization: bearer sk-test"), "{req}");
         assert!(lower.contains("content-type: application/json"), "{req}");
         assert!(req.ends_with("{\"model\":\"m\"}"), "{req}");
+    }
+
+    /// **A refusal is an answer here** (#2219): its status and its body, as
+    /// the server sent them, for the caller to read the reason out of.
+    #[test]
+    fn an_answer_is_returned_whatever_its_status() {
+        let said = r#"{"error":{"code":"moderation_blocked","message":"no"}}"#;
+        let (base, seen) = answer_once("400 Bad Request", said);
+        let (status, body) = post_json_answer(
+            &format!("{base}/images/generations"),
+            &Secret::from("sk-test"),
+            b"{\"model\":\"m\"}".to_vec(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!((status, body.as_str()), (400, said));
+        let req = seen.join().unwrap();
+        assert!(req.starts_with("POST /images/generations "), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer sk-test"),
+            "{req}"
+        );
     }
 
     /// **To OpenRouter, the body asks for providers that collect no data**

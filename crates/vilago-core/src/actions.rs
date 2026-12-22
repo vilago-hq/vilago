@@ -1179,13 +1179,16 @@ pub struct ConnectionChange {
 /// **A key its person is asked to paste** (#1981), as its card says it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasteOf {
+    /// Zero on old cards, whose wording and field checks have expired.
+    #[serde(default)]
+    pub policy: u32,
     /// The stand-in's NAME: only `A-Za-z0-9_.-`. **The agent's word**,
     /// unless `listed`.
     pub name: String,
     /// Each place in the body it goes: `env.0.value`.
     pub places: Vec<String>,
     /// **Every place is a store the service's description lists**: the
-    /// service keeps it as a secret there.
+    /// type is a secret field. This makes no promise about later reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub listed: bool,
     /// What a listed store keeps it as, where the request says.
@@ -1737,34 +1740,22 @@ impl Action {
             // it, so the query and the body are quoted.
             Action::ConnectionChange(c) => {
                 let mut s = if let Some(p) = &c.paste {
-                    let mut t = format!(
-                        "You paste the key below; it's sealed on your device, and vilago puts it \
-                         in this request at {} and nowhere else, sends it once, and forgets it. \
-                         Your agents never see it.",
-                        p.places
-                            .iter()
-                            .map(|x| shown(x))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                    if p.listed {
-                        t += &format!(
-                            " This is {}'s secret store{}. Code deployed there can read it.",
+                    let warning = if p.listed {
+                        format!(
+                            "This field is listed in {}'s secret store{}. Vilago hasn't verified what the service returns later.",
                             shown(&c.connection),
-                            p.target
-                                .as_deref()
-                                .map(|x| format!(" ({})", shown(x)))
-                                .unwrap_or_default()
-                        );
+                            p.target.as_deref().map(|x| format!(" ({})", crate::text::one_line(x, 200))).unwrap_or_default()
+                        )
                     } else {
-                        t += &format!(
-                            " **vilago can't tell whether {0} keeps this secret.** Your agent \
-                             may be able to read it back there through your {0} connection, \
-                             and code deployed there can read it.",
-                            shown(&c.connection)
-                        );
-                    }
-                    t
+                        format!("Vilago can't tell whether {} keeps this key secret. The name came from your agent.", shown(&c.connection))
+                    };
+                    format!(
+                        "{warning} **Your agents may be able to read it back later.** \
+                         Code running there can read it and service logs may expose it. \
+                         Your device seals your paste. Vilago sends it once in this request at {} \
+                         and forgets it. The service may keep a copy.",
+                        p.places.iter().map(|x| crate::text::one_line(x, 200)).collect::<Vec<_>>().join(", ")
+                    )
                 } else if let Some(st) = &c.store {
                     format!(
                         "Your {} key goes into {}{}{}: vilago puts it there, in the places this \
@@ -1811,7 +1802,12 @@ impl Action {
                     }
                     Some(_) => {}
                 }
-                s += &format!("\n{} {}", shown(&c.method), shown(&c.at()));
+                let address = if c.paste.is_some() {
+                    crate::text::one_line(&c.at(), 512)
+                } else {
+                    shown(&c.at())
+                };
+                s += &format!("\n{} {}", shown(&c.method), address);
                 // **The AWS operation it names** (step 18c, part 2): its
                 // agent's words, so quoted.
                 if let Some(o) = &c.operation {
@@ -1931,8 +1927,7 @@ impl Action {
             // to file it oneself.
             Action::IssueReport(r) => {
                 let mut s = format!(
-                    "As you, through your GitHub connection {}. It's posted exactly as below, \
-                     where anyone can read it.\n",
+                    "As you, through your GitHub connection {}. It's posted exactly as below.\n",
                     shown(&r.connection)
                 );
                 if let Some(t) = &r.title {

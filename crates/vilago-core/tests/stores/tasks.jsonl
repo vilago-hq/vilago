@@ -39,3 +39,4 @@
 {"id":"t34","seq":39,"at":1792003500,"conv":"yuki-j2","by":null,"act":{"act":"paused","for_task":"t25"}}
 {"id":"t1","seq":40,"at":1759400100,"conv":"room-1","by":{"party":"human","human":"yuki"},"act":{"act":"tagged","tag":"parents"}}
 {"id":"t1","seq":41,"at":1759400101,"conv":"room-1","by":{"party":"agent","instance":{"human":"yuki","agent":"j1"}},"act":{"act":"untagged","tag":"parents"}}
+{"id":"t34","seq":42,"at":1792003600,"conv":"yuki-j2","by":null,"act":{"act":"held","why":"paused"}}

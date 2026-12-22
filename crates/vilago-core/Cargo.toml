@@ -44,7 +44,7 @@ miniz_oxide = "0.8"
 # links one libsqlite3-sys and this crate still builds on its own. SQLCipher
 # used without a key is an ordinary SQLite file. Already in the tree via
 # dc-core, so it costs no new download.
-rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
 yaml-rust2 = "0.13.0"
 # **A host's registrable domain**, by the public suffix list compiled in (Ponto
 # step 6): a drafted connection's hosts outside its key page's site are flagged

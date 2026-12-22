@@ -204,6 +204,45 @@ pub struct SecretPath {
     pub name: Option<String>,
 }
 
+/// For a paste this condition is mandatory. A missing or different
+/// discriminator (including plain_text and GENERAL) can mean readback.
+/// The rest of a covered service is closed to pastes by default.
+impl SecretStore {
+    fn for_paste(mut self) -> Self {
+        // The store for transfers accepts a wildcard. For a new paste
+        // admit only the two environments in the Pages description.
+        if self.route == PAGES_EDIT {
+            self.paths = self
+                .paths
+                .into_iter()
+                .flat_map(|p| {
+                    ["preview", "production"].map(|scope| SecretPath {
+                        path: p.path.replacen('*', scope, 1),
+                        ..p.clone()
+                    })
+                })
+                .collect();
+        }
+        self
+    }
+}
+
+/// The shipped host and store descriptions are the floor for pasted
+/// keys, even on a manually linked host. Removing a store from a signed
+/// list disables it. Removing the last one still leaves the host covered.
+pub fn paste_sites() -> std::collections::BTreeMap<String, Vec<SecretStore>> {
+    let mut sites = std::collections::BTreeMap::<String, Vec<SecretStore>>::new();
+    for entry in built_in().into_iter().filter(|e| !e.stores.is_empty()) {
+        for host in &entry.description.hosts {
+            sites
+                .entry(host.as_str().to_owned())
+                .or_default()
+                .extend(entry.stores.iter().cloned().map(SecretStore::for_paste));
+        }
+    }
+    sites
+}
+
 /// A store path in the catalog's own words: `(path, when, name)`.
 type PathSpec<'a> = (&'a str, Option<(&'a str, &'a str)>, Option<&'a str>);
 
@@ -433,7 +472,7 @@ pub struct CodeSignIn {
 #[serde(deny_unknown_fields)]
 pub struct OperatorsApp {
     /// **Its key in `[ponto.client_ids]`**, and its secret's file's: one app
-    /// may serve several entries, as Google's serves Gmail, Drive and
+    /// may serve several entries, as Google's did for Gmail, Drive and
     /// Calendar.
     pub name: String,
     pub register: Register,
@@ -750,12 +789,9 @@ pub fn built_in() -> Vec<Entry> {
         // vilago's client document, on every install.
         fastmail(),
         airtable_mcp(),
-        // **Google's own Gmail, Drive and Calendar MCP servers** (#1503; Yuki,
-        // 2026-11-09), for Google Workspace accounts, on the install's
-        // operator's app.
-        gmail(),
-        google_drive(),
-        google_calendar(),
+        // Google's Drive, Calendar and Gmail MCP servers left the list
+        // for 0.1.1 (21 Dec, #2326 and #2330). Drives use rclone (#2325).
+        // The built-in calendar and mail still handle Google accounts.
     ]
 }
 
@@ -4211,6 +4247,8 @@ fn bitbucket() -> Entry {
 
 /// **Cloudflare** (the core list, 2026-11-03): an API token, as Bearer. Not the
 /// Global API Key, which is the whole account and can't be limited.
+const PAGES_EDIT: &str = "PATCH /client/v4/accounts/{account}/pages/projects/{project}";
+
 fn cloudflare() -> Entry {
     Entry {
         description: Description {
@@ -4291,7 +4329,7 @@ fn cloudflare() -> Entry {
             // **A Pages project's secret**: an environment variable of type
             // `secret_text`, named by its key in `env_vars`.
             store(
-                "PATCH /client/v4/accounts/{account}/pages/projects/{project}",
+                PAGES_EDIT,
                 &[(
                     "deployment_configs.*.env_vars.*.value",
                     Some(("type", "secret_text")),
@@ -6482,8 +6520,8 @@ fn sentry() -> Entry {
 }
 
 /// **Google's app for its Workspace MCP servers** (#1503): one Cloud
-/// project's Web client, the install's operator's, serving Gmail, Drive and
-/// Calendar. Google takes neither client documents nor registrations, and
+/// project's Web client, registered by the operator. Google takes
+/// neither client documents nor registrations, and
 /// only clients with a secret (`accounts.google.com`'s metadata, read
 /// 2026-11-09). It gives a refresh token only to `access_type=offline`, and
 /// on signing in again only with `prompt=consent` too ("Configure the Google
@@ -6498,9 +6536,7 @@ fn google_workspace_app() -> OperatorsApp {
                  a project in its organization.",
                 "Join the Google Workspace Developer Preview Program for it: Google's MCP servers \
                  are in preview.",
-                "Under APIs & Services, turn on the Gmail API and the Gmail MCP API, the Google \
-                 Drive API and the Drive MCP API, and the Google Calendar API and the Calendar \
-                 MCP API.",
+                "Under APIs & Services, turn on the Gmail API and the Gmail MCP API.",
                 "Under Google Auth Platform, give it a name and a support email, and pick \
                  Internal as its audience: only your domain's people sign in, and nobody signs \
                  in again every week.",
@@ -6509,8 +6545,7 @@ fn google_workspace_app() -> OperatorsApp {
                 "Copy its client ID into config.toml as google-workspace under \
                  [ponto.client_ids], and its client secret, alone, into the file \
                  secrets/ponto-google-workspace in the install's folder, readable only by the \
-                 harness. Setup offers Sign in with Gmail, Google Drive and Google Calendar \
-                 from then on.",
+                 harness. Setup offers Sign in with Gmail from then on.",
                 "If your domain limits third-party apps (Admin console, Security, API \
                  controls), mark the client ID as trusted there.",
             ]
@@ -6525,7 +6560,7 @@ fn google_workspace_app() -> OperatorsApp {
 }
 
 /// **One of Google's own Workspace MCP servers** (#1503; Yuki, 2026-11-09):
-/// Gmail, Drive or Calendar at `https://<server>/mcp/v1`, signed in to
+/// Gmail at `https://<server>/mcp/v1`, signed in to
 /// through the browser on the install's operator's app
 /// ([`google_workspace_app`]), with a scope that only reads to start. Its
 /// resource metadata names `accounts.google.com`, whose token endpoint is on
@@ -6607,9 +6642,10 @@ fn google_mcp(
     }
 }
 
-/// **Gmail, through Google's own MCP server** (#1503): reading only, to
-/// start -- it can't send mail at all.
-fn gmail() -> Entry {
+/// Google's read-only Gmail MCP entry (#1503) left the list in #2330.
+/// Tests in both crates still use it to exercise the operator's app.
+#[doc(hidden)]
+pub fn google_gmail_mcp() -> Entry {
     google_mcp(
         "gmail",
         "Gmail",
@@ -6617,32 +6653,6 @@ fn gmail() -> Entry {
         "Your Google Workspace mail, read only, through Google's own Gmail MCP server.",
         "https://www.googleapis.com/auth/gmail.readonly",
         Category::SocialMessages,
-    )
-}
-
-/// **Google Drive, through Google's own MCP server** (#1503): reading only,
-/// to start.
-fn google_drive() -> Entry {
-    google_mcp(
-        "google-drive",
-        "Google Drive",
-        "drivemcp.googleapis.com",
-        "Your Google Workspace files, read only, through Google's own Drive MCP server.",
-        "https://www.googleapis.com/auth/drive.readonly",
-        Category::FilesData,
-    )
-}
-
-/// **Google Calendar, through Google's own MCP server** (#1503): reading
-/// only, to start.
-fn google_calendar() -> Entry {
-    google_mcp(
-        "google-calendar",
-        "Google Calendar",
-        "calendarmcp.googleapis.com",
-        "Your Google Workspace calendars, read only, through Google's own Calendar MCP server.",
-        "https://www.googleapis.com/auth/calendar.readonly",
-        Category::MeetingsNotes,
     )
 }
 
@@ -8138,11 +8148,6 @@ mod tests {
                 // itself, which the way out refuses as not its
                 // placeholder's.
                 "aws",
-                // **Nor Google's MCP servers** (#1503): the operator's app's
-                // grant, for the person who signed in.
-                "gmail",
-                "google-drive",
-                "google-calendar"
             ]
             .contains(&e.id().as_str()))
             .all(|e| e.hand_in));
@@ -8267,10 +8272,6 @@ mod tests {
                     // REST APIs' too.
                     "aws",
                     "airtable-mcp",
-                    // **Google's MCP servers** (#1503).
-                    "gmail",
-                    "google-drive",
-                    "google-calendar",
                     // **Added since #2039** (t12761), when nothing is always
                     // allowed any more.
                     "figma",
@@ -8319,9 +8320,6 @@ mod tests {
                     "stripe",
                     "fastmail",
                     "airtable-mcp",
-                    "gmail",
-                    "google-drive",
-                    "google-calendar"
                 ]
                 .contains(&e.id().as_str()),
                 "{}",
@@ -8330,17 +8328,8 @@ mod tests {
             let d = &e.description;
             // Linear is all GraphQL, and an MCP server's calls aren't routes:
             // its tools run under the `readOnlyHint` gate (#917).
-            let no_routes = [
-                "linear",
-                "notion",
-                "sentry",
-                "fastmail",
-                "airtable-mcp",
-                "gmail",
-                "google-drive",
-                "google-calendar",
-            ]
-            .contains(&e.id().as_str());
+            let no_routes = ["linear", "notion", "sentry", "fastmail", "airtable-mcp"]
+                .contains(&e.id().as_str());
             // **Added since #2039** (t12761): nothing always asks, so an
             // entry added after lists none; its money asks.
             let since_2039 = [
@@ -8540,9 +8529,6 @@ mod tests {
                     "hetzner",
                     "fastmail",
                     "airtable-mcp",
-                    "gmail",
-                    "google-drive",
-                    "google-calendar"
                 ]
                 .contains(&e.id().as_str()),
                 "{}",
@@ -8902,6 +8888,24 @@ mod tests {
     /// about, so it asks even where nothing else would hold it.
     #[test]
     fn the_catalog_lists_where_a_key_can_be_stored_and_each_asks_always() {
+        let sites = paste_sites();
+        let pages = &sites["api.cloudflare.com"][1];
+        assert_eq!(
+            pages
+                .paths
+                .iter()
+                .map(|p| p.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "deployment_configs.preview.env_vars.*.value",
+                "deployment_configs.production.env_vars.*.value"
+            ]
+        );
+        assert!(pages
+            .paths
+            .iter()
+            .all(|p| p.when == Some(("type".into(), "secret_text".into()))));
+        assert_eq!(sites["api.digitalocean.com"].len(), 2);
         let stores = |id: &str| find(id).unwrap().stores;
         let routes = |id: &str| stores(id).into_iter().map(|s| s.route).collect::<Vec<_>>();
         assert_eq!(
@@ -9261,71 +9265,54 @@ mod tests {
         }
     }
 
-    /// **Google's Gmail, Drive and Calendar MCP servers sign in on the
-    /// operator's app** (#1503): through the browser, never pasted nor
-    /// handed to an agent, on Google's MCP server, sign-in and token hosts;
-    /// one app for all three, asking Google for a refresh token, and a
-    /// scope that only reads. An app that asks the page again for what OAuth
-    /// itself asks, or has no plain name, isn't one.
+    /// **Google's Gmail MCP server signs in on the operator's app** (#1503):
+    /// through the browser, never pasted nor handed to an agent, on Google's
+    /// MCP server, sign-in and token hosts. It asks Google for a refresh
+    /// token and a scope that only reads. An app that asks the page again
+    /// for what OAuth itself asks, or has no plain name, isn't one.
     #[test]
     fn google_signs_in_on_the_operators_app() {
-        for (id_, server, scope) in [
-            ("gmail", "gmailmcp.googleapis.com", "gmail.readonly"),
-            ("google-drive", "drivemcp.googleapis.com", "drive.readonly"),
-            (
-                "google-calendar",
-                "calendarmcp.googleapis.com",
-                "calendar.readonly",
-            ),
-        ] {
-            let e = find(id_).unwrap();
-            let (d, s) = e
-                .describe_code_signed_in(&Choices::default())
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                d.kind,
-                Kind::RemoteMcp {
-                    url: format!("https://{server}/mcp/v1")
-                }
-            );
-            assert_eq!(
-                d.hosts,
-                [
-                    host(server),
-                    host("accounts.google.com"),
-                    host("oauth2.googleapis.com")
-                ]
-            );
-            assert_eq!(
-                s.scopes,
-                [format!("https://www.googleapis.com/auth/{scope}")]
-            );
-            assert!(
-                !e.pastes && !e.hand_in && e.device.is_none() && !e.developer,
-                "{id_}"
-            );
-            let a = s.operators_app.unwrap();
-            assert_eq!(a.name, "google-workspace");
-            assert_eq!(
-                a.authorize_with,
-                [
-                    ("access_type".to_string(), "offline".to_string()),
-                    ("prompt".to_string(), "consent".to_string())
-                ]
-            );
-            let steps = a.register.steps.join(" ");
-            for want in [
-                "AI-powered agent",
-                "https://auth.vilago.dev/oauth/cb",
-                "[ponto.client_ids]",
-                "secrets/ponto-google-workspace",
-                "Internal",
-            ] {
-                assert!(steps.contains(want), "{want}: {steps}");
+        let e = google_gmail_mcp();
+        let server = "gmailmcp.googleapis.com";
+        let (d, s) = e
+            .describe_code_signed_in(&Choices::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d.kind,
+            Kind::RemoteMcp {
+                url: format!("https://{server}/mcp/v1")
             }
+        );
+        assert_eq!(
+            d.hosts,
+            [
+                host(server),
+                host("accounts.google.com"),
+                host("oauth2.googleapis.com")
+            ]
+        );
+        assert_eq!(s.scopes, ["https://www.googleapis.com/auth/gmail.readonly"]);
+        assert!(!e.pastes && !e.hand_in && e.device.is_none() && !e.developer);
+        let a = s.operators_app.unwrap();
+        assert_eq!(a.name, "google-workspace");
+        assert_eq!(
+            a.authorize_with,
+            [
+                ("access_type".to_string(), "offline".to_string()),
+                ("prompt".to_string(), "consent".to_string())
+            ]
+        );
+        let steps = a.register.steps.join(" ");
+        for want in [
+            "AI-powered agent",
+            "https://auth.vilago.dev/oauth/cb",
+            "[ponto.client_ids]",
+            "secrets/ponto-google-workspace",
+            "Internal",
+        ] {
+            assert!(steps.contains(want), "{want}: {steps}");
         }
-        let e = find("gmail").unwrap();
         let d = &e.description;
         for (k, v) in [
             ("client_id", "x"),
@@ -9601,19 +9588,10 @@ mod tests {
             .filter(|e| e.code.is_some())
             .map(|e| e.id().to_string())
             .collect();
-        // Todoist, and Notion's and Sentry's MCP servers (step 11b).
+        // Todoist and the four MCP servers that sign in through the browser.
         assert_eq!(
             by_code,
-            [
-                "todoist",
-                "notion",
-                "sentry",
-                "fastmail",
-                "airtable-mcp",
-                "gmail",
-                "google-drive",
-                "google-calendar"
-            ]
+            ["todoist", "notion", "sentry", "fastmail", "airtable-mcp"]
         );
     }
 

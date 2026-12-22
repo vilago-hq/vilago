@@ -1650,6 +1650,7 @@ fn ask_file(
                 ),
                 language: "plaintext".into(),
                 sha256: Some(sha256.clone()),
+                rel: String::new(),
             },
         )?;
     }

@@ -171,7 +171,8 @@ pub(crate) fn jot_tool() -> Tool {
         name: JOT_TOOL,
         description: "Write down one thing this call has just settled: something agreed, asked \
              for, decided or left open, a name or number confirmed, or the caller's answer to \
-             a task of yours that waits on them. Do it as soon as it's settled, without saying \
+             a task of yours that waits on them. Record what was asked or agreed. Never claim \
+             work you expect to do is already done. Do it as soon as it's settled, without saying \
              so and without waiting for a pause: it doesn't make you speak, and the caller \
              hears nothing. The note written when the call ends is built on these, and the \
              rows put on the board after the call come from the ones marked agreed or asked. \
@@ -500,5 +501,6 @@ mod tests {
         assert_eq!(names, vec!["recall", JOT_TOOL]);
         let t = r.tools().iter().find(|t| t.name == JOT_TOOL).unwrap();
         assert!(!t.destructive && !t.read_only);
+        assert!(t.description.contains("asked or agreed") && t.description.contains("expect"));
     }
 }

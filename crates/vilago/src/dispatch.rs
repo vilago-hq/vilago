@@ -198,6 +198,7 @@ pub(crate) async fn on_event(
         msg_id,
         chat_id,
         ref place_call_info,
+        has_video,
         ..
     } = ev.typ
     {
@@ -210,6 +211,7 @@ pub(crate) async fn on_event(
             msg_id,
             chat_id,
             place_call_info,
+            has_video,
             live_calls,
         )
         .await

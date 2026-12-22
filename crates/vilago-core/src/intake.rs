@@ -158,6 +158,7 @@ mod tests {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         }
     }
@@ -226,12 +227,7 @@ mod tests {
     fn a_row_it_passed_on_belongs_to_whoever_has_it_now() {
         let batch = vec![
             tr(1, "t1", agent("j1"), created(agent("j1"), "mine")),
-            tr(
-                2,
-                "t1",
-                agent("j1"),
-                TaskAct::Reassigned { to: agent("j2") },
-            ),
+            tr(2, "t1", agent("j1"), TaskAct::reassigned(agent("j2"))),
         ];
         let rows = fold(&batch);
         assert!(taken_in(&batch, &batch, &rows, &agent("j1")).is_empty());

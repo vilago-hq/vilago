@@ -21,11 +21,57 @@ use vilago_core::InstanceKey;
 use vilago_core::Timeline;
 use vilago_home::here::Here;
 
+/// A child's group reads notes written on its own page.
+pub(crate) fn note_in_group(
+    registry: &vilago_core::Humans,
+    row: &vilago_core::Row,
+    here: &ConvId,
+) -> bool {
+    row.parent.is_some()
+        && registry.seat_owner(&row.origin).is_none()
+        && registry.current_name(&row.origin) != registry.current_name(here)
+}
+
+/// Both the picker and the eventual tap check the destination. The caller
+/// resolves only the person's own agents, so no cross-person work ask.
+pub(crate) async fn move_target(
+    accounts: &AccountMap,
+    registry: &vilago_core::Humans,
+    row: &vilago_core::Row,
+    to: Option<vilago_core::Party>,
+) -> std::result::Result<vilago_core::Party, String> {
+    use vilago_core::Party;
+    let to = to.ok_or("Choose one of your agents.")?;
+    let Party::Agent { instance } = &to else {
+        return Err("Choose one of your agents.".into());
+    };
+    vilago_core::may_go_to(row, &to)?;
+    if row.addressee == to {
+        return Err("That agent already has this task.".into());
+    }
+    if let Some(why) = only_envoys_refuse(row, &to, registry) {
+        return Err(why);
+    }
+    if row.parent.is_some()
+        && !matches!(&row.addressee, Party::Agent { instance: old } if old.human == instance.human)
+    {
+        return Err("Keep this task with its person's agents.".into());
+    }
+    if registry.is_envoy(instance) && vilago_core::envoy_works_at(row, instance, registry).is_none()
+    {
+        return Err("This envoy can't work in that chat.".into());
+    }
+    if let Some(why) = envoy_away(accounts, registry, row, instance).await {
+        return Err(why);
+    }
+    Ok(to)
+}
+
 /// **Acts a tap takes only from the tapper's own chat, on any row** (#1070,
 /// LLD proposed 2; deploy's review of #1081, C1): a group card's actor is a
 /// claim among its members (#1025), and an agent reads its own person's
 /// note as their word. One list: what joins it is checked by the same rule.
-const OWN_CHAT_ONLY: &[&str] = &["note", "title"];
+const OWN_CHAT_ONLY: &[&str] = &["note", "title", "move"];
 
 /// **A test's failure just after a tap's write** (#1531, B8): what a store
 /// or timeline error part-way through a batch does. Once per home it is
@@ -194,6 +240,11 @@ pub(crate) async fn on_card_tap(
     )
     .await?;
     let raw = &updates.raw;
+    // Count each open before combining refresh requests or handling a
+    // version mismatch. These lines contain only flags and counts (#2277).
+    for line in vilago_board::open_logs(raw) {
+        println!("vilago: board opened {line}");
+    }
     // **Its history, counted** (#1042), for its renewal.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -415,6 +466,15 @@ pub(crate) async fn on_card_tap(
             eprintln!("vilago: What's left on a seat card was not answered: {e:#}");
         }
     }
+    // **An ended row's notes, opened** (#2221 part F3): answered on a seat
+    // card alone, each row once, at most four a batch, as pages are.
+    for id in vilago_board::row_notes_in(raw).into_iter().take(4) {
+        if let Err(e) =
+            crate::board::answer_row_notes(home, accounts, st, account, card.msg, &here, &id).await
+        {
+            eprintln!("vilago: a row's notes on a seat card were not answered: {e:#}");
+        }
+    }
     // **Whom this person can give a task to** (#1022 PR 6): answered on this
     // seat card alone, once a batch; a group's card is answered nothing.
     // **Or whom one task can go to** (#1072): For on its page asks for it.
@@ -450,15 +510,6 @@ pub(crate) async fn on_card_tap(
     // **An envoy's notes, asked on a group's card** (#971 transparency).
     crate::envoy_job::answer_asks(Here::new(home, accounts, st), account, card.msg, &here, raw)
         .await;
-    // **How a card that opened checks the harness's signatures** (#1065):
-    // said once per way, so a device without WebCrypto's Ed25519, which
-    // checks with the slower tweetnacl, shows in the log.
-    if let Some(c) = vilago_board::checks_in(raw) {
-        crate::once::say_once(
-            home,
-            format!("vilago: a board card checks updates with {c}"),
-        );
-    }
     // **A seat card just opened**, asking for its lists (#1022 PR 3).
     //
     // **From here on, each is answered whatever the one before did** (#1531,
@@ -740,11 +791,7 @@ async fn apply_card_acts(
         let carries_a_note = matches!(act.action.as_str(), "note" | "tag")
             || (act.action != "reopen"
                 && act.note.as_deref().is_some_and(|n| !n.trim().is_empty()));
-        if carries_a_note
-            && row.parent.is_some()
-            && st.registry.seat_owner(&row.origin).is_none()
-            && st.registry.current_name(&row.origin) != st.registry.current_name(&here)
-        {
+        if carries_a_note && note_in_group(&st.registry, &row, &here) {
             let why = if act.action == "tag" {
                 "This is being worked in a group chat, so a tag on it is seen by everyone \
                  there: tag it in that chat."
@@ -910,99 +957,132 @@ async fn apply_card_acts(
                 Ok(None) => {}
             }
         }
-        // **No files from a card tap.** The card's actor is a CLAIM, not a
-        // resolved identity -- it is the weaker path of the two, which is why
-        // `authorize` is shared rather than duplicated. Letting it name files
-        // would let a tap assert what a row produced without anything having
-        // produced it.
-        //
-        // **Later and When are built here** (#1022 PR 4): Later from the row
-        // and the person's own day, When from the date the card sent.
-        // **An envoy only where it can work it** (#1140's review, M-c): in
-        // the group a group's item came from.
-        let away = match &to {
-            Some(vilago_core::Party::Agent { instance })
-                if act.action == "hand" || (act.action == "offer" && act.yes == Some(true)) =>
-            {
-                envoy_away(accounts, &st.registry, &row, instance).await
+        let wrote = if act.action == "move" {
+            // Compare with the sheet first. The store compares this read
+            // with the latest holder and assignment again under its lock.
+            let target = if act.assignment == Some(row.handed_seq) {
+                move_target(accounts, &st.registry, &row, to).await
+            } else {
+                Err("This task has moved already. Check the board first.".into())
+            };
+            #[cfg(test)]
+            before_a_tap_writes_here(home);
+            match target {
+                Ok(to) => tasks
+                    .move_to(
+                        &row,
+                        &who,
+                        to,
+                        act.note.as_deref().unwrap_or(""),
+                        Default::default(),
+                        &st.registry,
+                    )
+                    .map_err(|e| {
+                        if e.is::<std::io::Error>() {
+                            vilago_core::ApplyRefused::Store(e)
+                        } else {
+                            vilago_core::ApplyRefused::Not(e.to_string())
+                        }
+                    }),
+                Err(why) => Err(vilago_core::ApplyRefused::Not(why)),
             }
-            _ => None,
-        };
-        let built = match act.action.as_str() {
-            "later" => Ok(vilago_core::put_off(
-                &row,
-                later_wall(home, tapper, act.zone.as_deref()).today(vilago_core::now()),
-            )),
-            "when" => when_from_tap(home, tapper, &row, &act),
-            // **A new title** (#1076), checked as a title is: its paths as
-            // written (deploy's check on #1055), since the page's title box
-            // starts from the title as this card shows it.
-            "title" => {
-                let typed = act.title.as_deref().unwrap_or("");
-                let by = st.registry.instances.iter().find(|i| i.account == account);
-                let written = match by {
-                    Some(by) => {
-                        let rows: Vec<vilago_core::Row> = on_card.values().cloned().collect();
-                        let at = crate::board::results_where(&tasks, &rows);
-                        let view = crate::board::card_path_view(
-                            home, accounts, st, &ctx, msg, &by.agent, &here, &at,
-                        )
-                        .await;
-                        vilago_core::results::as_written(typed, row.headline(), &view)
+        } else {
+            // **No files from a card tap.** The card's actor is a CLAIM, not a
+            // resolved identity -- it is the weaker path of the two, which is why
+            // `authorize` is shared rather than duplicated. Letting it name files
+            // would let a tap assert what a row produced without anything having
+            // produced it.
+            //
+            // **Later and When are built here** (#1022 PR 4): Later from the row
+            // and the person's own day, When from the date the card sent.
+            // **An envoy only where it can work it** (#1140's review, M-c): in
+            // the group a group's item came from.
+            let away = match &to {
+                Some(vilago_core::Party::Agent { instance })
+                    if act.action == "hand" || (act.action == "offer" && act.yes == Some(true)) =>
+                {
+                    envoy_away(accounts, &st.registry, &row, instance).await
+                }
+                _ => None,
+            };
+            let built = match act.action.as_str() {
+                "later" => Ok(vilago_core::put_off(
+                    &row,
+                    later_wall(home, tapper, act.zone.as_deref()).today(vilago_core::now()),
+                )),
+                "when" => when_from_tap(home, tapper, &row, &act),
+                // **A new title** (#1076), checked as a title is: its paths as
+                // written (deploy's check on #1055), since the page's title box
+                // starts from the title as this card shows it.
+                "title" => {
+                    let typed = act.title.as_deref().unwrap_or("");
+                    let by = st.registry.instances.iter().find(|i| i.account == account);
+                    let written = match by {
+                        Some(by) => {
+                            let rows: Vec<vilago_core::Row> = on_card.values().cloned().collect();
+                            let at = crate::board::results_where(&tasks, &rows);
+                            let view = crate::board::card_path_view(
+                                home, accounts, st, &ctx, msg, &by.agent, &here, &at,
+                            )
+                            .await;
+                            vilago_core::results::as_written(typed, row.headline(), &view)
+                        }
+                        None => typed.to_string(),
+                    };
+                    vilago_core::retitle(&written)
+                }
+                "notes" => notes_from_tap(&act),
+                // **Given to an agent** (#1022 PR 7): the child is made here, and
+                // the item records the yes -- to an offer, or to its own "Give it
+                // to…" -- which its card says.
+                "hand" | "offer" => match away {
+                    Some(why) => Err(why),
+                    None => {
+                        hand_from_tap(home, &tasks, &st.registry, &row, tapper, &act, to.as_ref())
                     }
-                    None => typed.to_string(),
-                };
-                vilago_core::retitle(&written)
+                },
+                // **An older card's comment is a note** (#1071, LLD §3), checked
+                // as a comment is: its person's item, from their own chat.
+                "comment" => vilago_core::act_from("note", act.note.clone(), None, Vec::new()),
+                // **Urgent, stat, or neither, on the tapper's word** (#1649):
+                // `Tasks::apply` asks `authorize` and the limits again.
+                "urgent" | "stat" | "not_urgent" => act
+                    .action
+                    .parse::<vilago_core::Action>()
+                    .and_then(|a| vilago_core::mark(a, tapper.clone())),
+                // **A tag, added or taken off** (#2080, §4): `Tasks::apply` asks
+                // the note's rule under the lock.
+                "tag" | "untag" => tag_from_tap(&row, &act),
+                _ => vilago_core::act_from(&act.action, act.note.clone(), to, Vec::new()),
+            };
+            let built = match built {
+                Ok(a) => a,
+                Err(why) => {
+                    refuse(home, &ctx, msg, &who, &act.id, &timeline, None, why).await?;
+                    continue;
+                }
+            };
+            // **Written only while the tap is still allowed** (#1529, B7;
+            // #1618): the row was read before this tap's awaits, and a close or
+            // a withdraw from elsewhere may have landed since. `Tasks::apply`
+            // asks `authorize`, and the state table, again under the store's
+            // lock.
+            #[cfg(test)]
+            before_a_tap_writes_here(home);
+            match rule.parse::<vilago_core::Action>() {
+                Ok(action) => tasks.apply(
+                    &act.id,
+                    &where_,
+                    &who,
+                    action,
+                    built,
+                    Some(&st.registry),
+                    None,
+                ),
+                Err(_) => Err(vilago_core::ApplyRefused::Not(format!(
+                    "unknown act {rule:?}"
+                ))),
             }
-            "notes" => notes_from_tap(&act),
-            // **Given to an agent** (#1022 PR 7): the child is made here, and
-            // the item records the yes -- to an offer, or to its own "Give it
-            // to…" -- which its card says.
-            "hand" | "offer" => match away {
-                Some(why) => Err(why),
-                None => hand_from_tap(home, &tasks, &st.registry, &row, tapper, &act, to.as_ref()),
-            },
-            // **An older card's comment is a note** (#1071, LLD §3), checked
-            // as a comment is: its person's item, from their own chat.
-            "comment" => vilago_core::act_from("note", act.note.clone(), None, Vec::new()),
-            // **Urgent, stat, or neither, on the tapper's word** (#1649):
-            // `Tasks::apply` asks `authorize` and the limits again.
-            "urgent" | "stat" | "not_urgent" => act
-                .action
-                .parse::<vilago_core::Action>()
-                .and_then(|a| vilago_core::mark(a, tapper.clone())),
-            // **A tag, added or taken off** (#2080, §4): `Tasks::apply` asks
-            // the note's rule under the lock.
-            "tag" | "untag" => tag_from_tap(&row, &act),
-            _ => vilago_core::act_from(&act.action, act.note.clone(), to, Vec::new()),
-        };
-        let built = match built {
-            Ok(a) => a,
-            Err(why) => {
-                refuse(home, &ctx, msg, &who, &act.id, &timeline, None, why).await?;
-                continue;
-            }
-        };
-        // **Written only while the tap is still allowed** (#1529, B7;
-        // #1618): the row was read before this tap's awaits, and a close or
-        // a withdraw from elsewhere may have landed since. `Tasks::apply`
-        // asks `authorize`, and the state table, again under the store's
-        // lock.
-        #[cfg(test)]
-        before_a_tap_writes_here(home);
-        let wrote = match rule.parse::<vilago_core::Action>() {
-            Ok(action) => tasks.apply(
-                &act.id,
-                &where_,
-                &who,
-                action,
-                built.clone(),
-                Some(&st.registry),
-                None,
-            ),
-            Err(_) => Err(vilago_core::ApplyRefused::Not(format!(
-                "unknown act {rule:?}"
-            ))),
         };
         let tr = match wrote {
             Ok(tr) => tr,
@@ -1034,7 +1114,7 @@ async fn apply_card_acts(
                 None,
                 EventKind::Task {
                     id: act.id.clone(),
-                    act: built,
+                    act: tr.act,
                 },
             ),
             "a tap's move",

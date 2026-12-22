@@ -24,12 +24,19 @@
 //! B's own sequence numbers, timestamps and extension mapping, because leg A's
 //! extension ids mean something else on leg B.
 //!
+//! Live camera video travels as H.264 from the phone to the vendor.
+//! A compatible phone can also receive the agent's cached VP8 icon
+//! in the audio stream's media group. Only the phone sees that track.
+//!
 //! Requires `webrtc 0.17`. Earlier versions do not send RFC 7675 consent checks
 //! while media is flowing, and the vendor — which answers `a=ice-lite` — ends
 //! the call at thirty seconds. See
 //! [the spike](../../../docs/spikes/2026-09-19-thirty-seconds.md).
 
+mod backend;
 mod peer;
+
+pub use peer::glow::Glow;
 
 /// **When the greeting says it is still waiting for the phone leg** (#1322),
 /// and how long a call never heard must last before its caller is told
@@ -85,26 +92,70 @@ mod the_log {
 /// The endpoint is configuration rather than a constant: the harness resolves
 /// it from `[realtime]`, which exists so an install whose agents chat through
 /// one vendor can still answer the phone through another.
+///
+/// The configured protocol takes precedence over the model prefix.
 pub struct Realtime {
-    base_url: String,
-    /// [`Secret`](vilago_core::Secret): no `Debug` here today, and the type
-    /// rather than that absence is what keeps it out of a formatter later.
-    key: vilago_core::Secret,
     model: String,
+    backend: std::sync::Arc<dyn backend::Backend>,
+    glow: Option<std::sync::Arc<Glow>>,
 }
 
 impl Realtime {
+    pub fn supports_video(&self) -> bool {
+        !self.backend.capabilities().video.is_empty()
+    }
+
+    pub fn with_glow(mut self, glow: std::sync::Arc<Glow>) -> Self {
+        self.glow = Some(glow);
+        self
+    }
+
     pub fn new(
         base_url: impl Into<String>,
-        key: impl Into<vilago_core::Secret>,
+        key: impl Into<vilago_core::openai_key::Key>,
         model: impl Into<String>,
     ) -> Self {
+        let model = model.into();
+        let backend = vilago_core::calls::CallBackend::select(None, &model);
+        Self::with_backend(base_url, key, model, backend)
+    }
+
+    pub fn with_backend(
+        base_url: impl Into<String>,
+        key: impl Into<vilago_core::openai_key::Key>,
+        model: String,
+        backend: vilago_core::calls::CallBackend,
+    ) -> Self {
+        Self::with_backend_model(base_url, key, model, backend, None)
+    }
+
+    /// The voice model selects the protocol unless explicitly configured.
+    /// Only Live has a second model for delegated work.
+    pub fn with_backend_model(
+        base_url: impl Into<String>,
+        key: impl Into<vilago_core::openai_key::Key>,
+        model: String,
+        backend: vilago_core::calls::CallBackend,
+        backend_model: Option<&str>,
+    ) -> Self {
+        use std::sync::Arc;
+        use vilago_core::calls::CallBackend;
+        let backend: Arc<dyn backend::Backend> =
+            match backend {
+                CallBackend::OpenaiRealtime => Arc::new(
+                    peer::openai_realtime::OpenAiRealtime::new(base_url, key, model.clone()),
+                ),
+                CallBackend::OpenaiLive => Arc::new(peer::openai_live::OpenAiLive::new(
+                    base_url,
+                    key,
+                    model.clone(),
+                    backend_model,
+                )),
+            };
         Self {
-            // Trailing slash trimmed here rather than at every use, the same
-            // way `vilago-openai` does it.
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            key: key.into(),
-            model: model.into(),
+            model,
+            backend,
+            glow: None,
         }
     }
 }
@@ -119,16 +170,9 @@ impl Calls for Realtime {
         ringing: Ringing,
         tools: std::sync::Arc<dyn vilago_core::ToolSurface>,
     ) -> Taking<'_> {
-        Box::pin(async move {
-            peer::bridge(
-                ringing,
-                tools,
-                &self.base_url,
-                self.key.expose(),
-                &self.model,
-            )
-            .await
-        })
+        Box::pin(
+            async move { peer::bridge(ringing, tools, &*self.backend, self.glow.clone()).await },
+        )
     }
 
     fn dial(
@@ -140,9 +184,8 @@ impl Calls for Realtime {
             peer::dial(
                 ringing,
                 tools,
-                self.base_url.clone(),
-                self.key.clone(),
-                self.model.clone(),
+                std::sync::Arc::clone(&self.backend),
+                self.glow.clone(),
             )
             .await
         })
@@ -379,10 +422,11 @@ mod tests {
         }
     }
 
+    /// The endpoint's normalising is the backend's now
+    /// (`openai_realtime`'s test of the same name).
     #[test]
-    fn the_endpoint_is_configuration_and_is_normalised() {
+    fn a_call_vendor_is_named_by_its_model() {
         let r = Realtime::new("https://api.openai.com/v1/", "k", "gpt-realtime-2.1");
-        assert_eq!(r.base_url, "https://api.openai.com/v1");
         assert_eq!(r.name(), "gpt-realtime-2.1");
     }
 }

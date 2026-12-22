@@ -1732,7 +1732,8 @@ mod tests {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
-        let page: u64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let page: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let page = page as u64;
         drop(c);
         let size = fs::metadata(&path).unwrap().len();
         assert!(size > 4 * page, "tables past the first page");

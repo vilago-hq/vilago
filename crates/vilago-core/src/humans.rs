@@ -204,8 +204,11 @@ pub struct Instance {
     #[serde(default)]
     pub address: String,
     /// **The name shown with the serial, when its person gave it one** --
-    /// the `Reviewer` of `Reviewer - j3`. `None` shows the number word, `Tri
-    /// - j3`. The serial is permanent and is what everything keys on (owner,
+    /// the `Reviewer` of `Reviewer - j3`. Since #2222 a new agent is given
+    /// the next name on the list ([`crate::naming::LIST`]) the same way, and
+    /// stored. `None` shows the number word, `Tri - j3`: an agent past the
+    /// list's hundredth, an envoy, or one made before the list that has not
+    /// yet been renamed. The serial is permanent and is what everything keys on (owner,
     /// 2026-09-24: "keep the serial numbers, but OK for users to change the
     /// text name"), and it is never part of this: the two are put together
     /// only when shown (`naming::compose`, #1299). Set only through
@@ -223,6 +226,28 @@ pub struct Instance {
     /// its line is as before.
     #[serde(default, skip_serializing_if = "AgentKind::is_agent")]
     pub kind: AgentKind,
+    /// **When its person paused it** (#2214), in seconds since the epoch;
+    /// `None` when it answers. A paused agent takes no turn and speaks to
+    /// nobody, and what comes for it waits. Absent from its line when empty,
+    /// so a line written before this reads as before; a build from before
+    /// this keeps it in `rest` and ignores it -- a rollback un-pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<u64>,
+    /// **The name it had before the one-time rename to a list name** (#2222,
+    /// the owner, 20 Dec 2026): the number word, `Du` for `j2`. Kept only
+    /// while the notice of the rename is owed, so the notice can name it
+    /// (#2299): [`Humans::notice_told`] clears it, and so does
+    /// [`Humans::forget_told_old_names`] at load. It finds nobody
+    /// ([`Humans::agent_written`] never reads it). Absent for an agent that
+    /// was never renamed that way or has been told, and an older build keeps
+    /// it in `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub former_name: Option<String>,
+    /// **Its person has not yet been told of that rename** (#2222): one line
+    /// in their one-to-one, sent once and then cleared. Absent when there is
+    /// nothing to say, so an older build ignores it.
+    #[serde(default, skip_serializing_if = "not_set")]
+    pub notice_due: bool,
     /// **Fields this build does not know, kept and written back** (#676).
     /// An older build reading a file a newer one wrote dropped them at its
     /// next write -- a rollback across #655 would have erased every recorded
@@ -230,6 +255,10 @@ pub struct Instance {
     /// struct: one that was would be carried in here for ever.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+fn not_set(b: &bool) -> bool {
+    !*b
 }
 
 impl Instance {
@@ -334,6 +363,21 @@ pub struct Registry {
     /// keeps it in `rest`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visitors: Vec<Visitor>,
+    /// **The highest number each prefix has ever given** (#2214): `{"j":
+    /// 12}`. Never lowered, and raised in the same write that adds the
+    /// instance, so removing the agent with the highest serial does not let
+    /// the next one take it -- a name that has been in a room, a task and a
+    /// timeline is not given to something else. Absent from a file written
+    /// before this ([`Self::seed_serials_given`] fills it).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub serials_given: std::collections::BTreeMap<String, u32>,
+    /// **When the one-time rename of default-named agents ran** (#2222), in
+    /// seconds since the epoch: the marker that keeps a restart, a rollback
+    /// or a change to the list from renaming anybody again
+    /// ([`Self::rename_defaults`]). Absent until it has run, and an older
+    /// build keeps it in `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_defaults_at: Option<u64>,
     /// **Fields this build does not know, kept and written back** (#676).
     /// An older build reading a file a newer one wrote dropped them at its
     /// next write -- a rollback across #655 would have erased every recorded
@@ -723,6 +767,15 @@ impl Registry {
         let written = written.trim();
         let among: Vec<&Instance> = among.into_iter().collect();
         let is = |s: &str| s.eq_ignore_ascii_case(written);
+        // **Only when one agent has it**: two people's agents may each be
+        // called Ariel, and a bare Ariel is then nobody's.
+        let only = |hit: &dyn Fn(&Instance) -> bool| -> Option<&'a Instance> {
+            let mut hits = among.iter().filter(|i| hit(i));
+            match (hits.next(), hits.next()) {
+                (Some(one), None) => Some(*one),
+                _ => None,
+            }
+        };
         among
             .iter()
             .find(|i| {
@@ -736,6 +789,13 @@ impl Registry {
                     .find_map(|s| among.iter().find(|i| i.agent.0.eq_ignore_ascii_case(s)))
             })
             .copied()
+            // **The bare name** (#2222): `Ariel` for `Ariel - j13`. After
+            // every form with a serial, so what was written with one never
+            // reads as another agent's name.
+            .or_else(|| only(&|i| is(&self.name_of(&i.agent))))
+        // **Never a name it had before** (#2299): after the one-time rename
+        // to a list name, `Du` is an unknown name like any other. A form that
+        // carries the serial (`Du - j2`) found j2 above, by its number.
     }
 
     /// **A task's party as a person reads it**: an agent by [`Humans::shown`],
@@ -1162,11 +1222,215 @@ impl Registry {
             name: None,
             key: None,
             kind: AgentKind::Agent,
+            paused_at: None,
+            former_name: None,
+            notice_due: false,
             rest: Default::default(),
         };
         if !self.instances.iter().any(|i| i.key() == inst.key()) {
+            self.raise_serials_given(&inst.agent.0);
             self.instances.push(inst);
         }
+    }
+
+    /// **The name `human`'s next agent is given** (#2222): the first on
+    /// [`crate::naming::LIST`] that none of their agents is called now,
+    /// ASCII case aside and by the name part, never the serial. `None` once
+    /// all hundred are in use, and the number word carries on.
+    pub fn list_name_for(&self, human: &HumanId) -> Option<&'static str> {
+        let names: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|i| &i.human == human)
+            .map(|i| self.name_of(&i.agent))
+            .collect();
+        crate::naming::next_list_name(names.iter().map(String::as_str))
+    }
+
+    /// **Store a list name for an agent just made** (#2222), as if its
+    /// person had given it: stored, so that changing the list never renames
+    /// anybody. Only an ordinary agent with no name; an envoy's name follows
+    /// its group. The name given, or `None` when nothing was.
+    pub fn give_list_name(&mut self, key: &InstanceKey) -> Option<String> {
+        let at = self
+            .instances
+            .iter()
+            .position(|i| i.key() == *key && i.name.is_none() && i.kind.is_agent())?;
+        let name = self.list_name_for(&key.human)?;
+        self.instances[at].name = Some(name.to_string());
+        Some(name.to_string())
+    }
+
+    /// **The one-time rename of every agent that still has a default name**
+    /// (#2222; the owner, 20 Dec 2026): per person, the oldest first (by
+    /// serial number), each the next unused list name. Only an ordinary
+    /// agent with no stored name whose serial gives a number word; one its
+    /// person named is never touched.
+    ///
+    /// **Once**: [`Self::renamed_defaults_at`] is set when it runs, and
+    /// nothing runs after it, so a restart, a rollback or a longer list
+    /// renames nobody. Each agent keeps what it was called
+    /// ([`Instance::former_name`]) and is owed a notice. What it did, as
+    /// `(who, was, is now)`, for the caller to save and log.
+    pub fn rename_defaults(&mut self, now: u64) -> Vec<(InstanceKey, String, String)> {
+        if self.renamed_defaults_at.is_some() {
+            return Vec::new();
+        }
+        let mut people: Vec<HumanId> = Vec::new();
+        for i in &self.instances {
+            if !people.contains(&i.human) {
+                people.push(i.human.clone());
+            }
+        }
+        let mut done = Vec::new();
+        for person in people {
+            let mut agents: Vec<(u32, usize)> = self
+                .instances
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| {
+                    i.human == person
+                        && i.name.is_none()
+                        && i.kind.is_agent()
+                        && crate::naming::word_for(&i.agent.0).is_some()
+                })
+                .filter_map(|(at, i)| Some((crate::naming::number(&i.agent.0)?, at)))
+                .collect();
+            agents.sort();
+            for (_, at) in agents {
+                let Some(name) = self.list_name_for(&person) else {
+                    break;
+                };
+                let was = self.name_of(&self.instances[at].agent);
+                let inst = &mut self.instances[at];
+                inst.name = Some(name.to_string());
+                inst.former_name = Some(was.clone());
+                inst.notice_due = true;
+                done.push((inst.key(), was, name.to_string()));
+            }
+        }
+        self.renamed_defaults_at = Some(now);
+        done
+    }
+
+    /// **Who is owed the one line about their agent's rename** (#2222), with
+    /// the name it had.
+    pub fn notices_due(&self) -> Vec<(InstanceKey, String)> {
+        self.instances
+            .iter()
+            .filter(|i| i.notice_due)
+            .filter_map(|i| Some((i.key(), i.former_name.clone()?)))
+            .collect()
+    }
+
+    /// **That line was sent** (#2222): it is never owed again, and the old
+    /// name is forgotten with it (#2299).
+    pub fn notice_told(&mut self, key: &InstanceKey) {
+        if let Some(i) = self.instances.iter_mut().find(|i| i.key() == *key) {
+            i.notice_due = false;
+            i.former_name = None;
+        }
+    }
+
+    /// **Forget every old name whose notice is not owed** (#2299): what an
+    /// install whose people were told before this keeps in `former_name`.
+    /// `true` when one was dropped, so the caller saves once; a second call
+    /// changes nothing.
+    pub fn forget_told_old_names(&mut self) -> bool {
+        let mut dropped = false;
+        for i in self.instances.iter_mut().filter(|i| !i.notice_due) {
+            dropped |= i.former_name.take().is_some();
+        }
+        dropped
+    }
+
+    /// **Note that `serial` has been given** (#2214): the mark for its
+    /// prefix is raised to its number, never lowered. A serial that is not a
+    /// prefix and a number (a hand-made name) changes nothing.
+    pub fn raise_serials_given(&mut self, serial: &str) {
+        let digits = serial.len() - serial.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let (prefix, n) = serial.split_at(serial.len() - digits);
+        let Ok(n) = n.parse::<u32>() else { return };
+        if prefix.is_empty() {
+            return;
+        }
+        let at = self.serials_given.entry(prefix.to_string()).or_insert(0);
+        *at = (*at).max(n);
+    }
+
+    /// **Fill in the marks an install without them has** (#2214): the
+    /// registry's own serials and every `extra` one -- the serial-named
+    /// folders still under `h/<person>/` and `removed/<person>/`, which
+    /// remember an agent the registry has lost. `true` when a mark rose, so
+    /// the caller saves once; a second call changes nothing.
+    pub fn seed_serials_given(&mut self, extra: impl IntoIterator<Item = String>) -> bool {
+        let before = self.serials_given.clone();
+        let own: Vec<String> = self.instances.iter().map(|i| i.agent.0.clone()).collect();
+        for s in own.iter().cloned().chain(extra) {
+            self.raise_serials_given(&s);
+        }
+        self.serials_given != before
+    }
+
+    /// **The next number for `prefix`** (#2214): one past the highest of the
+    /// registry's, the mark and `also` -- serials something else still
+    /// remembers, such as an existing folder. Never one already given.
+    pub fn next_serial_number(&self, prefix: &str, also: impl IntoIterator<Item = String>) -> u32 {
+        let taken: Vec<String> = self
+            .instances
+            .iter()
+            .map(|i| i.agent.0.clone())
+            .chain(also)
+            .collect();
+        let marked = self.serials_given.get(prefix).copied().unwrap_or(0);
+        crate::naming::next_number(prefix, &taken).max(marked + 1)
+    }
+
+    /// **Pause `key`** at `now`, or `false` when there is no such agent or
+    /// it is paused already (a second pause keeps the first's time).
+    pub fn pause(&mut self, key: &InstanceKey, now: u64) -> bool {
+        match self.instances.iter_mut().find(|i| i.key() == *key) {
+            Some(i) if i.paused_at.is_none() => {
+                i.paused_at = Some(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// **Resume `key`**: `false` when there is no such agent or it was not
+    /// paused.
+    pub fn resume(&mut self, key: &InstanceKey) -> bool {
+        match self.instances.iter_mut().find(|i| i.key() == *key) {
+            Some(i) if i.paused_at.is_some() => {
+                i.paused_at = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// **Whether `key` is paused** (#2214). An agent that is not here is
+    /// not.
+    pub fn is_paused(&self, key: &InstanceKey) -> bool {
+        self.instances
+            .iter()
+            .any(|i| &i.key() == key && i.paused_at.is_some())
+    }
+
+    /// **Whether the agent on `account` is paused** (#2214).
+    pub fn account_is_paused(&self, account: u32) -> bool {
+        self.instances
+            .iter()
+            .any(|i| i.account == account && i.paused_at.is_some())
+    }
+
+    /// **Take `key` out of the registry** (#2214), keeping the high-water
+    /// mark. Gives the instance back, or `None` when there was none.
+    pub fn remove_instance(&mut self, key: &InstanceKey) -> Option<Instance> {
+        let at = self.instances.iter().position(|i| i.key() == *key)?;
+        self.raise_serials_given(&key.agent.0);
+        Some(self.instances.remove(at))
     }
 
     /// Each person's name as the room renders it, **disambiguated**.
@@ -2034,7 +2298,9 @@ mod who_runs_this_install {
                 ("scout - Leader", Some(&scout)),
                 ("nobody - Tri", None),
                 ("Tri - nobody", None),
-                ("Area51", None),
+                // The bare name, since #2222.
+                ("Area51", Some(&j3)),
+                ("Leader", Some(&scout)),
             ] {
                 assert_eq!(found(written), want.map(|a| a.0.clone()), "{written:?}");
             }
@@ -2246,5 +2512,355 @@ mod visitors {
             "Zoe\u{0308} \u{674E}"
         );
         assert_eq!(named(&"a".repeat(80)).shown_name().chars().count(), 40);
+    }
+}
+
+/// **Pausing, and serials that are not given twice** (#2214).
+#[cfg(test)]
+mod pause_and_serials {
+    use super::*;
+
+    fn with(agents: &[&str]) -> Registry {
+        let mut r = Registry::default();
+        let yuki = r.add_human("yuki", "Yuki", "yuki@x");
+        for (i, a) in agents.iter().enumerate() {
+            r.add_instance(&yuki, a, 10 + i as u32, &format!("{a}@x"));
+        }
+        r
+    }
+
+    fn key(agent: &str) -> InstanceKey {
+        InstanceKey::new("yuki", agent)
+    }
+
+    /// Remove the highest agent and make another: it is not given the
+    /// number back.
+    #[test]
+    fn removing_the_highest_serial_does_not_free_it() {
+        let mut r = with(&["j1", "j2", "j3"]);
+        assert!(r.remove_instance(&key("j3")).is_some());
+        assert_eq!(r.next_serial_number("j", Vec::new()), 4);
+    }
+
+    /// An install from before the mark has none, and a folder that is
+    /// still there keeps its number taken.
+    #[test]
+    fn a_registry_without_the_mark_is_seeded_from_what_is_left_on_disk() {
+        let mut r: Registry = serde_json::from_str(
+            r#"{"humans":[{"id":"yuki","display":"Yuki","prefix":"j","addresses":["yuki@x"]}],
+                "instances":[{"human":"yuki","agent":"j1","account":3}]}"#,
+        )
+        .unwrap();
+        assert!(r.serials_given.is_empty());
+        assert_eq!(r.next_serial_number("j", ["j7".to_string()]), 8);
+        assert!(r.seed_serials_given(["j7".to_string(), "notaserial".into()]));
+        assert_eq!(r.serials_given.get("j"), Some(&7));
+        assert_eq!(r.next_serial_number("j", Vec::new()), 8);
+        assert!(
+            !r.seed_serials_given(Vec::<String>::new()),
+            "a second seed changes nothing"
+        );
+    }
+
+    /// The mark is never lowered, and it is written into the file that
+    /// stores the registry.
+    #[test]
+    fn the_mark_only_goes_up_and_is_stored() {
+        let mut r = with(&["j1", "j2"]);
+        r.raise_serials_given("j1");
+        assert_eq!(r.serials_given.get("j"), Some(&2));
+        let back: Registry = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.serials_given, r.serials_given);
+    }
+
+    /// A pause is recorded once, cleared by a resume, and a line without
+    /// it reads as not paused. An older build keeps the field in `rest`.
+    #[test]
+    fn pausing_twice_keeps_the_first_time_and_resume_clears_it() {
+        let mut r = with(&["j1"]);
+        assert!(!r.is_paused(&key("j1")));
+        assert!(r.pause(&key("j1"), 100));
+        assert!(!r.pause(&key("j1"), 200), "already paused");
+        assert_eq!(r.instances[0].paused_at, Some(100));
+        assert!(r.is_paused(&key("j1")) && r.account_is_paused(10));
+        assert!(r.resume(&key("j1")));
+        assert!(!r.resume(&key("j1")));
+        assert!(!r.is_paused(&key("j1")));
+        assert!(!serde_json::to_string(&r).unwrap().contains("paused_at"));
+        assert!(!r.pause(&key("j9"), 1), "no such agent");
+    }
+}
+
+/// **Friendly names for agents** (#2222, the owner, 19-20 Dec 2026): a new
+/// agent takes the next unused name on the list, and every agent still
+/// called by its number is renamed once.
+#[cfg(test)]
+mod list_names {
+    use super::*;
+
+    fn people(serials: &[(&str, &str)]) -> Registry {
+        let mut r = Registry::default();
+        r.add_human("yuki", "Yuki", "yuki@x");
+        r.add_human("sam", "Sam", "sam@x");
+        for (n, (who, serial)) in serials.iter().enumerate() {
+            r.add_instance(&HumanId(who.to_string()), serial, n as u32 + 1, "a@x");
+        }
+        r
+    }
+
+    fn key(who: &str, serial: &str) -> InstanceKey {
+        InstanceKey::new(who, serial)
+    }
+
+    fn name_of(r: &Registry, serial: &str) -> String {
+        r.name_of(&AgentId(serial.into()))
+    }
+
+    /// **The next agent gets Ariel, the one after Nisse**; a taken name is
+    /// skipped whatever its case, a freed one is given again, and the list
+    /// is each person's own.
+    #[test]
+    fn the_next_agent_takes_the_first_free_name() {
+        let mut r = people(&[
+            ("yuki", "j1"),
+            ("yuki", "j2"),
+            ("yuki", "j3"),
+            ("sam", "s1"),
+        ]);
+        let yuki = HumanId("yuki".into());
+        assert_eq!(r.list_name_for(&yuki), Some("Ariel"), "nobody has one");
+        assert_eq!(
+            r.give_list_name(&key("yuki", "j1")).as_deref(),
+            Some("Ariel")
+        );
+        assert_eq!(name_of(&r, "j1"), "Ariel");
+        assert_eq!(
+            r.shown(&AgentId("j1".into())),
+            "Ariel - j1",
+            "stored, name first"
+        );
+        assert_eq!(
+            r.give_list_name(&key("yuki", "j2")).as_deref(),
+            Some("Nisse")
+        );
+        // Sam's list is Sam's: Ariel again.
+        assert_eq!(
+            r.give_list_name(&key("sam", "s1")).as_deref(),
+            Some("Ariel")
+        );
+        // A name its person gave counts, in any case, and the serial doesn't.
+        assert!(r.rename(&AgentId("j3".into()), Some("brownie".into())));
+        r.add_instance(&yuki, "j4", 9, "j4@x");
+        assert_eq!(
+            r.give_list_name(&key("yuki", "j4")).as_deref(),
+            Some("Tomte")
+        );
+        // Removing an agent frees its name.
+        r.instances.retain(|i| i.agent.0 != "j1");
+        r.add_instance(&yuki, "j5", 10, "j5@x");
+        assert_eq!(
+            r.give_list_name(&key("yuki", "j5")).as_deref(),
+            Some("Ariel")
+        );
+    }
+
+    /// **Named already is named**: an agent that has a name keeps it, and a
+    /// second call gives nothing.
+    #[test]
+    fn an_agent_with_a_name_is_not_given_another() {
+        let mut r = people(&[("yuki", "j1")]);
+        assert!(r.give_list_name(&key("yuki", "j1")).is_some());
+        assert_eq!(r.give_list_name(&key("yuki", "j1")), None);
+        assert_eq!(name_of(&r, "j1"), "Ariel");
+        assert_eq!(
+            r.give_list_name(&key("yuki", "nobody")),
+            None,
+            "no such agent"
+        );
+    }
+
+    /// **Past the hundredth the Esperanto number carries on**, as today.
+    #[test]
+    fn once_the_list_is_used_the_number_word_carries_on() {
+        let mut r = people(&[]);
+        let yuki = HumanId("yuki".into());
+        for n in 1..=100u32 {
+            let serial = format!("j{n}");
+            r.add_instance(&yuki, &serial, n, "a@x");
+            assert!(r.give_list_name(&key("yuki", &serial)).is_some(), "{n}");
+        }
+        assert_eq!(name_of(&r, "j100"), "Ivaldi", "the last of the dwarves");
+        r.add_instance(&yuki, "j101", 101, "a@x");
+        assert_eq!(r.list_name_for(&yuki), None);
+        assert_eq!(r.give_list_name(&key("yuki", "j101")), None);
+        assert_eq!(name_of(&r, "j101"), "Cent unu");
+        assert_eq!(r.shown(&AgentId("j101".into())), "Cent unu - j101");
+    }
+
+    /// **An envoy is not an agent that gets a list name**: its name follows
+    /// its group.
+    #[test]
+    fn an_envoy_is_given_no_list_name() {
+        let mut r = people(&[("yuki", "e1")]);
+        r.set_instance_kind(&key("yuki", "e1"), AgentKind::Envoy);
+        assert_eq!(r.give_list_name(&key("yuki", "e1")), None);
+        assert!(r.rename_defaults(5).is_empty());
+        assert_eq!(r.instances[0].name, None);
+    }
+
+    /// **Existing default-named agents are renamed once, oldest first**,
+    /// whatever order the registry holds them in; a self-named agent keeps
+    /// its name; a person who already has Ariel gets Nisse first.
+    #[test]
+    fn default_named_agents_are_renamed_once_oldest_first() {
+        let mut r = people(&[
+            ("yuki", "j3"),
+            ("yuki", "j1"),
+            ("yuki", "j2"),
+            ("yuki", "j10"),
+            ("sam", "s1"),
+            ("sam", "s2"),
+        ]);
+        assert!(r.rename(&AgentId("j10".into()), Some("Sam".into())));
+        assert!(r.rename(&AgentId("s2".into()), Some("Ariel".into())));
+        let done = r.rename_defaults(1234);
+        assert_eq!(
+            done,
+            vec![
+                (key("yuki", "j1"), "Unu".into(), "Ariel".into()),
+                (key("yuki", "j2"), "Du".into(), "Nisse".into()),
+                (key("yuki", "j3"), "Tri".into(), "Brownie".into()),
+                (key("sam", "s1"), "Unu".into(), "Nisse".into()),
+            ]
+        );
+        assert_eq!(r.renamed_defaults_at, Some(1234));
+        assert_eq!(r.shown(&AgentId("j1".into())), "Ariel - j1");
+        assert_eq!(name_of(&r, "j10"), "Sam", "a name it was given stays");
+        assert_eq!(name_of(&r, "s2"), "Ariel", "so does Sam's Ariel");
+        assert_eq!(name_of(&r, "s1"), "Nisse", "and Sam's next is Nisse");
+        assert_eq!(r.instances.iter().filter(|i| i.notice_due).count(), 4);
+        // **Once only**: a new default-named agent, a second start and a
+        // longer list change nobody.
+        r.add_instance(&HumanId("yuki".into()), "j11", 20, "a@x");
+        assert!(r.rename_defaults(9999).is_empty());
+        assert_eq!(r.renamed_defaults_at, Some(1234), "the marker stays");
+        assert_eq!(name_of(&r, "j11"), "Dek unu");
+    }
+
+    /// **A rename keeps each agent's serial, and what it was called while the
+    /// notice is owed**; told, both the notice and the old name are gone
+    /// (#2299).
+    #[test]
+    fn a_renamed_agent_remembers_its_old_name_only_until_it_is_told_of() {
+        let mut r = people(&[("yuki", "j2")]);
+        r.rename_defaults(1);
+        assert_eq!(r.instances[0].agent.0, "j2");
+        assert_eq!(r.instances[0].former_name.as_deref(), Some("Du"));
+        assert_eq!(r.notices_due(), vec![(key("yuki", "j2"), "Du".to_string())]);
+        r.notice_told(&key("yuki", "j2"));
+        assert!(r.notices_due().is_empty());
+        assert_eq!(
+            r.instances[0].former_name, None,
+            "the old name does not outlast the notice"
+        );
+    }
+
+    /// **Only the new name and the serial find the agent** (#2299): the old
+    /// name, bare, is nobody, whether the notice is owed or told; written with
+    /// the serial (`Du - j2`) it still finds j2 by its number.
+    #[test]
+    fn the_old_name_finds_nobody_and_the_new_one_and_the_serial_do() {
+        let mut r = people(&[("yuki", "j1"), ("yuki", "j2")]);
+        r.rename_defaults(1);
+        let found =
+            |r: &Registry, w: &str| r.agent_written(w, &r.instances).map(|i| i.agent.0.clone());
+        for (written, want) in [
+            ("j2", Some("j2")),
+            ("Nisse - j2", Some("j2")),
+            ("nisse", Some("j2")),
+            ("Nisse", Some("j2")),
+            ("Du", None),
+            ("du", None),
+            ("Du - j2", Some("j2")),
+            ("j2 - Du", Some("j2")),
+            ("Ariel", Some("j1")),
+            ("Ariel - j1", Some("j1")),
+            ("Unu", None),
+            ("Tri", None),
+            ("Nobody", None),
+        ] {
+            assert_eq!(found(&r, written).as_deref(), want, "{written:?}");
+        }
+        // Told of the rename, the same: the old name is nobody's.
+        r.notice_told(&key("yuki", "j1"));
+        r.notice_told(&key("yuki", "j2"));
+        for old in ["Du", "du", "Unu"] {
+            assert_eq!(found(&r, old), None, "{old:?} after the notice");
+        }
+        // A name a person gives is a real name, old or not: j1 is now called
+        // Du by its person.
+        assert!(r.rename(&AgentId("j1".into()), Some("Du".into())));
+        assert_eq!(found(&r, "Du").as_deref(), Some("j1"));
+        assert_eq!(
+            found(&r, "Du - j2").as_deref(),
+            Some("j2"),
+            "the serial still finds j2"
+        );
+        // Two agents of two people are called Ariel: a bare Ariel is nobody's.
+        let mut both = people(&[("yuki", "j1"), ("sam", "s1")]);
+        both.give_list_name(&key("yuki", "j1"));
+        both.give_list_name(&key("sam", "s1"));
+        assert_eq!(found(&both, "Ariel"), None, "ambiguous");
+        assert_eq!(found(&both, "Ariel - s1").as_deref(), Some("s1"));
+    }
+
+    /// **A person's own rename keeps no alias** (#2299): `Nisse` was j2's
+    /// list name, and after `rename(j2, "Bob")` it finds nobody, and nor does
+    /// `Du`, which j2 never answered to again once its person named it.
+    #[test]
+    fn a_persons_own_rename_leaves_no_old_name_to_find() {
+        let mut r = people(&[("yuki", "j2")]);
+        r.rename_defaults(1);
+        r.notice_told(&key("yuki", "j2"));
+        assert!(r.rename(&AgentId("j2".into()), Some("Bob".into())));
+        let found = |w: &str| r.agent_written(w, &r.instances).map(|i| i.agent.0.clone());
+        assert_eq!(found("Bob").as_deref(), Some("j2"));
+        assert_eq!(found("Nisse"), None, "its list name is not kept");
+        assert_eq!(found("Du"), None, "nor its number word");
+        assert_eq!(r.instances[0].former_name, None);
+        // A person's rename of an agent that was never list-renamed.
+        let mut plain = people(&[("yuki", "j3")]);
+        assert!(plain.rename(&AgentId("j3".into()), Some("Bob".into())));
+        assert_eq!(
+            plain
+                .agent_written("Tri", &plain.instances)
+                .map(|i| i.agent.0.as_str()),
+            None
+        );
+    }
+
+    /// **The new fields and the marker are absent until used**, so a file
+    /// is unchanged until somebody is renamed, and a file written before
+    /// this loads.
+    #[test]
+    fn a_registry_written_before_list_names_still_loads() {
+        let old = r#"{"human":"yuki","agent":"j3","account":3,"address":"j3@x"}"#;
+        let i: Instance = serde_json::from_str(old).expect("loads");
+        assert_eq!((i.former_name, i.notice_due), (None, false));
+        let out = serde_json::to_string(&serde_json::from_str::<Instance>(old).unwrap()).unwrap();
+        assert!(
+            !out.contains("former_name") && !out.contains("notice_due"),
+            "{out}"
+        );
+        let r = Registry::default();
+        assert!(!serde_json::to_string(&r)
+            .unwrap()
+            .contains("renamed_defaults_at"));
+        let mut r = people(&[("yuki", "j1")]);
+        r.rename_defaults(7);
+        let back: Registry = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.renamed_defaults_at, Some(7));
+        assert_eq!(back.instances[0].former_name.as_deref(), Some("Unu"));
+        assert!(back.instances[0].notice_due);
     }
 }

@@ -79,8 +79,11 @@ const PART_MAX: usize = 2048;
 /// device sign-in is offered on this install, which goes first where both
 /// are (the design's order).
 pub(crate) fn by_code(home: &Path, id: &str) -> bool {
-    catalog::find(id)
-        .is_some_and(|e| code_ready(home, &e) && ponto_device::client_id(home, &e).is_none())
+    catalog::find(id).is_some_and(|e| by_code_for(home, &e))
+}
+
+fn by_code_for(home: &Path, e: &Entry) -> bool {
+    code_ready(home, e) && ponto_device::client_id(home, e).is_none()
 }
 
 /// **Whether `e` can be signed in to through the browser here**: it has a
@@ -2839,11 +2842,18 @@ mod tests {
         let p = Fake::new(&document(), TOKENS);
         let tap = json!({"v": 1, "kind": "ponto.sign_in", "request": "0123456789abcdef",
             "catalog": "gmail", "rule": "ask_before_changes", "groups": false});
-        let gmail = || catalog::find("gmail").unwrap();
-        assert!(!by_code(&home, "gmail") && !code_ready(&home, &gmail()));
-        let why = start(&home, &yuki(), "0123456789abcdef", gmail(), &tap, p.clone())
-            .await
-            .unwrap_err();
+        let gmail = catalog::google_gmail_mcp();
+        assert!(!by_code_for(&home, &gmail) && !code_ready(&home, &gmail));
+        let why = start(
+            &home,
+            &yuki(),
+            "0123456789abcdef",
+            gmail.clone(),
+            &tap,
+            p.clone(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             why.contains("isn't registered on this install yet"),
             "{why}"
@@ -2854,12 +2864,13 @@ mod tests {
             "[ponto.client_ids]\ngoogle-workspace = \"123-op.apps.googleusercontent.com\"\n",
         )
         .unwrap();
-        assert!(!by_code(&home, "gmail"), "its id, but no secret");
+        assert!(!by_code_for(&home, &gmail), "its id, but no secret");
         let kept = ponto_device::app_secret(&home, "google-workspace");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, "GOCSPX-op-secret-do-not-print\n").unwrap();
-        assert!(by_code(&home, "gmail"));
-        let card = start(&home, &yuki(), "0123456789abcdef", gmail(), &tap, p.clone())
+        assert!(by_code_for(&home, &gmail));
+        assert!(!by_code(&home, "gmail"), "off the service list");
+        let card = start(&home, &yuki(), "0123456789abcdef", gmail, &tap, p.clone())
             .await
             .unwrap();
         assert_eq!(card["kind"], "ponto.authorize");
@@ -2931,7 +2942,7 @@ mod tests {
             )
         );
         assert_eq!(
-            ponto_device::refresh_secret(&home, &c)
+            ponto_device::refresh_secret_with_google(&home, &c)
                 .map(|s| s.expose().to_string())
                 .as_deref(),
             Some("GOCSPX-op-secret-do-not-print"),

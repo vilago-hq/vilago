@@ -114,9 +114,8 @@ bin = "/path/to/the/real/claude/binary"
 
 # ── Calls ───────────────────────────────────────────────────────────────────
 #
-# The vendor that answers the phone. WITHOUT THIS SECTION NO AGENT CAN TAKE A
-# CALL -- it will hang up immediately and say so in the chat, which is better
-# than ringing out, but it is not the same as being configured.
+# The vendor that answers the phone for people without their own OpenAI key
+# in Setup. Without either, calls are declined with a message in chat.
 #
 # Separate from [providers] on purpose. A realtime voice session is not a chat
 # completion endpoint: it speaks a different protocol, and this is not a thing
@@ -125,10 +124,10 @@ bin = "/path/to/the/real/claude/binary"
 # OpenAI -- which is the case this section exists for.
 #
 # [realtime]
-# # Both optional; these are the defaults, and the only endpoint and model this
-# # has been measured against.
+# # Both are optional. For voice only, set model to "gpt-realtime-2.1".
+# # The defaults support the caller's camera.
 # base_url = "https://api.openai.com/v1"
-# model = "gpt-realtime-2.1"
+# model = "gpt-live-1.2"
 #
 # # One of these two. A file holding the key, one line, relative to $VILAGO_HOME:
 # api_key_file = "secrets/openai"

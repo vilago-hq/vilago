@@ -670,9 +670,7 @@ async fn join_as_a_person(
 
     eprintln!(
         "first-run: the person is {}",
-        ctx.get_config(deltachat::config::Config::ConfiguredAddr)
-            .await?
-            .unwrap_or_default()
+        ctx.get_primary_self_addr().await.unwrap_or_default()
     );
 
     // This returns once the joiner's half is under way; the handshake finishes

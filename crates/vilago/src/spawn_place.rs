@@ -186,6 +186,14 @@ pub(crate) struct SpawnedCli {
     /// end themselves: Claude Code in `say` (step 1), Codex in the wait that
     /// owns its run (step 1b).
     pub(crate) stop: Option<vilago_core::stop::Stop>,
+    /// **A handle it's given is a session to fork, not resume** (#2256 PR 3,
+    /// D4): Claude Code's `--fork-session`, Codex's `exec fork`. With none,
+    /// a new session starts, as without it.
+    pub(crate) fork: bool,
+    /// **Where the turn's plan events are handed up** (#2256 D9), read from
+    /// `RATE_SEEN` when the CLI is built, as `stop` is from `TURN_STOP`: the
+    /// ask runs on a blocking thread, which task-locals don't reach.
+    pub(crate) rate: Option<crate::holds::Seen>,
 }
 
 /// **How long a spawned CLI waits on one tool call** (deploy's review of
@@ -625,6 +633,9 @@ pub(crate) struct Start<'a> {
     pub(crate) spawn: Spawn,
     pub(crate) ctx: vilago_tools::CtxFn,
     pub(crate) observe: vilago_tools::ObserveFn,
+    /// **The turn forks its session** (#2256 PR 3, D4): the handle it's
+    /// handed is the trunk's, which its CLI forks rather than resumes.
+    pub(crate) fork: bool,
 }
 
 /// A spawned turn, started: the runtime to ask, the tools its server
@@ -653,6 +664,10 @@ pub(crate) struct Started {
     /// **And its grant on the proxy** (Ponto step 3), when one runs: its
     /// environment's proxy credentials stop working with it.
     pub(crate) end_proxy: Option<crate::proxy::Lease>,
+    /// **And its hold on its agent's notes** (#2256 PR 7), on a task's turn
+    /// that took it: another of the agent's tasks runs without them until
+    /// this turn ends.
+    pub(crate) end_memory: Option<crate::memory_lock::MemoryLock>,
 }
 
 /// **A spawned CLI's sandbox behind the wall, where it's up** (Ponto step
@@ -1032,6 +1047,7 @@ impl Place {
                 },
             ctx,
             observe,
+            fork,
         } = s;
         // **Offered what its grant allows** (#589), as a routed turn is
         // (`Surface::granted`); `Registry::call` is still what refuses.
@@ -1330,6 +1346,16 @@ impl Place {
         // **The CLI's environment, behind the proxy when one runs** (Ponto
         // step 3): made once, at its start, and its grant held for the turn.
         let mut environment = spawned_env(home, key, humans, requester, reduced || visitor, conv);
+        // **One task at a time writes the agent's own notes** (#2256 PR 7):
+        // a task's turn on Claude with auto memory on takes the agent's
+        // memory lock, or runs with auto memory off. A throwaway config's
+        // turn has it off already (`memory_here`), so takes nothing.
+        let end_memory = if matches!(cli, Cli::Claude) && crate::memory_lock::takes_the_lock(phase)
+        {
+            crate::memory_lock::for_a_task(home, key, &mut environment)
+        } else {
+            None
+        };
         let asker = crate::held::Asker {
             conv: conv.clone(),
             turn: turn_id.clone(),
@@ -1444,6 +1470,8 @@ impl Place {
             sandbox: sb,
             ceiling: phase.ceiling(),
             stop: crate::turn::TURN_STOP.try_with(Clone::clone).ok().flatten(),
+            fork,
+            rate: crate::turn::RATE_SEEN.try_with(Clone::clone).ok().flatten(),
         };
         // **Both spawned CLIs end their own process when the turn is stopped**
         // (#1296): Claude Code's `say` sees the token between slices of its
@@ -1499,6 +1527,7 @@ impl Place {
             end_shims,
             end_daemon,
             end_proxy,
+            end_memory,
         })
     }
 }
@@ -1762,6 +1791,8 @@ mod chrome_through_the_launcher {
             sandbox: vilago_sandbox::Sandbox::new().build().expect("a sandbox"),
             ceiling: std::time::Duration::from_secs(60),
             stop: None,
+            rate: None,
+            fork: false,
         }
     }
 
@@ -2621,6 +2652,8 @@ mod phase_bounds_the_cli {
                 sandbox: vilago_sandbox::Sandbox::new().build().ok()?,
                 ceiling: std::time::Duration::from_secs(60),
                 stop: None,
+                rate: None,
+                fork: false,
             },
             sock: vilago_mcp::Endpoint {
                 path: "/run/vilago/this-turn.sock".into(),
@@ -2672,6 +2705,8 @@ mod phase_bounds_the_cli {
                 sandbox: sb.build().expect("a ruleset"),
                 ceiling: std::time::Duration::from_secs(60),
                 stop: None,
+                rate: None,
+                fork: false,
             },
             sock: vilago_mcp::Endpoint {
                 path: "/run/vilago/this-turn.sock".into(),
@@ -3022,6 +3057,35 @@ mod phase_bounds_the_cli {
         );
     }
 
+    /// The actual tool lists, including the short ones sent through OpenRouter.
+    #[test]
+    fn report_bug_and_its_skill_reach_all_three_runtimes() {
+        use vilago_core::skills;
+        let claude = served_tools(&Phase::Answer, Cli::Claude, false);
+        assert!(claude.offered_names().contains(&"report_bug"));
+        let cfg = vilago_core::test_support::scratch("report-plugin").join("config");
+        let plugin = skills::plugin_dir(&cfg);
+        skills::seed(&plugin, skills::SKILLS).unwrap();
+        let skill = std::fs::read_to_string(plugin.join("skills/report-a-bug/SKILL.md")).unwrap();
+        let description = skills::description(&skill).unwrap();
+        let listing = format!("report-a-bug: {description}");
+
+        let codex = served_tools(&Phase::Answer, Cli::Codex, false);
+        assert!(codex.offered_names().contains(&"report_bug"));
+        assert!(codex
+            .offered()
+            .any(|t| t.name == "read_skill" && t.description.contains(&listing)));
+        let routed = vilago_tools::routed_defs(&Phase::Answer.registry_for(false));
+        assert!(routed.iter().any(|t| t.name == "report_bug"));
+        assert!(
+            routed
+                .iter()
+                .any(|t| t.name == "read_skill" && t.description.contains(&listing)),
+            "the routed tool lost the bug skill"
+        );
+        assert!(description.contains("offer") && description.contains("Vilago itself fails"));
+    }
+
     /// **The skills plugin is loaded when it is there, and not when it is
     /// not** (#405). The skills moved out of the read-write config dir into a
     /// read-only plugin; `argv` points the CLI at it only once `seed` has
@@ -3107,6 +3171,8 @@ mod building_a_spawned_cli_command {
             sandbox: vilago_sandbox::Sandbox::new().build().ok()?,
             ceiling: std::time::Duration::from_secs(60),
             stop: None,
+            rate: None,
+            fork: false,
         })
     }
 
@@ -3140,6 +3206,8 @@ mod building_a_spawned_cli_command {
             sandbox,
             ceiling: std::time::Duration::from_secs(60),
             stop: None,
+            rate: None,
+            fork: false,
         };
         let out = cli
             .command(
@@ -4460,6 +4528,8 @@ mod a_cli_past_its_ceiling {
             sandbox: sb.build().expect("a ruleset"),
             ceiling,
             stop: None,
+            rate: None,
+            fork: false,
         }
     }
 
@@ -4603,6 +4673,37 @@ mod a_cli_past_its_ceiling {
         assert!(format!("{e:#}").contains("no answer within"), "{e:#}");
         assert!(!sleep.trim().is_empty(), "the stand-in started its sleep");
         assert!(gone(sleep.trim()), "the sleep it started outlived the kill");
+    }
+
+    /// **A codex fork's fallback gets what's left of the turn** (j2's review
+    /// of #2288, 3): one deadline for both runs, as Claude's has. The fork
+    /// takes 3 s of a 4.5 s deadline and fails; the new thread would take 3
+    /// more, so it's killed. With a new deadline of its own it answered.
+    #[test]
+    fn a_codex_forks_fallback_gets_only_the_time_thats_left() {
+        let Some((d, mut cli)) = a_cli(
+            "codex-fork-left",
+            "if [ \"$1\" = exec ] && [ \"$2\" = --help ]; then\n\
+             printf 'Commands:\\n  resume  Resume\\n  fork    Fork\\n  help    Help\\n'; exit 0; fi\n\
+             cat > /dev/null\nsleep 3\n\
+             if [ \"$2\" = fork ]; then echo 'Error: no rollout found' >&2; exit 1; fi\n\
+             printf '{\"type\":\"thread.started\",\"thread_id\":\"t-new\"}\\n'\n\
+             printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\\n'",
+        ) else {
+            return;
+        };
+        cli.ceiling = std::time::Duration::from_secs(4);
+        cli.fork = true;
+        let c = codex(cli, &d);
+        let t = std::time::Instant::now();
+        let r = vilago_core::Runtime::ask(&c, ask(Some("t-trunk")));
+        let took = t.elapsed();
+        let _ = std::fs::remove_dir_all(&d);
+        let e = r
+            .map(|a| a.text)
+            .expect_err("the fallback ran past the turn's deadline");
+        assert!(format!("{e:#}").contains("no answer within"), "{e:#}");
+        assert!(took < std::time::Duration::from_secs(6), "took {took:?}");
     }
 
     /// **A codex run is in `SPAWNED` while it runs, and not after** (#585), so
@@ -4956,6 +5057,8 @@ mod conformance_on_the_clis {
             sandbox: sb.build().expect("a ruleset"),
             ceiling: Phase::Answer.ceiling(),
             stop: None,
+            rate: None,
+            fork: false,
         };
         let report = match cli {
             Cli::Claude => {

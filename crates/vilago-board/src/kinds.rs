@@ -198,7 +198,11 @@ pub const CARD_KINDS: &[CardKind] = &[
     // **What's left for a tag** (#2080, §4): asked from a seat card, and
     // answered with its counts.
     typed("left", Sender::Both { answer: "open" }).tap(),
+    // **An ended row's notes, asked when it is opened** (#2221 part F3):
+    // answered with its details in `row`.
+    typed("rowNotes", Sender::Both { answer: "row" }).tap(),
     typed("facts", Sender::Harness),
+    typed("factsDelta", Sender::Harness),
     typed("page", Sender::Harness),
     typed("refused", Sender::Harness),
     // **An envoy's notes** (`docs/envoy-wire-format.md`, #971).
@@ -211,15 +215,22 @@ pub const CARD_KINDS: &[CardKind] = &[
     card("agentconfig.ask_job", AgentPages).flow(),
     card("agentconfig.ask_models", AgentPages).flow(),
     card("agentconfig.ask_picture", AgentPages).flow(),
+    // **Pause, resume, remove** (#2214): the taps on an agent's page, and
+    // what it is told of each; the counts the Remove page shows are asked.
+    card("agentconfig.ask_removal", AgentPages).flow(),
     card("agentconfig.ask_soul", AgentPages).flow(),
     card("agentconfig.ask_speeds", AgentPages).flow(),
     card("agentconfig.color", AgentPages).flow(),
     card("agentconfig.create", AgentPages).flow(),
     card("agentconfig.icon", AgentPages).flow(),
     card("agentconfig.job_set", AgentPages).flow(),
+    card("agentconfig.pause", AgentPages).flow(),
     card("agentconfig.prefs", AgentPages).flow(),
+    card("agentconfig.remove", AgentPages).flow(),
+    card("agentconfig.resume", AgentPages).flow(),
     card("agentconfig.soul_set", AgentPages).flow(),
     harness("agentconfig.facts"),
+    harness("agentconfig.changed").flow(),
     harness("agentconfig.created").flow(),
     harness("agentconfig.creating").flow(),
     harness("agentconfig.icon_saved").flow(),
@@ -227,6 +238,7 @@ pub const CARD_KINDS: &[CardKind] = &[
     harness("agentconfig.job_saved").flow(),
     harness("agentconfig.models").flow(),
     harness("agentconfig.picture_is").flow(),
+    harness("agentconfig.removal").flow(),
     harness("agentconfig.result").flow(),
     harness("agentconfig.soul").flow(),
     harness("agentconfig.soul_saved").flow(),

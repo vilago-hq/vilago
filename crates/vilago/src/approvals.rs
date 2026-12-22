@@ -1102,6 +1102,7 @@ mod a_key_to_paste {
             operation: None,
             store: None,
             paste: paste.then(|| PasteOf {
+                policy: vilago_proxy::PASTE_POLICY,
                 name: "PASTE_TRY".into(),
                 places: vec!["value".into()],
                 listed: false,
@@ -1615,10 +1616,7 @@ pub(crate) mod deciding {
             )
             .await
             .unwrap();
-        serde_json::from_str::<Vec<serde_json::Value>>(&raw)
-            .unwrap()
-            .into_iter()
-            .map(|u| crate::cards::unsigned(u["payload"].clone()))
+        crate::cards::test_views(&raw)
             .filter(|p| p["kind"] == kind || p["type"] == kind)
             .collect()
     }

@@ -38,8 +38,40 @@ fn create(to: Party) -> TaskAct {
         parent: None,
         titled_by: None,
         raised_from: None,
+        from_their_words: false,
         tags: Vec::new(),
     }
+}
+
+#[test]
+fn a_hand_records_their_words_without_changing_the_fold() {
+    let made = NewRow {
+        by: Some(agent("j1")),
+        to: agent("j3"),
+        ..Default::default()
+    }
+    .made(1, 100);
+    let moved = Transition {
+        act: TaskAct::reassigned(agent("j5")),
+        seq: 2,
+        ..made.clone()
+    };
+    let old = [made, moved];
+    let tagged = old.each_ref().map(|hand| {
+        let mut line = serde_json::to_value(hand).unwrap();
+        assert!(line["act"].get("from_their_words").is_none());
+        assert_eq!(
+            serde_json::from_value::<Transition>(line.clone()).unwrap(),
+            *hand
+        );
+        line["act"]["from_their_words"] = true.into();
+        let read: Transition = serde_json::from_value(line.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), line);
+        read
+    });
+    let id = &old[0].id;
+    assert_eq!(Row::fold(&old, id), Row::fold(&tagged, id));
+    assert_eq!(crate::handoffs_since_a_person(&tagged, id), 2);
 }
 
 #[test]
@@ -144,13 +176,8 @@ fn a_reassignment_moves_which_party_is_on_the_hook() {
     let id = TaskId("t4".into());
     t.append(&id, &conv, Some(yuki()), create(agent("j2")))
         .unwrap();
-    t.append(
-        &id,
-        &conv,
-        Some(yuki()),
-        TaskAct::Reassigned { to: agent("j1") },
-    )
-    .unwrap();
+    t.append(&id, &conv, Some(yuki()), TaskAct::reassigned(agent("j1")))
+        .unwrap();
 
     assert!(
         t.for_party(&agent("j2")).unwrap().is_empty(),

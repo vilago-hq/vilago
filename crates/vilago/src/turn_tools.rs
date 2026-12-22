@@ -150,7 +150,15 @@ pub(crate) fn tool_wiring(w: Wiring<'_>) -> (vilago_tools::CtxFn, vilago_tools::
     let mkept = envoys_kept_out.clone();
     let mothers = others.to_vec();
     let mhere = here.cloned();
+    let assignment = crate::work::WORK_ASSIGNMENT.try_with(|s| *s).ok();
     let mtask = task.cloned();
+    // **The rows this agent's other work turns run** (#2256 PR 4, D10), for
+    // `task_act`'s refusal: a work turn's only, asked at each call.
+    let siblings: Option<vilago_tools::SiblingsFn> = mtask.clone().map(|task| {
+        let (home, key) = (home.to_path_buf(), key.clone());
+        std::sync::Arc::new(move || crate::work::siblings::running_beside(&home, &key, &task))
+            as vilago_tools::SiblingsFn
+    });
     // **A turn's tools record its own moves** (#1296): a work turn's, so the
     // work lane's watch doesn't stop it on a cancel it made itself (step 1);
     // and an answer turn's, so a stopped one's `Stopped` line names only the
@@ -536,6 +544,7 @@ pub(crate) fn tool_wiring(w: Wiring<'_>) -> (vilago_tools::CtxFn, vilago_tools::
             here: mhere.clone(),
             asked_by: masked.clone(),
             task: mtask.clone(),
+            siblings: siblings.clone(),
             seated,
             follows: mfollows.clone(),
             // The SAME directory the spawned runtime confines an agent to, so a
@@ -597,6 +606,10 @@ pub(crate) fn tool_wiring(w: Wiring<'_>) -> (vilago_tools::CtxFn, vilago_tools::
             memory: Memory::open(&mhome, &mkey).expect("open memory"),
             tasks: {
                 let tasks = vilago_core::Tasks::open(&tasks_root).expect("open tasks");
+                let tasks = match (&mtask, assignment) {
+                    (Some(id), Some(seq)) => tasks.working_on(id.clone(), seq),
+                    _ => tasks,
+                };
                 match &own_moves {
                     Some(own) => tasks.with_own_moves(own.clone()),
                     None => tasks,
@@ -696,8 +709,8 @@ pub(crate) const MAIL_NOT_HERE: &str = "Your person's mail isn't read where othe
 
 /// **A turn's mail read** (#1863): its person's mail where the chat is
 /// private to them ([`crate::turn_spawned::private_here`]), else refused
-/// before anything is read, saying so. `search_mail`, `read_mail` and the
-/// `mxr` shim's `mail_json` all read through it.
+/// before anything is read, saying so. `search_mail`, `read_mail`,
+/// `save_attachment` and the `mxr` shim's `mail_json` all read through it.
 pub(crate) fn mail_read_for(
     home: &Path,
     person: &vilago_core::HumanId,
@@ -727,7 +740,7 @@ mod mail_in_a_group {
     use vilago_tools::{MailAsk, Registry, Requester, ToolCtx};
 
     /// **In a group with others, no mail tool reads anything** (#1863):
-    /// `search_mail`, `read_mail` and `mail_json`, the shell's `mxr`, are
+    /// `search_mail`, `read_mail`, `save_attachment` and the shell's `mail_json` are
     /// each refused with the sentence, and the read behind them is never
     /// asked. In a private chat, each is answered by it.
     #[test]
@@ -748,6 +761,10 @@ mod mail_in_a_group {
         let calls = [
             ("search_mail", serde_json::json!({"query": "invoice"})),
             ("read_mail", serde_json::json!({"id": "m1"})),
+            (
+                "save_attachment",
+                serde_json::json!({"id": "m1", "index": 1}),
+            ),
             ("mail_json", serde_json::json!({"cmd": "status"})),
         ];
         for (tool, args) in &calls {
@@ -769,7 +786,7 @@ mod mail_in_a_group {
             let out = r.call(&c, tool, args);
             assert!(out.text().contains("Acme"), "{tool}: {}", out.text());
         }
-        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(asked.load(Ordering::SeqCst), calls.len());
     }
 }
 
@@ -840,6 +857,7 @@ mod a_calendar_read_in_a_group {
 const PRIVATE_READS: &[&str] = &[
     "search_mail",
     "read_mail",
+    "save_attachment",
     "read_calendar",
     "mail_json",
     "bluesky_read",
@@ -1279,7 +1297,10 @@ mod what_a_turns_tools_reach {
         std::fs::write(home.join("config.toml"), provider).unwrap();
         let said = asks_for_a_picture(&a_turn_on_the_homes_config(&home));
         assert!(said.contains("key_from = \"openrouter\""), "{said}");
-        assert!(!said.contains("add OpenRouter from chat"), "{said}");
+        assert!(
+            !said.contains("add OpenRouter or OpenAI from chat"),
+            "{said}"
+        );
 
         let broken = call_scratch("images-broken");
         std::fs::write(
@@ -1300,7 +1321,10 @@ mod what_a_turns_tools_reach {
         )
         .unwrap();
         let said = asks_for_a_picture(&a_turn_on_the_homes_config(&bare));
-        assert!(said.contains("add OpenRouter from chat"), "{said}");
+        assert!(
+            said.contains("add OpenRouter or OpenAI from chat"),
+            "{said}"
+        );
 
         // OpenRouter's address but no key to borrow: naming it in `key_from`
         // would not work, so the general answer again.
@@ -1312,7 +1336,10 @@ mod what_a_turns_tools_reach {
         )
         .unwrap();
         let said = asks_for_a_picture(&a_turn_on_the_homes_config(&keyless));
-        assert!(said.contains("add OpenRouter from chat"), "{said}");
+        assert!(
+            said.contains("add OpenRouter or OpenAI from chat"),
+            "{said}"
+        );
     }
 
     /// **A borrowed key never reaches another address** (#508). `[images]`
@@ -2957,6 +2984,10 @@ mod what_a_turns_tools_reach {
         for (tool, args) in [
             ("search_mail", serde_json::json!({"query": "invoice"})),
             ("read_mail", serde_json::json!({"id": "m1"})),
+            (
+                "save_attachment",
+                serde_json::json!({"id": "m1", "index": 1}),
+            ),
         ] {
             let said = vilago_tools::Registry::standard().call(&ctx, tool, &args);
             assert!(

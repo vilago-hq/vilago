@@ -5,9 +5,9 @@
 //! - a **serial** — `j1`, `j2` — the human's first initial and a number. This
 //!   is the [`AgentId`](crate::AgentId): short, typed often, and what appears in
 //!   paths, config and addressing.
-//! - a **display name** — `Unu - j1` — its name and then its serial, which is
-//!   what a person sees in a chat. The name is its number in Esperanto until
-//!   its person gives it another; the serial stays whatever it is called.
+//! - a **display name** — `Ariel - j1` — its name and then its serial, which is
+//!   what a person sees in a chat. New agents take the first free name on
+//!   [`LIST`]. The serial stays the same when the name changes.
 //!
 //! **The name first** (Yuki, 2026-10-28, #1299): a person reads an agent by
 //! what it is called, and the serial is the part they type. Composed here
@@ -28,6 +28,143 @@
 //! aloud, and it should not read as an English word that means something else
 //! in a room. Esperanto numerals are regular, so the mapping stays mechanical
 //! at any size rather than becoming a table someone has to extend.
+//!
+//! **Why the list, from 19 Dec 2026.** The owner wanted friendlier names than
+//! a number, however pronounceable: a new agent now takes the first name on
+//! [`LIST`] that none of its person's agents is called, and the Esperanto
+//! number carries on once the hundred are used. Fairies, house spirits and
+//! Norse dwarves, all folklore, Shakespeare or Drayton's 1627 *Nymphidia*, so
+//! free to use, and none clearly a man's or a woman's. The name is **stored**
+//! when the agent is made, as if its person had given it: were the list to
+//! replace [`word_for`], every agent would be renamed at the next start, and
+//! a later change to the list would rename them again. The agents that
+//! predate the list were renamed once, behind a marker
+//! ([`Humans::rename_defaults`](crate::Humans::rename_defaults)), and the
+//! number word they had still finds them.
+
+/// **The hundred friendly names, in the order they are given.** The owner
+/// chose the names on 19 Dec 2026 and reordered the first ten on 20 Dec 2026.
+/// Ariel, Nisse, Brownie, Tomte and Puck come first, followed by Pease,
+/// Moth, Blossom, Cobweb and Mustardseed.
+///
+/// The list draws on Shakespeare's fairies, house spirits, Queen Mab's maids,
+/// kinds of fairy, then Norse dwarves spelled plainly. Names owned by
+/// companies or estates are left out on purpose, and so are dwarf names that
+/// mean something grim or read as Tolkien's. Stored names survive reordering.
+pub const LIST: [&str; 100] = [
+    "Ariel",
+    "Nisse",
+    "Brownie",
+    "Tomte",
+    "Puck",
+    "Pease",
+    "Moth",
+    "Blossom",
+    "Cobweb",
+    "Mustardseed",
+    "Hob",
+    "Menehune",
+    "Kodama",
+    "Kobold",
+    "Heinzel",
+    "Domovoi",
+    "Duende",
+    "Lutin",
+    "Follet",
+    "Tonttu",
+    "Bwbach",
+    "Aziza",
+    "Bucca",
+    "Spriggan",
+    "Muryan",
+    "Hop",
+    "Mop",
+    "Drop",
+    "Pip",
+    "Trip",
+    "Skip",
+    "Tib",
+    "Pinch",
+    "Pin",
+    "Tick",
+    "Quick",
+    "Jin",
+    "Win",
+    "Pixie",
+    "Sprite",
+    "Wisp",
+    "Nixie",
+    "Robin",
+    "Pillywiggin",
+    "Gnome",
+    "Sylph",
+    "Zashiki",
+    "Haltija",
+    "Ellyll",
+    "Elf",
+    "Nori",
+    "Ori",
+    "Dori",
+    "Fili",
+    "Kili",
+    "Oin",
+    "Austri",
+    "Vestri",
+    "Nordri",
+    "Sudri",
+    "Nyi",
+    "Nidi",
+    "Dis",
+    "Vitr",
+    "Litr",
+    "Nyr",
+    "Thekk",
+    "Frosti",
+    "Bifur",
+    "Yngvi",
+    "Alf",
+    "Ai",
+    "Anar",
+    "Vindalf",
+    "Fundin",
+    "Har",
+    "Hefti",
+    "Vili",
+    "Hanar",
+    "Frar",
+    "Loni",
+    "Jari",
+    "Gloi",
+    "Skirfir",
+    "Virfir",
+    "Hornbori",
+    "Draupnir",
+    "Regin",
+    "Andvari",
+    "Brokk",
+    "Eitri",
+    "Sindri",
+    "Alvis",
+    "Nabbi",
+    "Lofar",
+    "Berling",
+    "Grer",
+    "Veig",
+    "Nyrad",
+    "Ivaldi",
+];
+
+/// **The first name on [`LIST`] that none of `taken` is**, ASCII case aside:
+/// what a person's next agent is called. `None` once every one is taken,
+/// when the Esperanto number carries on. Per person: the caller passes the
+/// names that person's agents have, so a freed name is given again and a
+/// person with none gets `Ariel`.
+pub fn next_list_name<'a>(taken: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    let taken: Vec<&str> = taken.into_iter().collect();
+    LIST.iter()
+        .copied()
+        .find(|n| !taken.iter().any(|t| t.trim().eq_ignore_ascii_case(n)))
+}
 
 /// The Esperanto numerals this builds from. Regular above twenty, which is the
 /// property that keeps this mechanical.
@@ -376,6 +513,59 @@ pub fn next_number(prefix: &str, existing: impl IntoIterator<Item = impl AsRef<s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The list is a hundred distinct names**, in the owner's order, and
+    /// none reads as a number word or carries a space (they are typed).
+    #[test]
+    fn the_list_is_a_hundred_distinct_names_in_order() {
+        assert_eq!(LIST.len(), 100);
+        let mut seen = std::collections::BTreeSet::new();
+        for n in LIST {
+            assert!(seen.insert(n.to_lowercase()), "{n} twice");
+            assert!(n.chars().all(|c| c.is_ascii_alphabetic()), "{n} is plain");
+            assert!(
+                n.chars().next().unwrap().is_uppercase(),
+                "{n} is capitalised"
+            );
+            assert!(
+                (1..=9999).all(|k| esperanto(k).as_deref() != Some(&n.to_lowercase())),
+                "{n} is a number word"
+            );
+        }
+        assert_eq!(
+            LIST[..10],
+            [
+                "Ariel",
+                "Nisse",
+                "Brownie",
+                "Tomte",
+                "Puck",
+                "Pease",
+                "Moth",
+                "Blossom",
+                "Cobweb",
+                "Mustardseed"
+            ]
+        );
+        assert_eq!(LIST[50], "Nori", "the dwarves are 51 to 100");
+        assert_eq!(LIST[99], "Ivaldi");
+    }
+
+    /// **The next free name**: the first not taken, case aside; `None` when
+    /// all are.
+    #[test]
+    fn the_next_list_name_is_the_first_one_not_taken() {
+        assert_eq!(next_list_name([]), Some("Ariel"));
+        assert_eq!(next_list_name(["Tri", "Du"]), Some("Ariel"));
+        assert_eq!(next_list_name(["ariel", " NISSE "]), Some("Brownie"));
+        assert_eq!(
+            next_list_name(["Nisse"]),
+            Some("Ariel"),
+            "a freed name comes back"
+        );
+        assert_eq!(next_list_name(LIST), None);
+        assert_eq!(next_list_name(LIST[..99].iter().copied()), Some("Ivaldi"));
+    }
 
     /// **Another agent's serial goes too, where nobody is there to refuse
     /// it** (#1301): a name saved before #1300, or one following a group. A

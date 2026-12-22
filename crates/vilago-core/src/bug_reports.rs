@@ -525,16 +525,80 @@ pub fn screen(title: &str, body: &str, private: &Private) -> Screened {
     s
 }
 
-/// **The footer the harness writes under a report**: what an agent can't
-/// know for itself. On the card too, so its person reads it.
-pub fn footer(version: &str, commit: &str, runtime: &str, model: &str, at: u64) -> String {
+/// Only new issues on the public tracker use Vilago's bug form. The
+/// container tells us nothing about its host or how it was installed.
+#[derive(Clone, Copy)]
+pub enum Footer {
+    Plain,
+    BugForm { built_from_source: bool },
+}
+
+const VERSION: &str = "### Vilago version\n\n";
+const SOURCE: &str = "\n\n### How it was installed\n\nBuilt from source";
+
+/// What the harness writes under the draft, on the card and in the post.
+pub fn footer(
+    version: &str,
+    commit: &str,
+    runtime: &str,
+    model: &str,
+    at: u64,
+    style: Footer,
+) -> String {
     let when = chrono::DateTime::from_timestamp(at as i64, 0)
         .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| at.to_string());
-    format!(
-        "---\nvilago {version}, commit {commit} · runtime {runtime}, model {model} · {when} UTC \
-         · filed by an agent through report_bug"
-    )
+    let version = format!("vilago {version}, commit {commit}");
+    let details = format!(
+        "runtime {runtime}, model {model} · {when} UTC · filed by an agent through report_bug"
+    );
+    match style {
+        Footer::Plain => format!("---\n{version} · {details}"),
+        Footer::BugForm { built_from_source } => {
+            let install = if built_from_source { SOURCE } else { "" };
+            format!("{VERSION}{version}{install}\n\n---\n{details}")
+        }
+    }
+}
+
+/// The three answers in the public bug form, in order. Never silently
+/// discard a preamble or merge a fourth section into a different field.
+pub fn sections(body: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = body.strip_prefix("### ")?.split("\n### ");
+    let mut answer = |label: &str| {
+        let (heading, value) = parts.next()?.split_once('\n')?;
+        let value = value.trim();
+        (heading.trim_end() == label && !value.is_empty()).then_some(value)
+    };
+    let steps = answer("What you did")?;
+    let expected = answer("What you expected")?;
+    let actual = answer("What happened")?;
+    parts.next().is_none().then_some((steps, expected, actual))
+}
+
+/// Use the field ids in .github/ISSUE_TEMPLATE/bug_report.yml. A card
+/// keeps its exact footer across upgrades, so an old one gets a plain
+/// link too. GitHub documents text prefills. Offer the known install
+/// option as well, leaving both required dropdowns for the person to check.
+fn form_link(title: &str, body: &str, footer: &str) -> Option<String> {
+    let (steps, expected, actual) = sections(body)?;
+    let (version, details) = footer.strip_prefix(VERSION)?.split_once("\n\n---\n")?;
+    let (version, install) = match version.strip_suffix(SOURCE) {
+        Some(version) => (version, "&install=Built%20from%20source"),
+        None => (version, ""),
+    };
+    if version.contains('\n') {
+        return None;
+    }
+    Some(format!(
+        "https://github.com/{ISSUE_REPO}/issues/new?title={}&template=bug_report.yml\
+         &version={}{install}&steps={}&expected={}&actual={}",
+        encoded(title),
+        encoded(version),
+        encoded(steps),
+        encoded(expected),
+        encoded(&format!("{actual}\n\n---\n{details}"))
+    ))
 }
 
 /// **`s` as a URL's query value**: every byte but the unreserved ones,
@@ -550,9 +614,8 @@ fn encoded(s: &str) -> String {
         .collect()
 }
 
-/// **The prefilled new-issue link**: `repo`'s new-issue page with the title
-/// and the body and footer filled in, at most [`LINK_MAX`] bytes. A body too
-/// long for it is cut at a line, and ends with [`CUT`].
+/// The public bug form when it fits, otherwise a plain new issue.
+/// Both carry the title, draft and footer within the same byte limit.
 pub fn new_issue_link(repo: &str, title: &str, body: &str, footer: &str) -> String {
     new_issue_link_cut(repo, title, body, footer).0
 }
@@ -581,6 +644,13 @@ fn most(n: usize, fits: impl Fn(usize) -> bool) -> Option<usize> {
 /// a line where it can be, else at a word, so one long line isn't cut to
 /// nothing.
 pub fn new_issue_link_cut(repo: &str, title: &str, body: &str, footer: &str) -> (String, bool) {
+    // Never cut a required field out of the form. Fall back to the
+    // plain draft first, then use the same line and word limits as before.
+    if repo == ISSUE_REPO {
+        if let Some(link) = form_link(title, body, footer).filter(|l| l.len() <= LINK_MAX) {
+            return (link, false);
+        }
+    }
     let link = |body: &str| {
         format!(
             "https://github.com/{repo}/issues/new?title={}&body={}",
@@ -884,7 +954,14 @@ mod tests {
     /// #2092, 3), and the link says it was cut.
     #[test]
     fn one_long_line_is_cut_at_a_word() {
-        let f = footer("0.1.0", "7e9e0d2", "claude-code", "sonnet", 1);
+        let f = footer(
+            "0.1.0",
+            "7e9e0d2",
+            "claude-code",
+            "sonnet",
+            1,
+            Footer::Plain,
+        );
         let long = "word ".repeat(3_000);
         let (l, cut) = new_issue_link_cut("someone/example", "Long", long.trim_end(), &f);
         assert!(cut);
@@ -898,7 +975,14 @@ mod tests {
     #[test]
     fn the_footer_says_version_commit_runtime_model_and_when() {
         assert_eq!(
-            footer("0.1.0", "7e9e0d2", "claude-code", "sonnet", 1_795_983_060),
+            footer(
+                "0.1.0",
+                "7e9e0d2",
+                "claude-code",
+                "sonnet",
+                1_795_983_060,
+                Footer::Plain
+            ),
             "---\nvilago 0.1.0, commit 7e9e0d2 · runtime claude-code, model sonnet · 2026-11-29 \
              20:11 UTC · filed by an agent through report_bug"
         );
@@ -908,29 +992,66 @@ mod tests {
     /// line to fit, saying so.
     #[test]
     fn the_link_carries_the_report_and_fits() {
-        let decode = |s: &str| {
-            let mut out = Vec::new();
-            let b = s.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'%' {
-                    out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
-                    i += 3;
-                } else {
-                    out.push(b[i]);
-                    i += 1;
-                }
-            }
-            String::from_utf8(out).unwrap()
-        };
         let part = |link: &str, name: &str| {
-            let q = link.split_once('?').unwrap().1;
-            q.split('&')
-                .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
-                .map(decode)
+            url::Url::parse(link)
                 .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == name)
+                .unwrap_or_else(|| panic!("missing {name} in {link}"))
+                .1
+                .into_owned()
         };
-        let f = footer("0.1.0", "7e9e0d2", "claude-code", "sonnet", 1);
+        let draft = "### What you did\n1. Tap & wait.\n2. Retry.\n\n\
+                     ### What you expected\nA ✓\n\n### What happened\nNothing? #1";
+        let form_footer = footer(
+            "0.1.0",
+            "7e9e0d2",
+            "m",
+            "n",
+            1_795_983_060,
+            Footer::BugForm {
+                built_from_source: true,
+            },
+        );
+        let form_footer = form_footer.as_str();
+        let l = new_issue_link(ISSUE_REPO, "A card & a ✓", draft, form_footer);
+        assert_eq!(part(&l, "template"), "bug_report.yml");
+        assert_eq!(part(&l, "title"), "A card & a ✓");
+        assert_eq!(part(&l, "version"), "vilago 0.1.0, commit 7e9e0d2");
+        assert_eq!(part(&l, "install"), "Built from source");
+        assert_eq!(part(&l, "steps"), "1. Tap & wait.\n2. Retry.");
+        assert_eq!(part(&l, "expected"), "A ✓");
+        assert_eq!(
+            part(&l, "actual"),
+            "Nothing? #1\n\n---\nruntime m, model n · 2026-11-29 20:11 UTC · filed by an agent through report_bug"
+        );
+        for (repo, body, footer) in [
+            ("someone/example", draft, form_footer),
+            (ISSUE_REPO, "Free text", form_footer),
+            (
+                ISSUE_REPO,
+                "### What you did\n\n### What you expected\nX\n### What happened\nY",
+                form_footer,
+            ),
+            (ISSUE_REPO, draft, "---\nvilago 0.1.0"),
+        ] {
+            let (l, cut) = new_issue_link_cut(repo, "Test", body, footer);
+            assert!(!cut && !l.contains("template="));
+            assert_eq!(part(&l, "body"), format!("{body}\n\n{footer}"));
+        }
+        let long = format!("{draft}{}", " ✓".repeat(1000));
+        let (l, cut) = new_issue_link_cut(ISSUE_REPO, "Long", &long, form_footer);
+        assert!(cut && l.len() <= LINK_MAX && !l.contains("template="));
+        assert!(part(&l, "body").ends_with(&format!("{CUT}\n\n{form_footer}")));
+
+        let f = footer(
+            "0.1.0",
+            "7e9e0d2",
+            "claude-code",
+            "sonnet",
+            1,
+            Footer::Plain,
+        );
         let l = new_issue_link("someone/example", "A card & a ✓", "Line 1\nLine 2", &f);
         assert!(l.starts_with("https://github.com/someone/example/issues/new?title="));
         assert_eq!(part(&l, "title"), "A card & a ✓");

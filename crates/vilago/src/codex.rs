@@ -87,6 +87,7 @@ impl Codex {
     ) -> Vec<String> {
         exec_argv(
             handle,
+            self.cli.fork,
             last,
             &self.bridge,
             &self.sock,
@@ -127,6 +128,37 @@ impl vilago_core::Runtime for Codex {
     }
 
     fn ask(&self, ask: vilago_core::Ask<'_>) -> Result<vilago_core::Answer> {
+        // **A fork of the trunk** (#2256 PR 3, D4), on a codex that has
+        // `exec fork`. On one without, or when the fork isn't made, the turn
+        // starts a new thread seeded from the chat: the fallback.
+        let forking = self.cli.fork && ask.handle.is_some() && forks(&self.cli.bin);
+        let handle = ask.handle.filter(|_| !self.cli.fork || forking);
+        // **One deadline for the turn** (j2's review of #2288, 3): a
+        // fallback run gets what the fork left, as Claude's does.
+        let until = std::time::Instant::now() + self.cli.deadline();
+        match self.run(&ask, handle, until) {
+            Err(e) if forking && e.downcast_ref::<ForkUnmade>().is_some() => {
+                println!(
+                    "vilago: a work thread couldn't be forked, so the turn starts a new one, \
+                     seeded from the chat (#2256): {}",
+                    vilago_core::text::one_line(&format!("{e:#}"), 200)
+                );
+                self.run(&ask, None, until)
+            }
+            r => r,
+        }
+    }
+}
+
+impl Codex {
+    /// **One run of codex**: resuming `handle`, forking it when this turn
+    /// forks, or a new thread with none, killed at `until`.
+    fn run(
+        &self,
+        ask: &vilago_core::Ask<'_>,
+        handle: Option<&str>,
+        until: std::time::Instant,
+    ) -> Result<vilago_core::Answer> {
         // **A turn stopped before it starts doesn't start** (deploy's review
         // of #1311): no wait for the AGENTS.md hold, no write, no spawn. A
         // stop after this is caught at the first pass of the run's wait.
@@ -170,7 +202,7 @@ impl vilago_core::Runtime for Codex {
         write_in_agent_dir(&self.cli.cfg, "AGENTS.md", ask.system.as_bytes())
             .context("write the system prompt to AGENTS.md")?;
         let mut text = String::new();
-        if ask.handle.is_none() {
+        if handle.is_none() {
             text.push_str(&room_so_far(ask.history));
         }
         text.push_str(ask.message);
@@ -198,7 +230,7 @@ impl vilago_core::Runtime for Codex {
         let pictures = Pictures::write(&tmp_dir, &self.cli.tmp, &nonce, ask.images)?;
 
         // The prompt goes on stdin below.
-        let cmd = self.command(ask.handle, &last, &pictures.0);
+        let cmd = self.command(handle, &last, &pictures.0);
 
         // **The prompt goes on stdin, which `run` writes and then closes.** It
         // was null once, with the note that an INHERITED stdin hangs the turn
@@ -239,7 +271,7 @@ impl vilago_core::Runtime for Codex {
         let out = vilago_core::child::run_keeping_held(
             cmd,
             Some(text.as_bytes()),
-            Some(self.cli.deadline()),
+            Some(until.saturating_duration_since(std::time::Instant::now())),
             vilago_core::child::Keep {
                 head: EVENTS_KEPT,
                 tail: EVENTS_KEPT,
@@ -266,6 +298,14 @@ impl vilago_core::Runtime for Codex {
         let stdout = events_kept(&out.stdout, &out.stdout_tail);
         if !out.status.success() {
             let se = String::from_utf8_lossy(&out.stderr);
+            // **A fork that never began its thread** (#2256 PR 3): its
+            // parent couldn't be forked, which the turn falls back from.
+            if self.cli.fork && handle.is_some() && !stdout.contains("\"thread.started\"") {
+                return Err(anyhow::Error::new(ForkUnmade(
+                    the_failure(&out.status.to_string(), &stdout, &se, vilago_core::now())
+                        .to_string(),
+                )));
+            }
             return Err(the_failure(
                 &out.status.to_string(),
                 &stdout,
@@ -319,6 +359,61 @@ impl vilago_core::Runtime for Codex {
             tool_calls: 0,
         })
     }
+}
+
+/// **A fork that wasn't made** (#2256 PR 3): codex ended without
+/// beginning a thread, which the turn falls back from.
+#[derive(Debug)]
+pub(crate) struct ForkUnmade(pub(crate) String);
+
+impl std::fmt::Display for ForkUnmade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ForkUnmade {}
+
+/// **Whether the codex at `bin` has `exec fork`** (#2256 PR 3; j2's review
+/// of the design, 1): asked once per binary in this process, from the
+/// command list `codex exec --help` prints. Not `exec fork --help`, which an
+/// old codex answers with `exec`'s help, taking `fork` for a prompt
+/// (MEASURED with `exec forkx --help` on 0.174.0). One without is said once,
+/// with no room in the line, and its turns take the fallback.
+pub(crate) fn forks(bin: &Path) -> bool {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<PathBuf, bool>>> =
+        std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(Default::default);
+    if let Some(has) = asked.lock().unwrap_or_else(|e| e.into_inner()).get(bin) {
+        return *has;
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["exec", "--help"]);
+    let has = vilago_core::child::run(cmd, None, Some(std::time::Duration::from_secs(30)), None)
+        .ok()
+        .and_then(|o| o.complete().ok())
+        .is_some_and(|o| {
+            o.status.success() && help_lists_fork(&String::from_utf8_lossy(&o.stdout))
+        });
+    let mut m = asked.lock().unwrap_or_else(|e| e.into_inner());
+    if m.insert(bin.to_path_buf(), has).is_none() && !has {
+        println!(
+            "vilago: the codex at {} has no `exec fork`, so a second work turn of an agent \
+             in one chat starts a new thread, seeded from the chat (#2256)",
+            bin.display()
+        );
+    }
+    has
+}
+
+/// **`fork` among the commands `codex exec --help` lists** (0.174.0's
+/// shape: `Commands:`, then a line per command, indented).
+pub(crate) fn help_lists_fork(help: &str) -> bool {
+    help.lines()
+        .skip_while(|l| l.trim_end() != "Commands:")
+        .skip(1)
+        .take_while(|l| l.starts_with(' ') && !l.trim().is_empty())
+        .any(|l| l.split_whitespace().next() == Some("fork"))
 }
 
 /// **How much of codex's event stream is kept from each end** (#585): a MiB.
@@ -616,6 +711,7 @@ pub(crate) fn toml_string(s: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_argv(
     handle: Option<&str>,
+    fork: bool,
     last: &Path,
     bridge: &Path,
     sock: &Path,
@@ -626,10 +722,23 @@ pub(crate) fn exec_argv(
     pictures: &[PathBuf],
 ) -> Vec<String> {
     let mut a: Vec<String> = vec!["exec".into()];
-    if let Some(h) = handle {
+    match handle {
+        // **A fork of the trunk** (#2256 PR 3, D4): a new thread with the
+        // parent's history, the parent's file unchanged (MEASURED on
+        // codex-cli 0.174.0, D1). Its prompt is `-`, read from stdin, as its
+        // help says; `exec fork` takes the flags below as `exec resume`
+        // does (MEASURED from 0.174.0's help).
+        Some(h) if fork => {
+            a.push("fork".into());
+            a.push(h.into());
+            a.push("-".into());
+        }
         // Resume takes the id positionally, before the prompt.
-        a.push("resume".into());
-        a.push(h.into());
+        Some(h) => {
+            a.push("resume".into());
+            a.push(h.into());
+        }
+        None => {}
     }
     a.extend([
         "--json".into(),
@@ -1342,6 +1451,8 @@ mod the_sandboxs_mxr_pointer {
                 sandbox,
                 ceiling: std::time::Duration::from_secs(60),
                 stop: None,
+                rate: None,
+                fork: false,
             },
             sock: d.join("turn.current"),
             bridge: d.join("vilago"),
@@ -1379,6 +1490,8 @@ mod the_sandboxs_mxr_pointer {
                 sandbox,
                 ceiling: std::time::Duration::from_secs(60),
                 stop: None,
+                rate: None,
+                fork: false,
             },
             sock: d.join("turn.current"),
             bridge: d.join("vilago"),
@@ -1424,6 +1537,8 @@ mod a_tool_call_is_waited_out {
                 sandbox,
                 ceiling: std::time::Duration::from_secs(60),
                 stop: None,
+                rate: None,
+                fork: false,
             },
             sock: d.join("turn.current"),
             bridge: d.join("vilago"),
@@ -1483,6 +1598,8 @@ mod a_stopped_turn {
                 sandbox,
                 ceiling: std::time::Duration::from_secs(60),
                 stop: Some(stop),
+                fork: false,
+                rate: None,
             },
             sock: d.join("turn.current"),
             bridge: d.join("vilago"),
@@ -1544,6 +1661,8 @@ mod a_thread_compacts_on_purpose {
                 sandbox,
                 ceiling: std::time::Duration::from_secs(60),
                 stop: None,
+                rate: None,
+                fork: false,
             },
             sock: d.join("turn.current"),
             bridge: d.join("vilago"),

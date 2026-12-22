@@ -317,7 +317,7 @@ const ICON: &[u8] = include_bytes!("../app/icon.png");
 /// v1.74" or any older is a different name, so it is replaced in place like
 /// any version bump. Its out-of-date notice is the one thing a number would
 /// get wrong, since 0.01 is not past 1.74: see [`app_for`].
-pub const VERSION: &str = "0.03";
+pub const VERSION: &str = "0.21";
 
 /// The card's name, as its manifest gives it: "Vilago v" and [`VERSION`]. It
 /// is what `cards.json` records for a card (`CardRef.version`).
@@ -378,10 +378,11 @@ pub fn app_for(recorded: &str) -> String {
 /// **The tool a row wears** (#932, docs/designs/2026-10-10-board-lld.md §7):
 /// a row gets one of eight tools, fixed by the row's id `t<n>` -- `n` modulo
 /// eight (six until #1916 added ⚒️ and 🧰) -- so a row keeps its tool for
-/// life, in the list and in the chat's "started" lines alike.
+/// life, in the card's list. **Rows only** (#2303): the chat's "started"
+/// lines are ▶️, and no info line wears a tool.
 /// Anything not `t` and one to fifteen digits wears the first. The page has
 /// the same function (`toolFor`), which `the_tool_is_the_same_on_both_sides`
-/// runs against this one; the chat lines (#963) call this one.
+/// runs against this one.
 pub const TOOLS: [&str; 8] = ["🔨", "⛏️", "🪚", "🛠️", "🔧", "🪛", "⚒️", "🧰"];
 
 pub fn tool_for(id: &str) -> &'static str {
@@ -620,16 +621,16 @@ impl RowWords {
 pub const REPLACED_V: u32 = 0;
 
 /// **The facts that tell a card a newer one replaced it** (#531). A card from
-/// v0.05 on reads `replaced`, stops on its "replaced by a newer one" screen
-/// and sends nothing. A card from before draws no rows and shows `warn`, which
-/// is the same sentence, and sends nothing either: see [`REPLACED_V`].
+/// Tasks v0.05 on reads `replaced` and stops on its own notice. Earlier
+/// cards clear their rows and show `warn`. Neither sends a reply.
+/// See [`REPLACED_V`].
 pub fn replaced() -> Value {
     json!({
         "type": "facts",
         "v": REPLACED_V,
         "replaced": true,
         "rows": [],
-        "warn": "This board has been replaced by a newer one. Scroll down for the current card.",
+        "warn": "This copy stopped updating. Close it and open the newest Vilago below.",
     })
 }
 
@@ -686,9 +687,13 @@ fn between(page: &str, begin: &str, end: &str, value: &Value) -> anyhow::Result<
 /// 140 KiB is sent as two messages that arrive a fetch apart. The source keeps
 /// every comment and every indent; only what a chat receives goes without.
 ///
-/// **Whole lines, and the spaces in front of code, so no code is touched:**
-/// - **in a script,** a line that is nothing but a `//` comment goes, and so
-///   does a `/* */` comment that is whole lines (v1.68: about 3 KB of the card
+/// #2272 also drops single spaces beside script punctuation in code.
+/// Keep every line break for automatic semicolon insertion.
+///
+/// **What goes:**
+/// - **in a script,** a whole `//` line goes, including in the code of a
+///   template expression. A template's text stays. Outside a template,
+///   whole `/* */` comment lines go too (v1.68: about 3 KB of the card
 ///   deflated, MEASURED; the markers the harness fills in are not one), and a
 ///   line that starts in code loses its leading spaces and tabs;
 /// - **in a style,** a line that is nothing but a `/* */` comment, or part of
@@ -709,6 +714,10 @@ fn between(page: &str, begin: &str, end: &str, value: &Value) -> anyhow::Result<
 /// `the_shipped_page_passes_the_cards_own_tests` runs the card's own tests
 /// against the result.
 pub fn as_shipped(page: &str) -> String {
+    trim_page(page, true)
+}
+
+fn trim_page(page: &str, compact: bool) -> String {
     #[derive(PartialEq)]
     enum In {
         Html,
@@ -741,7 +750,7 @@ pub fn as_shipped(page: &str) -> String {
                 }
                 None => true,
             },
-            In::Script if js.in_code() => !t.starts_with("//"),
+            In::Script if js.in_code() || js.in_template_code() => !t.starts_with("//"),
             In::Style if in_css_comment => {
                 if let Some((_, after)) = t.split_once("*/") {
                     in_css_comment = false;
@@ -787,15 +796,17 @@ pub fn as_shipped(page: &str) -> String {
                 // before a `${…}` the page only ever lays it out as a space.
                 // **And in a `${…}`** (#1869 PR 7b): a line that starts in its
                 // code, where leading spaces are JavaScript's.
-                if js.in_code()
+                let line = if js.in_code()
                     || js.in_template_code()
                     || js.in_htm_markup() && (t.starts_with('<') || t.starts_with("${"))
                 {
-                    out.push_str(line.trim_start_matches([' ', '\t']));
+                    line.trim_start_matches([' ', '\t'])
                 } else {
-                    out.push_str(line);
-                }
-                js.scan(line);
+                    line
+                };
+                // Keep lines with the harness's inline markers verbatim.
+                let squeeze = compact && !line.contains("/*");
+                out.push_str(&js.scan(line, squeeze));
             } else {
                 out.push_str(line);
             }
@@ -937,11 +948,13 @@ impl Js {
             && self.open.last() == Some(&Frame::Htm)
     }
 
-    fn scan(&mut self, line: &str) {
+    fn scan(&mut self, line: &str, compact: bool) -> String {
         if self.lost {
-            return;
+            return line.to_owned();
         }
         let c: Vec<char> = line.chars().collect();
+        let mut out = String::with_capacity(line.len());
+        let mut start = 0;
         let mut i = 0;
         while i < c.len() {
             let ch = c[i];
@@ -978,6 +991,21 @@ impl Js {
                 continue;
             }
             if ch.is_whitespace() {
+                if compact && ch == ' ' && i > 0 && i + 1 < c.len() {
+                    // Only in code, between tokens. A delimiter cannot join
+                    // either neighbour. Beside an operator require a word or
+                    // quote on the other side so operators never merge.
+                    let separator = |x: char, y: char| {
+                        "()[]{}:;,".contains(x)
+                            || ("=?!&|".contains(x)
+                                && (y.is_ascii_alphanumeric() || "_$'\"".contains(y)))
+                    };
+                    let (a, b) = (c[i - 1], c[i + 1]);
+                    if separator(a, b) || separator(b, a) {
+                        out.extend(&c[start..i]);
+                        start = i + 1;
+                    }
+                }
                 i += 1;
                 continue;
             }
@@ -1009,7 +1037,7 @@ impl Js {
                     // division read as one.
                     if i >= c.len() || c[i] != '/' {
                         self.lost = true;
-                        return;
+                        return line.to_owned();
                     }
                     while i + 1 < c.len() && c[i + 1].is_ascii_alphabetic() {
                         i += 1;
@@ -1086,7 +1114,10 @@ impl Js {
         // anything else is a misread.
         if self.string.is_some() && !line.trim_end_matches(['\n', '\r']).ends_with('\\') {
             self.lost = true;
+            return line.to_owned();
         }
+        out.extend(&c[start..]);
+        out
     }
 }
 
@@ -1350,6 +1381,11 @@ pub fn legal_for(r: &Row) -> Vec<&'static str> {
         if level.is_some() {
             legal.push(A::NotUrgent);
         }
+    }
+    if r.kind == vilago_core::RowKind::Agent
+        && matches!(r.state, State::Open | State::Claimed | State::Declined)
+    {
+        legal.push(A::Move);
     }
     // **A note, on any row, live or done** (#1071).
     legal.push(A::Note);
@@ -1643,6 +1679,9 @@ pub struct BoardRow {
     /// **Who last handed it on** (#1072, LLD §3), while it's live.
     #[serde(rename = "handedBy", default, skip_serializing_if = "Option::is_none")]
     pub handed_by: Option<Handed>,
+    /// The assignment the picker is confirming. Zero until the first move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<u64>,
 }
 
 /// **At most this many of a row's lines on a card** (#1071): every push
@@ -1656,6 +1695,9 @@ pub const LINES_SHOWN: usize = 20;
 /// An act that made something and said nothing is a line with no text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Line {
+    /// Time of an agent handoff, even after another move or a close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<u64>,
     pub by: String,
     #[serde(rename = "byName")]
     pub by_name: String,
@@ -1712,6 +1754,7 @@ pub const ENDING_ACTS: [&str; 7] = [
 /// attempt.
 fn lines_of(r: &Row, humans: &Humans) -> (Vec<Line>, usize) {
     let line = |by: &Option<Party>, text: &str| Line {
+        moved: None,
         by: by.as_ref().map(token).unwrap_or_default(),
         by_name: by.as_ref().map(|p| display(p, humans)).unwrap_or_default(),
         text: text.to_string(),
@@ -1726,7 +1769,11 @@ fn lines_of(r: &Row, humans: &Humans) -> (Vec<Line>, usize) {
                 || (ENDING_ACTS.contains(&n.act)
                     && !(n.act == "decided" && r.kind == vilago_core::RowKind::Decision))
         })
-        .map(|n| (n.seq, line(&n.by, &n.text)))
+        .map(|n| {
+            let mut l = line(&n.by, &n.text);
+            l.moved = (n.act == "moved").then_some(n.at);
+            (n.seq, l)
+        })
         .collect();
     // Where each of `of` is in `all`, once each, in the act's order.
     let at = |all: &[String], of: &[String]| {
@@ -2325,6 +2372,7 @@ pub fn row_for(r: &Row, humans: &Humans) -> BoardRow {
         lines,
         lines_more,
         ask: r.ask_note.as_ref().map(|text| Line {
+            moved: None,
             by: r.poster.as_ref().map(token).unwrap_or_default(),
             by_name: r
                 .poster
@@ -2336,6 +2384,8 @@ pub fn row_for(r: &Row, humans: &Humans) -> BoardRow {
             linked: Vec::new(),
         }),
         outcome: outcome_of(r, humans),
+        assignment: (r.kind == vilago_core::RowKind::Agent && r.handed_seq != 0)
+            .then_some(r.handed_seq),
         handed_by: r
             .handed_by
             .as_ref()
@@ -2598,7 +2648,10 @@ pub fn row_for(r: &Row, humans: &Humans) -> BoardRow {
 /// Update line, so without it the cards in chats would never update. Each
 /// one sees `v: 49`, reports itself and is replaced once; from v1.11 on, a
 /// newer card is on demand.
-pub const ASSET_VERSION: u32 = 50;
+/// 51: a seat card's ended rows are lean, and the card asks for one's notes
+/// with `rowNotes` when it is opened (#2221 part F3). An older card would
+/// open an ended row on no notes at all, so it is replaced once.
+pub const ASSET_VERSION: u32 = 51;
 
 /// What an old card reports when the facts are stamped newer than it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -2803,6 +2856,8 @@ pub enum List {
     /// **What's left for a tag, ended** (#2080, §4): its `more` names the
     /// tag. No row is in it on its own (`seat_list`).
     Left,
+    /// One row named by an info link, independent of the paged lists (#2254).
+    Linked,
 }
 
 impl List {
@@ -2814,6 +2869,7 @@ impl List {
             "someday" => Some(List::Someday),
             "others" => Some(List::Others),
             "left" => Some(List::Left),
+            "linked" => Some(List::Linked),
             _ => None,
         }
     }
@@ -2825,6 +2881,7 @@ impl List {
             List::Someday => "someday",
             List::Others => "others",
             List::Left => "left",
+            List::Linked => "linked",
         }
     }
 }
@@ -2906,7 +2963,7 @@ pub fn seat_lists(rows: &[Row], person: &HumanId) -> (Vec<Row>, Counts) {
         let take = match seat_list(r, person) {
             None => true,
             // **What's left's** (#2080): no row is in it on its own.
-            Some(List::Left) => false,
+            Some(List::Left | List::Linked) => false,
             Some(List::Someday) => {
                 counts.someday += 1;
                 counts.someday <= SHOWN
@@ -3072,6 +3129,200 @@ pub fn left_page_rows(rows: &[Row], tag: &str, before: &TaskId) -> (Vec<Row>, bo
 /// **One page of What's left's ended rows** (#2080, §4), naming its tag.
 pub fn left_page(tag: &str, rows: Vec<BoardRow>, more: bool) -> Value {
     json!({"type": "page", "list": "left", "tag": tag, "rows": rows, "more": more})
+}
+
+/// **What an ended row's line doesn't show** (#2221 part F3): the fields a
+/// seat card's facts, pages and What's left leave off a closed, failed,
+/// declined or cancelled row. The card asks for them (`rowNotes`) when its
+/// person opens the row. MEASURED (j2, 19 Dec): on an 80-row board, these
+/// on its 42 ended rows were 84 KB of a 130 KB snapshot. The card's
+/// `LEAN_KEYS` is the same list.
+pub const LEAN_KEYS: [&str; 10] = [
+    "ask",
+    "lines",
+    "linesMore",
+    "offers",
+    "personNotes",
+    "results",
+    "resultsMore",
+    "links",
+    "notes",
+    "outcome",
+];
+
+/// Whether a row, as the card reads it, has ended.
+fn row_ended(row: &Value) -> bool {
+    matches!(
+        row.get("state").and_then(Value::as_str),
+        Some("closed" | "failed" | "declined" | "cancelled")
+    )
+}
+
+/// A row's [`LEAN_KEYS`], as it has them.
+fn details_of(row: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    LEAN_KEYS
+        .iter()
+        .filter_map(|k| row.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect()
+}
+
+/// **Which revision of a row a lean row stands for** (#2221 part F3; j2's
+/// MUST 1 on #2239): the stored row's last move, a sequence number that
+/// every act on it moves, a note included. **Never how the row is shown**:
+/// the facts, a page and an answer each show paths through a view of their
+/// own rows, so one row can read differently in each, and a mark of what was
+/// shown would never match. The card draws an answer only on a row with the
+/// same mark, so one for a row that has moved since is never drawn on it.
+pub fn lean_mark(r: &Row) -> String {
+    r.last_moved.to_string()
+}
+
+/// **An ended row, as lean as its line** (#2221 part F3): its title, how it
+/// ended, when and who, and nothing its page alone reads, which the card asks
+/// for with `rowNotes` when the row is opened ([`row_notes`]). What stays of
+/// the details is what the closed line and the page's band read before the
+/// answer comes:
+///
+/// - its notes (the last one) on an approval, whose line says how it was
+///   decided, and on a row whose last note decided it;
+/// - its outcome's who, act and when, and its text only when it decided;
+/// - `linesMore`, as how many lines it has had in all, which a note added
+///   on its page is counted against.
+///
+/// Every row it leaves lean is marked `lean`, with the [`lean_mark`] of its
+/// stored row in `store`; one `store` hasn't is left whole, as is a row with
+/// nothing to leave off. Live rows are never touched.
+pub fn lean_ended(rows: &mut [Value], store: &[Row]) {
+    let by: std::collections::HashMap<&str, &Row> =
+        store.iter().map(|r| (r.id.0.as_str(), r)).collect();
+    lean_with(rows, &|id| by.get(id).map(|r| lean_mark(r)));
+}
+
+/// [`lean_ended`], each row marked by `mark` from its id.
+fn lean_with(rows: &mut [Value], mark: &dyn Fn(&str) -> Option<String>) {
+    for row in rows.iter_mut().filter(|r| row_ended(r)) {
+        let Some(mark) = row.get("id").and_then(Value::as_str).and_then(mark) else {
+            continue;
+        };
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        let details = details_of(obj);
+        let mut kept = serde_json::Map::new();
+        if let Some(notes) = details.get("notes") {
+            let decided = notes
+                .as_array()
+                .and_then(|n| n.last())
+                .and_then(|n| n.get("act"))
+                .and_then(Value::as_str)
+                == Some("decided");
+            if obj.contains_key("approval") || decided {
+                kept.insert("notes".into(), notes.clone());
+            }
+        }
+        if let Some(o) = details.get("outcome").and_then(Value::as_object) {
+            let mut o = o.clone();
+            if o.get("act").and_then(Value::as_str) != Some("decided") {
+                o.remove("text");
+            }
+            kept.insert("outcome".into(), Value::Object(o));
+        }
+        let lines = details
+            .get("lines")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+            + details
+                .get("linesMore")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+        if lines > 0 {
+            kept.insert("linesMore".into(), json!(lines));
+        }
+        if kept == details {
+            continue;
+        }
+        for k in LEAN_KEYS {
+            obj.remove(k);
+        }
+        obj.extend(kept);
+        obj.insert("lean".into(), json!(mark));
+    }
+}
+
+/// [`lean_ended`] on the rows a payload carries: a facts push's, a page's,
+/// and What's left's open and ended ones, each stored in `store`.
+pub fn lean_payload(payload: &mut Value, store: &[Row]) {
+    for key in ["rows", "ended"] {
+        if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
+            lean_ended(rows, store);
+        }
+    }
+}
+
+/// [`lean_payload`], each row marked by `mark`.
+#[cfg(test)]
+fn lean_payload_with(payload: &mut Value, mark: &dyn Fn(&str) -> Option<String>) {
+    for key in ["rows", "ended"] {
+        if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
+            lean_with(rows, mark);
+        }
+    }
+}
+
+/// **An ended row's details, for the seat card that opened it** (#2221 part
+/// F3): what [`lean_ended`] leaves off `row`, as the harness shows it now,
+/// with the mark of `stored`, the row it shows, which its lean rows carry.
+/// `None` for a row that hasn't ended, which every push carries whole, and
+/// for one that isn't `stored`.
+pub fn row_notes(row: &Value, stored: &Row) -> Option<Value> {
+    if row.get("id").and_then(Value::as_str) != Some(stored.id.0.as_str()) {
+        return None;
+    }
+    row_notes_with(row, lean_mark(stored))
+}
+
+/// [`row_notes`], marked `mark`.
+fn row_notes_with(row: &Value, mark: String) -> Option<Value> {
+    if !row_ended(row) {
+        return None;
+    }
+    let obj = row.as_object()?;
+    Some(json!({
+        "type": "rowNotes",
+        "id": obj.get("id")?,
+        "lean": mark,
+        "row": details_of(obj),
+    }))
+}
+
+/// **"This row's notes", asked from a card** (#2221 part F3): its id. `None`
+/// for anything else, for the harness's own answer, which has `row`, and for
+/// an id that isn't a task's.
+pub fn parse_row_notes(payload: &Value) -> Option<TaskId> {
+    if payload.get("type").and_then(Value::as_str)? != "rowNotes" || payload.get("row").is_some() {
+        return None;
+    }
+    let id = payload.get("id").and_then(Value::as_str)?;
+    let digits = id.strip_prefix('t')?;
+    if id.len() > 20 || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(TaskId(id.to_string()))
+}
+
+/// Every row's notes asked in a batch of a card's updates, each once.
+pub fn row_notes_in(raw: &str) -> Vec<TaskId> {
+    let items: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
+    let mut out: Vec<TaskId> = Vec::new();
+    for id in items
+        .iter()
+        .filter_map(|i| parse_row_notes(i.get("payload")?))
+    {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// **One line for the room, saying what just moved on the board.**
@@ -3250,11 +3501,11 @@ pub fn one_move(
 
 /// **The kinds of info line, and the mark each leads with** (#1916; Yuki,
 /// 2026-11-22): one table, which [`phrase`] reads for every line, so a kind
-/// looks the same wherever it is said. **A tool means started, and only
-/// that**: a started line, a task's own or a pickup of another's, wears the
-/// task's own tool ([`tool_for`], fixed by its id); nothing wears the
-/// hourglass. The card's own row marks (`TOOLS`, `toolFor`) are not info
-/// lines and are as they were.
+/// looks the same wherever it is said. **Every kind has one fixed mark**:
+/// a started line, a task's own or a pickup of another's, is ▶️ (#2303; the
+/// owner, 21 Dec 2026, after #1916 gave it the task's own tool), and nothing
+/// wears the hourglass. The tools ([`TOOLS`], [`tool_for`]) are the card's
+/// row marks only, and no info line wears one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InfoLine {
     /// A person's own task, added on their card.
@@ -3297,12 +3548,12 @@ pub(crate) enum InfoLine {
 }
 
 impl InfoLine {
-    /// This kind's mark, for the row `id`: the table.
-    pub(crate) fn mark(self, id: &str) -> &'static str {
+    /// This kind's mark: the table.
+    pub(crate) fn mark(self) -> &'static str {
         match self {
             InfoLine::Added => "➕",
             InfoLine::AddedAfter => "🔗",
-            InfoLine::Started => tool_for(id),
+            InfoLine::Started => "▶️",
             InfoLine::Asked | InfoLine::Gave | InfoLine::Handed => "➡️",
             InfoLine::GaveBack | InfoLine::HandedBack => "↩️",
             InfoLine::Waiting => "❓",
@@ -3338,7 +3589,9 @@ fn phrase(
     who: Option<&str>,
     unnamed: bool,
     same: Option<bool>,
-    id: &TaskId,
+    // Kept for its callers: no line reads the id since a started line stopped
+    // wearing the row's tool (#2303).
+    _id: &TaskId,
     act: &TaskAct,
     row: Option<&RowWords>,
     humans: &Humans,
@@ -3355,9 +3608,8 @@ fn phrase(
         (_, None) => "a task".to_string(),
     };
     // **The marker leads** (#932, LLD §7), by the kind of line (#1916): one
-    // table, [`InfoLine`]. A started line wears the row's tool, fixed by its id,
-    // so a row keeps its tool for life.
-    let mark = |kind: InfoLine| kind.mark(&id.0);
+    // table, [`InfoLine`]. A started line is ▶️ (#2303), whichever row it is.
+    let mark = |kind: InfoLine| kind.mark();
     // **No "somebody"** (LLD §8.1): a line with no actor drops the who, and
     // says what happened as a state.
     let said = |mark: &str, did: &str, bare: &str| match who {
@@ -3456,8 +3708,8 @@ fn phrase(
         // **A restart's mark, with no actor** (#1530, B5): its row was
         // started already, and boot says what it picked up in the record.
         TaskAct::Claimed if who.is_none() => return None,
-        // **A pickup is a start, and wears its task's tool** (#1916): never
-        // the hourglass.
+        // **A pickup is a start, and wears ▶️** (#1916, #2303): never the
+        // hourglass.
         TaskAct::Claimed => said(
             mark(InfoLine::Started),
             &Stands::Started.did(""),
@@ -3466,7 +3718,7 @@ fn phrase(
         // **For** (#1070 PR 2b, LLD §2): "Sam handed it to Mia", and back to
         // whoever gave it "Mia gave it back to Yuki" -- or "Yuki has it back",
         // the giver taking it themselves.
-        TaskAct::Reassigned { to } => {
+        TaskAct::Reassigned { to, .. } => {
             let to = display(to, humans);
             let (back, handed) = (mark(InfoLine::GaveBack), mark(InfoLine::Handed));
             match (who, row.is_some_and(|r| r.back)) {
@@ -3613,8 +3865,9 @@ fn phrase(
         // rest.
         TaskAct::Replied { .. } => return None,
         // **A mark and a pause are quiet** (#1649): the card shows the mark,
-        // and a stat's own line says what it paused.
-        TaskAct::Marked { .. } | TaskAct::Paused { .. } => return None,
+        // and a stat's own line says what it paused. **So is a hold** (#2256
+        // PR 6): the person who paused the agent knows.
+        TaskAct::Marked { .. } | TaskAct::Paused { .. } | TaskAct::Held { .. } => return None,
         // **A tag is quiet** (#2080): it's on the card, as a note is in the
         // task's notes, and never said in the chat.
         TaskAct::Tagged { .. } | TaskAct::Untagged { .. } => return None,
@@ -3634,6 +3887,8 @@ fn verb_alone(did: &str) -> String {
 /// A tap, as it arrives from the card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Act {
+    /// Which assignment the person saw, required for Move.
+    pub assignment: Option<u64>,
     pub id: TaskId,
     pub action: String,
     pub note: Option<String>,
@@ -3724,7 +3979,7 @@ pub fn parse_act(payload: &Value) -> Option<Act> {
     // further as a string somebody else chose.
     // **And a note** (#1071), which the harness takes from its writer's own
     // chat only.
-    const KNOWN: [&str; 24] = [
+    const KNOWN: [&str; 25] = [
         "claim",
         "close",
         "decide",
@@ -3733,6 +3988,7 @@ pub fn parse_act(payload: &Value) -> Option<Act> {
         "cancel",
         "reopen",
         "reassign",
+        "move",
         "delete",
         "restore",
         "when",
@@ -3837,7 +4093,16 @@ pub fn parse_act(payload: &Value) -> Option<Act> {
     } else {
         None
     };
+    let assignment = if action == "move" {
+        if payload.get("to")?.as_str()?.trim().is_empty() {
+            return None;
+        }
+        Some(payload.get("assignment")?.as_u64()?)
+    } else {
+        None
+    };
     Some(Act {
+        assignment,
         id: TaskId(id.to_string()),
         action: action.to_string(),
         title,
@@ -4008,6 +4273,8 @@ pub fn standing_taps_in(raw: &str) -> Vec<(u32, StandingTap)> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Opened {
     pub none: bool,
+    /// Last applied signed board. Older readers do not report a revision.
+    pub board_rev: Option<u64>,
 }
 
 /// A `{"type":"opened"}` update, or `None` for anything else or a `none`
@@ -4021,7 +4288,9 @@ pub fn parse_opened(payload: &Value) -> Option<Opened> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return None,
     };
-    Some(Opened { none })
+    // configRev is informational until the config reader ships.
+    let board_rev = payload["boardRev"].as_u64().filter(|&n| n <= SAFE_INTEGER);
+    Some(Opened { none, board_rev })
 }
 
 /// The batch's opens, as one: a card opened twice is answered once, and
@@ -4030,26 +4299,69 @@ pub fn opened_in(raw: &str) -> Option<Opened> {
     let items: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
     items
         .iter()
-        .filter_map(|item| parse_opened(item.get("payload")?))
+        .filter_map(|item| item.get("payload"))
+        .filter(|p| p.get("report") != Some(&Value::Bool(true)))
+        .filter_map(parse_opened)
         .reduce(|a, b| Opened {
-            none: a.none || b.none,
+            // Two devices reporting different revisions cannot both be current.
+            none: a.none
+                || b.none
+                || matches!((a.board_rev, b.board_rev), (Some(x), Some(y)) if x != y),
+            board_rev: a.board_rev.or(b.board_rev),
         })
 }
 
-/// **How a card that opened checks the harness's signatures** (#1065):
-/// `"webcrypto"` or `"tweetnacl"`, as its `opened` says; `None` for a batch
-/// with no `opened`, or one saying anything else.
+fn verifier(p: &Value) -> Option<&'static str> {
+    match p.get("checks")?.as_str()? {
+        "webcrypto" => Some("webcrypto"),
+        "webcrypto-capped" => Some("webcrypto-capped"),
+        "tweetnacl" => Some("tweetnacl"),
+        "webcrypto-refused" => Some("webcrypto-refused"),
+        _ => None,
+    }
+}
+
+/// The first recognised verifier in a batch of opens (#1065).
 pub fn checks_in(raw: &str) -> Option<&'static str> {
     let items: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
     items.iter().find_map(|item| {
         let p = item.get("payload")?;
         parse_opened(p)?;
-        match p.get("checks")?.as_str()? {
-            "webcrypto" => Some("webcrypto"),
-            "tweetnacl" => Some("tweetnacl"),
-            _ => None,
-        }
+        verifier(p)
     })
+}
+
+/// One line per open or later sample, even when the batch only needs one
+/// answer (#2277). No arbitrary strings from the wire. Keep a missing or
+/// malformed field distinct from a genuine zero on an empty replay.
+pub fn open_logs(raw: &str) -> Vec<String> {
+    fn count(v: &Value) -> String {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map_or_else(|| "-".into(), |n| n.to_string())
+    }
+    fn stream(v: &Value) -> String {
+        format!(
+            "arrived={} checked={} failed={} accepted={}",
+            count(&v["arrived"]),
+            count(&v["checked"]),
+            count(&v["failed"]),
+            count(&v["accepted"])
+        )
+    }
+
+    let items: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
+    items.iter().filter_map(|item| {
+        let p = item.get("payload")?;
+        let open = parse_opened(p)?;
+        Some(format!(
+            "checks={} none={} report={} board {} agentconfig {} asks sent={} failed={} openFailed={} largeNacl={}",
+            verifier(p).unwrap_or("-"), open.none, p["report"] == true,
+            stream(&p["board"]), stream(&p["agentconfig"]),
+            count(&p["asks"]["sent"]), count(&p["asks"]["failed"]), count(&p["openFailed"]),
+            count(&p["largeNacl"])
+        ))
+    }).collect()
 }
 
 /// **"Add a task…"** (#1022 PR 3): a person's own task, a title alone, from
@@ -4264,18 +4576,31 @@ pub fn envoy_groups(groups: &[EnvoyGroup]) -> Value {
     json!({"type": "envoyGroups", "groups": groups})
 }
 
-/// **"Show 20 more"** (#1022 PR 3): the next page of a seat card's `list`,
-/// after row `before`, the oldest-moved one the card shows.
+/// A page on a seat card, either more of a list or the target of an info link.
 #[derive(Debug, Clone, PartialEq)]
 pub struct More {
     pub list: List,
-    pub before: TaskId,
+    /// The oldest row shown (`before`) or the requested row itself (`id`).
+    pub cursor: TaskId,
     /// **What's left's tag** (#2080, §4), on `list: "left"` only.
     pub tag: Option<String>,
 }
 
+impl More {
+    /// The answer echoes the link's target even when the row isn't available.
+    pub fn answer(&self, rows: Vec<BoardRow>, more: bool) -> Value {
+        match (self.list, &self.tag) {
+            (List::Left, Some(tag)) => left_page(tag, rows, more),
+            (List::Linked, _) => {
+                json!({"type": "page", "list": "linked", "id": self.cursor.0, "rows": rows, "more": false})
+            }
+            _ => page(self.list, rows, more),
+        }
+    }
+}
+
 /// A `{"type":"more"}` tap, or `None` for anything else or anything
-/// malformed: an unknown list, or a `before` that is not a row id. A `here`
+/// malformed, including an unknown list or an invalid row id. A `here`
 /// from a card before v0.15 is let be: Agents has no This chat now.
 pub fn parse_more(payload: &Value) -> Option<More> {
     if payload.get("type").and_then(Value::as_str)? != "more" {
@@ -4289,19 +4614,20 @@ pub fn parse_more(payload: &Value) -> Option<More> {
         )?),
         _ => None,
     };
-    let before = payload.get("before").and_then(Value::as_str)?;
-    let digits = before.strip_prefix('t')?;
-    if before.len() > 20 || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let key = if list == List::Linked { "id" } else { "before" };
+    let cursor = payload.get(key).and_then(Value::as_str)?;
+    let digits = cursor.strip_prefix('t')?;
+    if cursor.len() > 20 || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some(More {
         list,
-        before: TaskId(before.to_string()),
+        cursor: TaskId(cursor.to_string()),
         tag,
     })
 }
 
-/// Every "Show 20 more" in a batch of a card's updates.
+/// Every page request in a batch of a card's updates.
 pub fn mores_in(raw: &str) -> Vec<More> {
     let items: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
     items
@@ -5353,6 +5679,7 @@ mod tests {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         }
     }
@@ -5391,6 +5718,7 @@ mod tests {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
             _ => unreachable!(),
@@ -5458,11 +5786,8 @@ mod tests {
     #[test]
     fn a_new_row_says_it_is_new_whoever_it_is_for() {
         let mine = moved_line(&[(agent("j2"), made_for(&agent("j2")))]).unwrap();
-        // A fresh store's first row is t1, whose tool is TOOLS[1].
-        assert_eq!(
-            mine,
-            format!("{} Du - j2 started: write the plan", tool_for("t1"))
-        );
+        // A started line is ▶️, whichever row it is (#2303).
+        assert_eq!(mine, format!("{} Du - j2 started: write the plan", "▶️"));
         let theirs = moved_line(&[(agent("j2"), made_for(&agent("j1")))]).unwrap();
         assert_eq!(theirs, "➡️ Du - j2 asked Unu - j1: write the plan");
     }
@@ -5473,7 +5798,7 @@ mod tests {
     fn a_row_without_a_title_is_named_by_its_pointer() {
         assert_eq!(
             claim_only(),
-            format!("{} Du - j2 started: docs/plan.md", tool_for("t1"))
+            format!("{} Du - j2 started: docs/plan.md", "▶️")
         );
     }
 
@@ -5498,8 +5823,8 @@ mod tests {
             raised, claimed,
             "new work and work picked up must not read the same"
         );
-        assert!(raised.starts_with(tool_for("t1")), "{raised}");
-        assert!(claimed.starts_with(tool_for("t1")), "{claimed}");
+        assert!(raised.starts_with("▶️"), "{raised}");
+        assert!(claimed.starts_with("▶️"), "{claimed}");
         assert!(raised.contains("started:") && claimed.contains("started:"));
     }
 
@@ -5514,7 +5839,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             line,
-            format!("{} Du - j2 started: write the plan", tool_for("t1")),
+            format!("{} Du - j2 started: write the plan", "▶️"),
             "claiming a row you just raised is bookkeeping; the news is the row"
         );
     }
@@ -5614,6 +5939,7 @@ mod tests {
                         parent: None,
                         titled_by: None,
                         raised_from: None,
+                        from_their_words: false,
                         tags: Vec::new(),
                     },
                 ),
@@ -5657,11 +5983,11 @@ mod tests {
                 &humans()
             )
             .unwrap(),
-            format!("{} j2 started: write the plan (#t4)", tool_for("t4"))
+            format!("{} j2 started: write the plan (#t4)", "▶️")
         );
         assert_eq!(
             one_move(Some("j2"), None, &TaskId("t4".into()), &act, None, &humans()).unwrap(),
-            format!("{} j2 started: a task (#t4)", tool_for("t4")),
+            format!("{} j2 started: a task (#t4)", "▶️"),
             "with no row, the agent's id still names it (#1070 PR 2b: a person's line has no number)"
         );
     }
@@ -5838,12 +6164,7 @@ mod tests {
             .unwrap();
         let line = |by: &str, to: &str| {
             let tr = t
-                .append(
-                    &kit.id,
-                    &conv,
-                    Some(p(by)),
-                    TaskAct::Reassigned { to: p(to) },
-                )
+                .append(&kit.id, &conv, Some(p(by)), TaskAct::reassigned(p(to)))
                 .unwrap();
             moved(&[tr], &t.rows().unwrap(), &names, None)[0]
                 .line
@@ -5904,7 +6225,7 @@ mod tests {
         };
         let line = |id: &TaskId, by: &str, to: &str| {
             let tr = t
-                .append(id, &conv, Some(p(by)), TaskAct::Reassigned { to: p(to) })
+                .append(id, &conv, Some(p(by)), TaskAct::reassigned(p(to)))
                 .unwrap();
             moved(&[tr], &t.rows().unwrap(), &names, None)[0]
                 .line
@@ -6032,7 +6353,7 @@ mod tests {
             &made.id,
             &conv,
             Some(agent("j2")),
-            TaskAct::Reassigned { to: agent("s1") },
+            TaskAct::reassigned(agent("s1")),
         )
         .unwrap();
         let claim = t
@@ -6040,7 +6361,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             moved(&[claim], &t.rows().unwrap(), &humans(), None)[0].line,
-            format!("{} Unu - s1 started: docs/plan.md", tool_for(&made.id.0))
+            format!("{} Unu - s1 started: docs/plan.md", "▶️")
         );
     }
 
@@ -6073,7 +6394,7 @@ mod tests {
             moved(&[reopened], &t.rows().unwrap(), &humans(), None)[0].line,
             "🔄 Unu - j1 reopened: docs/plan.md"
         );
-        let passed = act("j2", TaskAct::Reassigned { to: agent("s1") });
+        let passed = act("j2", TaskAct::reassigned(agent("s1")));
         assert_eq!(
             moved(&[passed], &t.rows().unwrap(), &humans(), None)[0].line,
             "➡️ Du - j2 handed it to Unu - s1: docs/plan.md"
@@ -6110,10 +6431,7 @@ mod tests {
         };
         let by_j2 = |id: &TaskId, a: TaskAct| t.append(id, &conv, Some(j2.clone()), a).unwrap();
         let own = made(&j2, "docs/own.md", j2.clone());
-        assert_eq!(
-            line(&own),
-            format!("{} Started: docs/own.md", tool_for(&own.id.0))
-        );
+        assert_eq!(line(&own), format!("{} Started: docs/own.md", "▶️"));
         let yukis = made(
             &j2,
             "docs/yuki.md",
@@ -6125,7 +6443,7 @@ mod tests {
         let a = made(&agent("j1"), "docs/a.md", j2.clone());
         assert_eq!(
             line(&by_j2(&a.id, TaskAct::Claimed)),
-            format!("{} Started: docs/a.md", tool_for(&a.id.0))
+            format!("{} Started: docs/a.md", "▶️")
         );
         let done = TaskAct::Closed {
             note: None,
@@ -6153,7 +6471,7 @@ mod tests {
         assert_eq!(line(&by_j2(&c.id, back)), "↩️ Handed back: docs/c.md");
         let d = made(&agent("j1"), "docs/d.md", j2.clone());
         assert_eq!(
-            line(&by_j2(&d.id, TaskAct::Reassigned { to: agent("s1") })),
+            line(&by_j2(&d.id, TaskAct::reassigned(agent("s1")))),
             "➡️ Handed it to Unu - s1: docs/d.md"
         );
         // Anywhere else, named as before.
@@ -6165,7 +6483,7 @@ mod tests {
                 None
             )[0]
             .line,
-            format!("{} Du - j2 started: docs/own.md", tool_for(&own.id.0))
+            format!("{} Du - j2 started: docs/own.md", "▶️")
         );
     }
 
@@ -6303,6 +6621,41 @@ mod tests {
     /// is the right thing anyway: each message is about one row, so tapping it
     /// should go to that row.
     #[test]
+    fn agent_move_keeps_the_info_anchor_and_dates_the_move_in_notes() {
+        let t = store();
+        let start = t
+            .create(vilago_core::NewRow {
+                conv: ConvId("crew".into()),
+                by: Some(agent("j1")),
+                verb: Verb::Do,
+                pointer: Pointer::new("docs/plan.md").unwrap(),
+                to: agent("j1"),
+                ..Default::default()
+            })
+            .unwrap();
+        let rows = t.rows().unwrap();
+        let before = moved(&[start], &rows, &humans(), None);
+        let tr = t
+            .move_to(
+                &rows[0],
+                &agent("j1"),
+                agent("j2"),
+                "pick it up",
+                Default::default(),
+                &humans(),
+            )
+            .unwrap();
+        let at = tr.at;
+        let rows = t.rows().unwrap();
+        let after = moved(&[tr], &rows, &humans(), None);
+        assert_eq!(before[0].anchor, after[0].anchor);
+        assert_eq!(after[0].anchor, row_anchor(&rows[0].id));
+        let card = serde_json::to_value(row_for(&rows[0], &humans())).unwrap();
+        assert_eq!(card["lines"][0]["moved"], at);
+        assert_eq!(card["handedBy"]["at"], at);
+    }
+
+    #[test]
     fn every_move_is_its_own_line_with_its_own_anchor() {
         let t = store();
         let conv = ConvId("room1".into());
@@ -6321,8 +6674,8 @@ mod tests {
             .collect();
         let out = moved(&batch, &t.rows().unwrap(), &humans(), None);
         assert_eq!(out.len(), 4, "four rows moved, four lines: {out:?}");
-        for (t, m) in batch.iter().zip(&out) {
-            assert!(m.line.starts_with(tool_for(&t.id.0)), "{m:?}");
+        for m in &out {
+            assert!(m.line.starts_with("▶️"), "{m:?}");
             assert!(m.line.contains(" j2 started: "), "{m:?}");
             // `#row-<id>` is what the card has resolved since n-way #899: it
             // scrolls the row into view and outlines it.
@@ -6409,15 +6762,13 @@ mod tests {
         );
     }
 
-    /// **The replaced notice is the literal the card's own tests use**
-    /// (`test/harness.mjs`, `REPLACED`), which run it against this card and
-    /// against the card from before v0.05.
+    /// Cards from before v0.05 read the notice from warn alone.
     #[test]
-    fn the_replaced_notice_is_what_the_card_is_tested_against() {
+    fn the_replaced_notice_reaches_cards_that_only_read_warn() {
         assert_eq!(
             replaced(),
             json!({"type": "facts", "v": 0, "replaced": true, "rows": [],
-                "warn": "This board has been replaced by a newer one. Scroll down for the current card."})
+                "warn": "This copy stopped updating. Close it and open the newest Vilago below."})
         );
     }
 
@@ -7352,6 +7703,99 @@ mod tests {
             "0.03",
             "c6240860801315b23866c1904a0bd1fa02b7bbb418db9d2e73f7a19df516438f",
         ),
+        // **OpenAI's card and Setup row say pictures too** (#2219).
+        (
+            "0.04",
+            "565fb63c529981a8a4357fddef7ab765d602641bddbbef62726aa20d75ba6af2",
+        ),
+        // **Pause, resume and remove an agent** (#2214), on its page.
+        (
+            "0.05",
+            "12356de8fb43121434d0ab86016063acec45803e6f2d4660bd7cc4be7ed2978b",
+        ),
+        // **Choose which key draws in Setup** (#2219).
+        (
+            "0.06",
+            "f9147b63e64bd517b78b747e7db30dc30fb9b9e6b31b158a339579130f7b5836",
+        ),
+        // **Checked in slices, and says why it waits** (#2221): a replay's
+        // checks run a slice at a time, and the card says what it waits for.
+        (
+            "0.07",
+            "e30c208c43438ff13a5739df75be96430ddbfebefee83c123566b47f38a3df32",
+        ),
+        // **Ended rows lean, their notes fetched when opened** (#2221 part
+        // F3): the card asks for an ended row's notes with `rowNotes`.
+        (
+            "0.08",
+            "59e29793213530bfb1b20505473c67e49b9dd4cf84456ab34c4c112a0bba6959",
+        ),
+        // Setup waits for settings and asks again if they are missing (#2249).
+        (
+            "0.09",
+            "19fb5ff62efe91f8cc7608bbd733fb0297052be781db7614399121adaa47bbc6",
+        ),
+        // **Setup shows the keys you saved** (#2250): a key row whose kind is
+        // in the facts' `keys` says it works, or not, and offers Replace.
+        (
+            "0.10",
+            "a001483e1c2b2e00a24ad467c442465155d3d6e32bed5bd20e2d69da8abe3819",
+        ),
+        // Follow info links through startup, including a late replay (#2254).
+        (
+            "0.11",
+            "4416f1cfa8d83176aac652db085938f1d4a90b7f51455e8b7e02f694157e00c4",
+        ),
+        // Setup shows GPT-Live and voice-only calls (#2263).
+        (
+            "0.12",
+            "957b112787fc38413134cf00a2662e59b0b02b59dcfcf3d33639b60c88291c04",
+        ),
+        // Move an agent's task without replacing the row (#2253).
+        (
+            "0.13",
+            "de9a2f287b36b6b749807ea3a13fd00b72be3d507a0b242e50e35c5f6f7b89ea",
+        ),
+        // Show the stopped copy's notice across all tabs and on replay (#2272).
+        (
+            "0.14",
+            "11866419d6007513e60db843be06d7d3be486be97f25cc5dd72053de7c2f4c36",
+        ),
+        // Check WebCrypto and recover from late board or settings updates (#2277).
+        (
+            "0.15",
+            "da26df2d0bd9f3328bf4b875bba1c522b3dd01360abf91fe60a0899423a03f9d",
+        ),
+        // Cap WebCrypto outside Chromium and Apple WebKit (#2277).
+        (
+            "0.16",
+            "b2753930b82c1f0986fa143721b88dff99902a1fb0e615d9b388e36bf8fc71e1",
+        ),
+        // Leave out spaces beside script separators (#2272).
+        (
+            "0.17",
+            "1e1a50e4761b88f987646328a28ec01d9dbcd3269c6316802367729b42d2472b",
+        ),
+        // Read signed board changes and ask for gaps (#2272).
+        (
+            "0.18",
+            "f4305079432edb98a4c2080ac34b4a54dd378579245505edbeebe81fb9d3dfbb",
+        ),
+        // Open a task's Day on today when it has no date (#2335).
+        (
+            "0.19",
+            "52ae82cb97a135379da70ccf22258217b3b775d04fee813b0a04f4ffd71345df",
+        ),
+        // Suggest an hour from now for a task without a time (#2337).
+        (
+            "0.20",
+            "d0f41e69a91782706d8b510051f3d21eafa9b8e75a9c37a542821b0d573b89a9",
+        ),
+        // Every screen opens at the top (#2338).
+        (
+            "0.21",
+            "a06e8a675afe04b673d69a4cba549a34729e1d18482b6411e8300c095a4594e5",
+        ),
     ];
 
     #[test]
@@ -7550,7 +7994,7 @@ mod tests {
             // the state table.
             let drawn: Vec<&str> = legal_for(&at)
                 .into_iter()
-                .filter(|a| !matches!(*a, "note" | "urgent" | "stat" | "not_urgent"))
+                .filter(|a| !matches!(*a, "note" | "urgent" | "stat" | "not_urgent" | "move"))
                 .collect();
             assert_eq!(drawn, was, "{state:?}");
         }
@@ -7718,8 +8162,8 @@ mod tests {
             );
         }
         // **An agent's task, seen by its own person** (#1070, LLD proposed
-        // 9): Yuki withdraws or reopens j1's work, but adds no note to it,
-        // retitles it or hands it on (ruling 9).
+        // 9): Yuki may also move j1's work (#2253). The personal For
+        // picker still cannot reassign it.
         t.create(vilago_core::NewRow {
             conv: ConvId("room1".into()),
             by: Some(agent("j2")),
@@ -7735,7 +8179,7 @@ mod tests {
             .into_iter()
             .find(|r| r.addressee == agent("j1"))
             .unwrap();
-        const ITS: [&str; 5] = ["cancel", "reopen", "note", "title", "reassign"];
+        const ITS: [&str; 6] = ["cancel", "reopen", "note", "title", "reassign", "move"];
         // **The row as the card reads it** (build's PR 1 review, I3): its
         // facts, and Yuki's card's MINE -- `toWhose` is how it knows him.
         let fact = serde_json::to_string(&row_for(&work, &humans())).unwrap();
@@ -8026,7 +8470,50 @@ mod tests {
         assert_eq!(signed_message("", 1, &json!({"x": 0.5})), None);
     }
 
-    /// **How a card checks, as its `opened` says** (#1065): only the two
+    #[test]
+    fn open_reports_do_not_refresh() {
+        let report = json!({"payload":{"type":"opened","report":true,"none":true}});
+        let open = json!({"payload":{"type":"opened"}});
+        assert_eq!(opened_in(&json!([report]).to_string()), None);
+        assert_eq!(
+            opened_in(&json!([report, open]).to_string()),
+            Some(Opened {
+                none: false,
+                board_rev: None
+            })
+        );
+    }
+
+    #[test]
+    fn open_logs_are_numeric_and_one_per_open_even_when_batched() {
+        let raw = json!([
+            {"payload":{"type":"opened","none":true,"checks":"webcrypto-refused",
+                "board":{"arrived":12,"checked":3,"failed":2,"accepted":1},
+                "agentconfig":{"arrived":7,"checked":4,"failed":3,"accepted":0},
+                "asks":{"sent":2,"failed":1},"openFailed":1,"largeNacl":5}},
+            {"payload":{"type":"opened","report":true,"checks":"private text","largeNacl":"private text",
+                "board":{"arrived":"private text","checked":-1,"failed":4294967296u64,"accepted":false},
+                "asks":{"sent":[],"failed":0.1}}},
+            {"payload":{"type":"opened","checks":"tweetnacl"}},
+            {"payload":{"type":"opened","checks":"webcrypto-capped","largeNacl":1}},
+            {"payload":{"type":"opened","none":"not a bool"}},
+            {"payload":{"type":"facts","checks":"webcrypto"}}
+        ]);
+        let lines = open_logs(&raw.to_string());
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "checks=webcrypto-refused none=true report=false board arrived=12 checked=3 failed=2 accepted=1 agentconfig arrived=7 checked=4 failed=3 accepted=0 asks sent=2 failed=1 openFailed=1 largeNacl=5");
+        assert!(lines[1].starts_with(
+            "checks=- none=false report=true board arrived=- checked=- failed=- accepted=-"
+        ));
+        assert!(lines[1].ends_with("asks sent=- failed=- openFailed=- largeNacl=-"));
+        assert!(lines[2].starts_with("checks=tweetnacl none=false report=false"));
+        assert!(lines[2].ends_with("largeNacl=-"));
+        assert!(lines[3].starts_with("checks=webcrypto-capped "));
+        assert!(lines[3].ends_with("largeNacl=1"));
+        assert!(open_logs("bad json").is_empty());
+    }
+
+    /// **How a card checks, as its `opened` says** (#1065): only the known
     /// ways there are, and only from an `opened`.
     #[test]
     fn a_cards_way_of_checking_is_read_off_its_opened() {
@@ -8037,9 +8524,21 @@ mod tests {
         );
         assert_eq!(
             checks_in(&batch(
+                json!({"type": "opened", "checks": "webcrypto-capped"})
+            )),
+            Some("webcrypto-capped")
+        );
+        assert_eq!(
+            checks_in(&batch(
                 json!({"type": "opened", "none": true, "checks": "tweetnacl"})
             )),
             Some("tweetnacl")
+        );
+        assert_eq!(
+            checks_in(&batch(
+                json!({"type": "opened", "checks": "webcrypto-refused"})
+            )),
+            Some("webcrypto-refused")
         );
         for p in [
             json!({"type": "opened"}),
@@ -8132,7 +8631,7 @@ mod tests {
             "const K = /*IDENTITY*/\"\"/*IDENTITY_END*/;",
             "// in a template",
             "// after a continuation",
-            "f(); // after code",
+            "f();// after code",
             "/* opens\n   and closes */ g();",
             "/*SEAT*/",
             "<script src=\"webxdc.js\"></script>",
@@ -8150,22 +8649,24 @@ mod tests {
         }
     }
 
-    /// **The shipped page only leaves lines out, and only comment lines,
+    /// **Before squeezing spaces within lines, only comment lines go,
     /// and only trims a line's front** (deploy, 2026-10-20; #1869 PR 1). Its
     /// lines are the source's, in order, each as written or with its leading
     /// spaces gone. Each line left out is a whole comment line: `//` in a
     /// script, on or inside a `/* */` in a style, or on or inside a
-    /// `<!-- -->` in the page's HTML (#1869 PR 6a). None sat in a template
-    /// that runs over lines, and the only ones of those trimmed are in an
-    /// `html` template's markup and start a tag or a `${…}` (#1869 PR 6b), or
-    /// start in the code of a `${…}` (PR 7b).
+    /// `<!-- -->` in the page's HTML (#1869 PR 6a). In a template only a
+    /// `//` line in expression code may go. Only the following lose indent:
+    /// `html` markup lines that start a tag or a `${…}` (#1869 PR 6b), or
+    /// lines starting in expression code (PR 7b).
     /// Templates are followed here by their backticks, `${` and braces,
     /// apart from `as_shipped`'s own scan: on this page no string or regex
     /// holds a backtick, and none in a `${…}` holds a brace.
     #[test]
     fn the_shipped_page_leaves_out_only_whole_comment_lines() {
         let src = index_html();
-        let shipped = as_shipped(src);
+        let shipped = trim_page(src, false);
+        // Only spaces may differ after squeezing code.
+        assert_eq!(as_shipped(src).replace(' ', ""), shipped.replace(' ', ""));
         let mut kept = shipped.split_inclusive('\n').peekable();
         let (mut backticks, mut in_css_comment, mut dropped) = (0usize, false, 0usize);
         let mut in_html_comment = false;
@@ -8213,10 +8714,10 @@ mod tests {
                 follow(line, &mut open, &mut backticks);
                 continue;
             }
+            let code = matches!(open.last(), Some(Open::Expr | Open::Brace));
             if kept.peek() == Some(&line.trim_start_matches([' ', '\t'])) {
                 kept.next();
                 let htm = open.last() == Some(&Open::Template(true));
-                let code = matches!(open.last(), Some(Open::Expr | Open::Brace));
                 assert!(
                     !inside && open.is_empty()
                         || code
@@ -8228,7 +8729,10 @@ mod tests {
                 continue;
             }
             dropped += 1;
-            assert_eq!(backticks % 2, 0, "left out inside a template: {t}");
+            assert!(
+                !inside && open.is_empty() || code && t.starts_with("//"),
+                "left out inside template text: {t}"
+            );
             let comment = t.starts_with("//")
                 || t.starts_with("/*")
                 || in_css_comment
@@ -8320,24 +8824,25 @@ mod tests {
             \x20   b\";\n\
             \x20 if (x) { `t` } /`/.test(a);\n\
             \x20 const w = `${\n\
+            \x20   // code inside the template expression\n\
             \x20   x}`;\n\
             \x20 done();\n\
             </script>\n";
         let want = "<script>\n\
-            const a = `one\n\
-            \x20   ${ b ? `two\n\
-            \x20     three ${ c } // not a comment` : \"\" }\n\
+            const a= `one\n\
+            \x20   ${b? `two\n\
+            \x20     three ${c} // not a comment`:\"\"}\n\
             \x20   four`;\n\
-            const s = \"a ` b\";\n\
-            const r = /`[/`]/g.test(s);\n\
-            const q = x / 2 / `y`;\n\
-            const u = \"http://x\";\n\
+            const s=\"a ` b\";\n\
+            const r= /`[/`]/g.test(s);\n\
+            const q=x / 2 / `y`;\n\
+            const u=\"http://x\";\n\
             next(u); /* a comment\n\
             \x20   that runs on */\n\
-            const v = \"a\\\n\
+            const v=\"a\\\n\
             \x20   b\";\n\
-            if (x) { `t` } /`/.test(a);\n\
-            const w = `${\n\
+            if(x){`t`}/`/.test(a);\n\
+            const w= `${\n\
             x}`;\n\
             done();\n\
             </script>\n";
@@ -8361,7 +8866,7 @@ mod tests {
             <p>kept</p> <!-- after a tag -->\n<!-- before --> <p>kept</p>\n\
             <script>\nconst a = \"<!--\";\n</script>\n</html>\n";
         let want = "<!DOCTYPE html>\n<html>\n<p>kept</p> <!-- after a tag -->\n<!-- before --> <p>kept</p>\n\
-            <script>\nconst a = \"<!--\";\n</script>\n</html>\n";
+            <script>\nconst a=\"<!--\";\n</script>\n</html>\n";
         assert_eq!(as_shipped(page), want);
         let shipped = as_shipped(index_html());
         assert!(
@@ -8420,25 +8925,25 @@ mod tests {
 </script>
 "#;
         let want = r#"<script>
-let n = 0;
-const a = n++ / 2 + `x
+let n=0;
+const a=n++ / 2 + `x
     keep this indent
   ${n}`;
-const b = n-- / 2 + `x
+const b=n-- / 2 + `x
 // not a comment
 `;
-const x = o.in / 2 + `y
+const x=o.in / 2 + `y
     kept
 `;
-if (s) /`/.test(s);
-const t = `line1
+if(s)/`/.test(s);
+const t= `line1
     indented text
 `;
-const e = n++ / 1 + "x\
+const e=n++ / 1 + "x\
     y";
-for (const k of [1]) /'/.test('a');
-while (k++ < 1) /`/.test('a');
-const u = `c
+for(const k of[1])/'/.test('a');
+while(k++ < 1)/`/.test('a');
+const u= `c
     d`;
 const o = {a: 1} / 2;
   const w = `w
@@ -8465,9 +8970,10 @@ fresh();
                     \x20 const s = `plain\n    <b>kept</b>\n`;\n  const p = o.html`x\n    <i>kept</i>`;\n\
                     \x20 const n = html`<p>${x ? html`<i>\n      <u>in</u></i>` : `y\n      <s>kept</s>`}\n    </p>`;\n\
                     </script>\n";
-        let want = "<script>\nconst v = html`<div>\n<b>${a}</b>\n${b}\n    text stays\n</div>${f(\nx)}`;\n\
-                    const s = `plain\n    <b>kept</b>\n`;\nconst p = o.html`x\n    <i>kept</i>`;\n\
-                    const n = html`<p>${x ? html`<i>\n<u>in</u></i>` : `y\n      <s>kept</s>`}\n</p>`;\n\
+        let want =
+            "<script>\nconst v=html`<div>\n<b>${a}</b>\n${b}\n    text stays\n</div>${f(\nx)}`;\n\
+                    const s= `plain\n    <b>kept</b>\n`;\nconst p=o.html`x\n    <i>kept</i>`;\n\
+                    const n=html`<p>${x?html`<i>\n<u>in</u></i>`:`y\n      <s>kept</s>`}\n</p>`;\n\
                     </script>\n";
         assert_eq!(as_shipped(page), want);
     }
@@ -8486,7 +8992,7 @@ fresh();
                 indented.push(line.to_string());
             }
             if in_script {
-                js.scan(line);
+                js.scan(line, false);
             }
             if t.contains("</script>") {
                 in_script = false;
@@ -8513,7 +9019,7 @@ fresh();
     }
     /// The page with only its comment lines left out, as before the trim.
     fn as_shipped_before_the_trim(page: &str) -> String {
-        let trimmed = as_shipped(page);
+        let trimmed = trim_page(page, false);
         let mut lines = trimmed.split_inclusive('\n');
         let mut out = String::new();
         let mut next = lines.next();
@@ -8527,6 +9033,31 @@ fresh();
             }
         }
         out
+    }
+
+    #[test]
+    fn the_shipped_page_squeezes_only_script_separators() {
+        let page = r#"<script>
+  const a = f( x, y ); const b = { a: 1 };
+  const t = `a, b = ( ) ${ f( a, b ) } z`;
+  const s = "a, b"; const r = /a, b[ )]/; // a, b
+  return x + +y - -z;
+  return
+  ( x );
+</script>
+<div>( a, b )</div>
+"#;
+        let want = r#"<script>
+const a=f(x,y);const b={a:1};
+const t= `a, b = ( ) ${f(a,b)} z`;
+const s="a, b";const r= /a, b[ )]/;// a, b
+return x + +y - -z;
+return
+(x);
+</script>
+<div>( a, b )</div>
+"#;
+        assert_eq!(as_shipped(page), want);
     }
 
     /// **The app's icon is a full-bleed 256 × 256 square with nothing
@@ -8674,10 +9205,12 @@ fresh();
         // (#1869's pick 4 is replaced). This only catches a card grown by
         // accident; raise it, with the reason here, when a feature needs it.
         // **225,000 since #2143** (2026-12-03): Yuki's house logo as the icon
-        // is 48,390 bytes (the flat redraw was 5,362: the logo is shaded, and
+        // was 48,390 bytes (the flat redraw was 5,362: the logo is shaded, and
         // a PNG does not deflate), which took the card from 175,000 to
         // 218,486, MEASURED. A 256-colour copy would be about half that, and
         // is the way back if Yuki wants the card smaller.
+        // #2253 repacks the identical IDAT stream with zlib (level 9,
+        // windowBits 12, memLevel 7, Z_FILTERED). No change to the pixels.
         assert!(
             bytes.len() < 225_000,
             "a card this big grew by accident: {}",
@@ -8943,6 +9476,16 @@ fresh();
     }
 
     #[test]
+    fn agent_move_requires_the_assignment_seen_and_a_target() {
+        let mut tap = json!({"type":"act","id":"t4","action":"move","to":"j1"});
+        assert!(parse_act(&tap).is_none());
+        tap["assignment"] = json!(0);
+        assert_eq!(parse_act(&tap).unwrap().to.as_deref(), Some("j1"));
+        tap["to"] = json!(null);
+        assert!(parse_act(&tap).is_none());
+    }
+
+    #[test]
     fn an_act_is_read_from_the_payload() {
         let a = parse_act(&json!({"type":"act","id":"t4","action":"close","note":"done"})).unwrap();
         assert_eq!(a.id, TaskId("t4".into()));
@@ -9183,11 +9726,13 @@ mod a_turn_that_stopped {
             ended_at: 0,
             handed_by: None,
             handed_at: 0,
+            handed_seq: 0,
             stopped: None,
             waiting: None,
             answered: None,
             mark: None,
             paused: None,
+            held: None,
             after: Vec::new(),
             parent: None,
             titled_by: None,
@@ -9196,6 +9741,29 @@ mod a_turn_that_stopped {
             produced_in: Default::default(),
             outputs: Vec::new(),
             tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_move_only_on_live_or_declined_work() {
+        let mut r = row();
+        r.handed_seq = 71;
+        for state in [
+            State::Open,
+            State::Claimed,
+            State::Declined,
+            State::Asked,
+            State::Closed,
+            State::Failed,
+            State::Cancelled,
+        ] {
+            r.state = state;
+            let card = row_for(&r, &vilago_core::Humans::default());
+            assert_eq!(
+                card.legal.iter().any(|a| a == "move"),
+                matches!(state, State::Open | State::Claimed | State::Declined)
+            );
+            assert_eq!(serde_json::to_value(card).unwrap()["assignment"], 71);
         }
     }
 
@@ -9704,10 +10272,7 @@ mod attribution {
             .unwrap();
         assert_eq!(
             line(&claimed, &humans),
-            format!(
-                "{} Reviewer - j2 started: Review #1329",
-                tool_for(&made.id.0)
-            )
+            format!("{} Reviewer - j2 started: Review #1329", "▶️")
         );
     }
 
@@ -10151,6 +10716,7 @@ mod kinds_on_the_board {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         };
         // Their agent reads it among the room lines...
@@ -10621,12 +11187,7 @@ mod kinds_on_the_board {
             })
             .unwrap();
         let handed = t
-            .append(
-                &made.id,
-                &room,
-                Some(mia),
-                TaskAct::Reassigned { to: yuki() },
-            )
+            .append(&made.id, &room, Some(mia), TaskAct::reassigned(yuki()))
             .unwrap();
         let row = || {
             t.rows()
@@ -10801,6 +11362,7 @@ mod kinds_on_the_board {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         }
     }
@@ -11203,7 +11765,7 @@ mod more_taps {
             p(serde_json::json!({"type": "more", "list": "done", "before": "t12"})),
             Some(More {
                 list: List::Done,
-                before: TaskId("t12".into()),
+                cursor: TaskId("t12".into()),
                 tag: None,
             })
         );
@@ -11232,23 +11794,41 @@ mod opened_cards {
         let p = |v: serde_json::Value| parse_opened(&v);
         assert_eq!(
             p(serde_json::json!({"type": "opened"})),
-            Some(Opened { none: false })
+            Some(Opened {
+                none: false,
+                board_rev: None
+            })
         );
         assert_eq!(
             p(serde_json::json!({"type": "opened", "none": true})),
-            Some(Opened { none: true })
+            Some(Opened {
+                none: true,
+                board_rev: None
+            })
         );
         assert!(p(serde_json::json!({"type": "open"})).is_none());
         assert!(p(serde_json::json!({"type": "opened", "none": "yes"})).is_none());
         let raw = |items: serde_json::Value| items.to_string();
         assert_eq!(opened_in(&raw(serde_json::json!([]))), None);
+        let batch = |n| {
+            raw(serde_json::json!([
+                {"payload": {"type":"opened", "boardRev":12}},
+                {"payload": {"type":"opened", "boardRev":n}},
+                {"payload": {"type":"opened", "boardRev":0, "report":true}}
+            ]))
+        };
+        assert!(!opened_in(&batch(12)).unwrap().none);
+        assert!(opened_in(&batch(11)).unwrap().none);
         assert_eq!(
             opened_in(&raw(serde_json::json!([
                 {"serial": 1, "payload": {"type": "opened"}},
                 {"serial": 2, "payload": {"type": "opened", "none": true}},
                 {"serial": 3, "payload": {"type": "facts", "rows": []}},
             ]))),
-            Some(Opened { none: true }),
+            Some(Opened {
+                none: true,
+                board_rev: None
+            }),
             "one answer per batch, holding none if any said so"
         );
     }
@@ -11797,7 +12377,7 @@ mod agents_in_every_chat {
             parse_more(&json!({"type": "more", "list": "agents", "here": true, "before": "t3"})),
             Some(More {
                 list: List::Agents,
-                before: TaskId("t3".into()),
+                cursor: TaskId("t3".into()),
                 tag: None,
             }),
             "a here from an older card is let be"
@@ -12928,6 +13508,7 @@ mod one_word_per_state {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         }
     }
@@ -12939,7 +13520,7 @@ mod one_word_per_state {
     /// them.
     #[test]
     fn own_work_is_started_or_added_and_a_pickup_is_started() {
-        let tool = tool_for("t1");
+        let tool = "▶️";
         assert_eq!(
             line(false, &created("j2", Vec::new()), &words(true, false, None)).unwrap(),
             format!("{tool} Du - j2 started: write the plan")
@@ -13188,6 +13769,7 @@ mod one_mark_per_line {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         }
     }
@@ -13217,7 +13799,7 @@ mod one_mark_per_line {
         same: Option<bool>,
         act: TaskAct,
         row: RowWords,
-        /// `None`: the task's own tool, `tool_for(id)`.
+        /// `None`: a started line, `▶️` (#2303).
         mark: Option<&'static str>,
     }
 
@@ -13295,7 +13877,7 @@ mod one_mark_per_line {
                 "handed to someone",
                 "Du - j2",
                 None,
-                TaskAct::Reassigned { to: party("j1") },
+                TaskAct::reassigned(party("j1")),
                 row(),
                 Some("➡️"),
             ),
@@ -13303,7 +13885,7 @@ mod one_mark_per_line {
                 "given back",
                 "Du - j2",
                 None,
-                TaskAct::Reassigned { to: party("j1") },
+                TaskAct::reassigned(party("j1")),
                 RowWords {
                     back: true,
                     ..row()
@@ -13482,8 +14064,8 @@ mod one_mark_per_line {
     }
 
     /// **Every kind of line starts with its table's mark**, for any task:
-    /// only a started line wears a tool, the task's own, and nothing wears
-    /// the hourglass.
+    /// a started line is ▶️ (#2303), no info line wears a tool, and nothing
+    /// wears the hourglass.
     #[test]
     fn each_kind_of_line_starts_with_its_mark() {
         let humans = humans();
@@ -13500,18 +14082,16 @@ mod one_mark_per_line {
                         &humans,
                     )
                     .unwrap_or_else(|| panic!("{}: no line", c.kind));
-                    let want = c.mark.unwrap_or_else(|| tool_for(id));
+                    let want = c.mark.unwrap_or("▶️");
                     assert!(
                         line.starts_with(&format!("{want} ")),
                         "{} on {id}: {line}",
                         c.kind
                     );
                     assert!(!line.starts_with('⏳'), "{} on {id}: {line}", c.kind);
-                    let tool = TOOLS.iter().any(|t| line.starts_with(t));
-                    assert_eq!(
-                        tool,
-                        c.mark.is_none(),
-                        "only a started line wears a tool: {} on {id}: {line}",
+                    assert!(
+                        !TOOLS.iter().any(|t| line.starts_with(t)),
+                        "no info line wears a tool: {} on {id}: {line}",
                         c.kind
                     );
                 }
@@ -13519,11 +14099,11 @@ mod one_mark_per_line {
         }
     }
 
-    /// **Added and asked are the same for any two tasks; started is each
-    /// task's own tool, and the same for a pickup of another's** (Yuki,
-    /// 2026-11-22, 23:51).
+    /// **Added, asked and started are the same for any two tasks, and a
+    /// pickup of another's reads as a start** (#2303; the owner, 21 Dec: one
+    /// fixed ▶️, not the task's own tool as #1916 had it).
     #[test]
-    fn added_and_asked_do_not_rotate_but_started_does() {
+    fn no_kind_of_line_rotates_by_task() {
         let humans = humans();
         let said = |kind: &str, id: &str| {
             let c = cases().into_iter().find(|c| c.kind == kind).unwrap();
@@ -13538,7 +14118,12 @@ mod one_mark_per_line {
             )
             .unwrap()
         };
-        for kind in ["added", "asked of an agent"] {
+        for kind in [
+            "added",
+            "asked of an agent",
+            "started, straight away",
+            "started, a pickup of one another gave",
+        ] {
             let first = said(kind, "t1");
             assert_eq!(first, said(kind, "t2"), "{kind}");
             assert_eq!(first, said(kind, "t9"), "{kind}");
@@ -13547,17 +14132,67 @@ mod one_mark_per_line {
             "started, straight away",
             "started, a pickup of one another gave",
         ] {
-            assert_ne!(
-                said(kind, "t1"),
-                said(kind, "t2"),
-                "{kind}: its task's own tool"
-            );
-            assert!(said(kind, "t2").starts_with(tool_for("t2")), "{kind}");
+            assert!(said(kind, "t2").starts_with("▶️ "), "{kind}");
         }
         assert_eq!(
             said("started, a pickup of one another gave", "t4"),
             said("started, straight away", "t4"),
-            "a pickup reads as a start, with the same tool"
+            "a pickup reads as a start, with the same mark"
+        );
+    }
+
+    /// **▶️ is Started's alone and clashes with no working reaction**
+    /// (#2303): it is in no `activity::pool`, and no other kind of line wears
+    /// it. The kinds' other marks stay outside every pool too, bar the one
+    /// overlap there is today, Offered's 🤝 with Delegating's: pinned, so a
+    /// second one fails.
+    #[test]
+    fn the_started_mark_is_its_own_and_in_no_reaction_pool() {
+        use vilago_core::activity::{pool, Class};
+        use InfoLine::*;
+        let kinds = [
+            Added, AddedAfter, Started, Asked, Gave, Handed, GaveBack, Waiting, Reopened, Restored,
+            Finished, Failed, HandedBack, Deleted, Stopped, Withdrawn, NeedsOk, Allowed,
+            NotAllowed, Decided, Answered, Offered,
+        ];
+        // A new kind must be added above: this match has no `_`.
+        for k in kinds {
+            match k {
+                Added | AddedAfter | Started | Asked | Gave | Handed | GaveBack | Waiting
+                | Reopened | Restored | Finished | Failed | HandedBack | Deleted | Stopped
+                | Withdrawn | NeedsOk | Allowed | NotAllowed | Decided | Answered | Offered => {}
+            }
+        }
+        let pools: Vec<&str> = [
+            Class::Thinking,
+            Class::Coding,
+            Class::Running,
+            Class::Web,
+            Class::Delegating,
+        ]
+        .into_iter()
+        .flat_map(pool)
+        .copied()
+        .collect();
+        assert_eq!(Started.mark(), "▶️");
+        assert!(!pools.contains(&"▶️"), "a reaction wears the started mark");
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k != Started && k.mark() == "▶️")
+                .count(),
+            0,
+            "another kind of line wears Started's mark"
+        );
+        let in_a_pool: Vec<&str> = kinds
+            .iter()
+            .map(|k| InfoLine::mark(*k))
+            .filter(|m| pools.contains(m))
+            .collect();
+        assert_eq!(
+            in_a_pool,
+            ["🤝"],
+            "only Offered's 🤝 is also a reaction's (Delegating)"
         );
     }
 }
@@ -13592,7 +14227,7 @@ mod the_board_wire_format {
         json!([{"payload": p, "serial": 1}]).to_string()
     }
 
-    const CARD_SENDS: [&str; 15] = [
+    const CARD_SENDS: [&str; 17] = [
         "act",
         "add",
         "open",
@@ -13608,8 +14243,10 @@ mod the_board_wire_format {
         "act-tag",
         "left-ask",
         "more-left",
+        "more-linked",
+        "rowNotes-ask",
     ];
-    const HARNESS_SENDS: [&str; 9] = [
+    const HARNESS_SENDS: [&str; 12] = [
         "facts",
         "facts-replaced",
         "refused",
@@ -13619,6 +14256,9 @@ mod the_board_wire_format {
         "facts-tags",
         "left",
         "page-left",
+        "page-linked",
+        "page-lean",
+        "rowNotes",
     ];
 
     /// **Every type the board speaks has its example**, and nothing else is
@@ -13627,8 +14267,12 @@ mod the_board_wire_format {
     fn every_type_the_board_speaks_has_its_example() {
         let ex = examples();
         let names: std::collections::BTreeSet<&str> = ex.keys().map(String::as_str).collect();
-        let all: std::collections::BTreeSet<&str> =
-            CARD_SENDS.iter().chain(&HARNESS_SENDS).copied().collect();
+        let all: std::collections::BTreeSet<&str> = CARD_SENDS
+            .iter()
+            .chain(&HARNESS_SENDS)
+            .copied()
+            .chain(["info-links"])
+            .collect();
         assert_eq!(names, all);
         let types: std::collections::BTreeSet<&str> =
             ex.values().filter_map(|v| v["type"].as_str()).collect();
@@ -13646,6 +14290,7 @@ mod the_board_wire_format {
                 "opened",
                 "page",
                 "refused",
+                "rowNotes",
                 "standing",
                 "update",
                 "version_mismatch",
@@ -13653,6 +14298,64 @@ mod the_board_wire_format {
             ]
             .into()
         );
+    }
+
+    // Keep the harness's board destinations and the card's cold-start
+    // cases on one list (#2254). A tag link is made by the card alone.
+    #[test]
+    fn board_info_links_have_a_card_route() {
+        use std::collections::BTreeSet;
+        let ex = examples();
+        let links = &ex["info-links"];
+        for (name, id) in [("row", "t2"), ("approvalRow", "t5")] {
+            assert_eq!(links[name], row_anchor(&TaskId(id.into())));
+        }
+        // Compare families, keeping the distinct new-agent and proposal
+        // routes. Setup includes fixed provider names and draft IDs.
+        let shape = |href: &str| {
+            let prefix = href.split_once('{').map_or(href, |(p, _)| p);
+            for family in [
+                "row-",
+                "approve-",
+                "setup-",
+                "agent-",
+                "confirm-",
+                "new-agent~create-",
+            ] {
+                let start = format!("index.html#{family}");
+                if prefix.starts_with(&start) {
+                    return start;
+                }
+            }
+            prefix.to_owned()
+        };
+        let tag = parse_left(&ex["left-ask"]).unwrap();
+        assert_eq!(links["left"], format!("index.html#left-{tag}"));
+        let documented: BTreeSet<_> = links
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| *name != "left")
+            .map(|(_, v)| shape(v.as_str().unwrap()))
+            .collect();
+        let mut sent = BTreeSet::new();
+        for (path, src) in vilago_core::test_support::production_sources() {
+            if !path.ends_with("vilago-board/src/lib.rs")
+                && !path.ancestors().any(|p| p.ends_with("vilago/src"))
+            {
+                continue;
+            }
+            for line in src.lines().map(str::trim).filter(|l| !l.starts_with("//")) {
+                for literal in line.split('"').skip(1).step_by(2) {
+                    if literal.starts_with("index.html#")
+                        || (literal == "index.html" && line.starts_with("href:"))
+                    {
+                        sent.insert(shape(literal));
+                    }
+                }
+            }
+        }
+        assert_eq!(sent, documented);
     }
 
     /// **What the card sends, read as the harness reads it**, each a tap.
@@ -13677,7 +14380,7 @@ mod the_board_wire_format {
         assert_eq!(parse_opened(&ex["opened"]).map(|o| o.none), Some(false));
         let more = parse_more(&ex["more"]).expect("more");
         assert_eq!(
-            (more.list.as_str(), more.before.0.as_str()),
+            (more.list.as_str(), more.cursor.0.as_str()),
             ("done", "t20")
         );
         let s = parse_standing(&ex["standing"]).expect("standing");
@@ -13717,9 +14420,27 @@ mod the_board_wire_format {
         assert_eq!(lefts_in(&batch(&ex["left-ask"])), ["parents"]);
         let more = parse_more(&ex["more-left"]).expect("more-left");
         assert_eq!(
-            (more.list, more.tag.as_deref(), more.before.0.as_str()),
+            (more.list, more.tag.as_deref(), more.cursor.0.as_str()),
             (List::Left, Some("parents"), "t30")
         );
+        let link = parse_more(&ex["more-linked"]).expect("more-linked");
+        assert_eq!(
+            (link.list.as_str(), link.cursor.0.as_str()),
+            ("linked", "t21")
+        );
+        assert!(parse_more(&json!({"type":"more","list":"linked","id":"../t1"})).is_none());
+        assert!(parse_more(&json!({"type":"more","list":"linked","before":"t1"})).is_none());
+        // **An ended row's notes, asked** (#2221 part F3), and the
+        // harness's own answer is no ask.
+        assert_eq!(
+            parse_row_notes(&ex["rowNotes-ask"]),
+            Some(TaskId("t30".into()))
+        );
+        assert_eq!(
+            row_notes_in(&batch(&ex["rowNotes-ask"])),
+            [TaskId("t30".into())]
+        );
+        assert!(row_notes_in(&batch(&ex["rowNotes"])).is_empty());
         // The envoy groups' ask among them (#1643's PR 2).
         for name in CARD_SENDS {
             assert!(tally(&batch(&ex[name])).tapped, "{name} is no tap");
@@ -13748,7 +14469,9 @@ mod the_board_wire_format {
         let rows: Vec<BoardRow> =
             serde_json::from_value(ex["page"]["rows"].clone()).expect("the page's rows");
         let list = List::parse("done").expect("a list");
-        assert_eq!(ex["page"], page(list, rows, false));
+        assert_eq!(ex["page"], page(list, rows.clone(), false));
+        let link = parse_more(&ex["more-linked"]).unwrap();
+        assert_eq!(ex["page-linked"], link.answer(rows, false));
         // **A tag's counts, What's left and its page** (#2080, §4).
         assert_eq!(ex["facts-tags"]["v"], ASSET_VERSION);
         let counts: Vec<TagCount> =
@@ -13774,6 +14497,36 @@ mod the_board_wire_format {
         assert!(board(&l["rows"])[0].tags.contains(&"parents".to_string()));
         let p = &ex["page-left"];
         assert_eq!(*p, left_page("parents", board(&p["rows"]), false));
+        // **A lean row and its notes** (#2221 part F3): put back together,
+        // the row the harness has, which it leans and answers as the doc
+        // does.
+        let lean = &ex["page-lean"]["rows"][0];
+        let mut full = lean.clone();
+        let whole = full.as_object_mut().expect("a row");
+        for k in LEAN_KEYS.iter().chain(&["lean"]) {
+            whole.remove(*k);
+        }
+        whole.extend(
+            ex["rowNotes"]["row"]
+                .as_object()
+                .expect("its notes")
+                .clone(),
+        );
+        let row: BoardRow = serde_json::from_value(full.clone()).expect("a BoardRow");
+        assert_eq!(serde_json::to_value(&row).unwrap(), full);
+        // Its mark, the stored row's last move, as the doc has it.
+        let mark = ex["rowNotes"]["lean"]
+            .as_str()
+            .expect("its mark")
+            .to_string();
+        assert_eq!(lean["lean"], json!(mark));
+        assert_eq!(
+            row_notes_with(&full, mark.clone()).as_ref(),
+            Some(&ex["rowNotes"])
+        );
+        let mut lean_page = page(List::parse("done").expect("a list"), vec![row], false);
+        lean_payload_with(&mut lean_page, &|_| Some(mark.clone()));
+        assert_eq!(lean_page, ex["page-lean"]);
         let text = |v: &Value| v.as_str().expect("a string").to_string();
         let people: Vec<Giving> = ex["giving"]["people"]
             .as_array()
@@ -13804,5 +14557,268 @@ mod the_board_wire_format {
         for name in HARNESS_SENDS {
             assert!(!tally(&batch(&ex[name])).tapped, "{name} counts as a tap");
         }
+    }
+}
+
+#[cfg(test)]
+mod lean_rows {
+    use super::tests::{agent, humans, store};
+    use super::*;
+    use vilago_core::{ConvId, Pointer, Tasks, Verb};
+
+    fn trip() -> ConvId {
+        ConvId("trip".into())
+    }
+
+    /// `n` characters of words, as an agent writes them, from `seed`.
+    fn words(seed: usize, n: usize) -> String {
+        const W: [&str; 12] = [
+            "the", "plan", "checked", "flights", "and", "hotel", "prices", "for", "next", "week",
+            "booked", "train",
+        ];
+        let mut s = String::new();
+        let mut i = seed;
+        while s.len() < n {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(W[i % W.len()]);
+            i = (i * 7 + 3) % 1009;
+        }
+        s.truncate(n);
+        s
+    }
+
+    /// j1's row in Trip, asked by j2 in `ask` characters, with a note of
+    /// each of `notes`' lengths, closed in `close` characters with a link
+    /// when it is given.
+    fn row(t: &Tasks, i: usize, ask: usize, notes: &[usize], close: Option<usize>) -> TaskId {
+        let m = t
+            .create_checked(
+                vilago_core::NewRow {
+                    conv: trip(),
+                    by: Some(agent("j2")),
+                    verb: Verb::Do,
+                    pointer: Pointer::new(format!("p{i}")).unwrap(),
+                    to: agent("j1"),
+                    note: Some(words(i, ask)),
+                    title: Some(words(i + 1, 60)),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        for (k, n) in notes.iter().enumerate() {
+            t.append(
+                &m.id,
+                &trip(),
+                Some(agent("j1")),
+                vilago_core::act_from("note", Some(words(i + k, *n)), None, Vec::new()).unwrap(),
+            )
+            .unwrap();
+        }
+        if let Some(n) = close {
+            t.append(
+                &m.id,
+                &trip(),
+                Some(agent("j1")),
+                TaskAct::Closed {
+                    note: Some(words(i + 9, n)),
+                    files: Vec::new(),
+                    decided: false,
+                    links: vec![format!("https://github.com/x/y/pull/{i}")],
+                },
+            )
+            .unwrap();
+        }
+        m.id
+    }
+
+    fn facts_of(t: &Tasks) -> Value {
+        let rows = t.rows().unwrap();
+        facts(&rows, &humans(), None, &People::new(), &Rooms::new(), None)
+    }
+
+    /// **An ended row carries what its line shows** (#2221 part F3): its
+    /// title, how it ended, when and who. What its page alone reads is the
+    /// answer to `rowNotes`, under the mark the lean row carries.
+    #[test]
+    fn an_ended_row_carries_only_what_its_line_shows() {
+        let t = store();
+        let id = row(&t, 1, 300, &[200, 200], Some(400));
+        let mut f = facts_of(&t);
+        let full = f["rows"][0].clone();
+        let stored = t.rows().unwrap();
+        lean_payload(&mut f, &stored);
+        let lean = &f["rows"][0];
+        assert_eq!(lean["lean"], json!(lean_mark(&stored[0])), "its last move");
+        for k in [
+            "id",
+            "title",
+            "state",
+            "from",
+            "to",
+            "toName",
+            "updatedAt",
+            "legal",
+        ] {
+            assert_eq!(lean[k], full[k], "{k}: {lean}");
+        }
+        let o = &full["outcome"];
+        assert_eq!(
+            lean["outcome"],
+            json!({"by": o["by"], "byName": o["byName"], "act": "closed", "at": o["at"]}),
+            "{lean}"
+        );
+        for k in ["ask", "lines", "notes", "links"] {
+            assert!(full.get(k).is_some(), "{k}: {full}");
+            assert!(lean.get(k).is_none(), "{k}: {lean}");
+        }
+        let lines = full["lines"].as_array().unwrap().len() as u64
+            + full["linesMore"].as_u64().unwrap_or(0);
+        assert_eq!(lean["linesMore"], json!(lines), "every line it has had");
+        assert!(
+            lean.to_string().len() * 3 < full.to_string().len(),
+            "{} of {}",
+            lean.to_string().len(),
+            full.to_string().len()
+        );
+        let answer = row_notes(&full, &stored[0]).expect("an ended row's notes");
+        assert_eq!(
+            (&answer["type"], &answer["id"], &answer["lean"]),
+            (&json!("rowNotes"), &json!(id.0), &lean["lean"])
+        );
+        for k in ["ask", "lines", "notes", "links", "outcome"] {
+            assert_eq!(answer["row"][k], full[k], "{k}");
+        }
+        // **Shown another way, the same mark** (j2's MUST 1 on #2239): an
+        // answer reads its paths through a view of its own row alone, so
+        // its words may differ from the facts'; its mark doesn't.
+        let mut shown = full.clone();
+        shown["lines"][0]["text"] = json!("see plan.md");
+        assert_eq!(row_notes(&shown, &stored[0]).unwrap()["lean"], lean["lean"]);
+        let mut other = stored[0].clone();
+        other.id = TaskId("t999".into());
+        assert_eq!(row_notes(&full, &other), None, "not this row");
+        // **What's left's and a page's ended rows too**, as the facts'.
+        let mut left = json!({"type": "left", "rows": [full.clone()], "ended": [full.clone()]});
+        lean_payload(&mut left, &stored);
+        assert_eq!((&left["rows"][0], &left["ended"][0]), (lean, lean));
+        // A row whose stored row isn't given is left whole.
+        let mut unknown = json!({"rows": [full.clone()]});
+        lean_payload(&mut unknown, &[]);
+        assert_eq!(unknown["rows"][0], full);
+        // A note on it moves its mark: an older answer isn't drawn on it.
+        t.append(
+            &id,
+            &trip(),
+            Some(agent("j1")),
+            vilago_core::act_from("note", Some("one more".into()), None, Vec::new()).unwrap(),
+        )
+        .unwrap();
+        let mut g = facts_of(&t);
+        lean_payload(&mut g, &t.rows().unwrap());
+        assert_ne!(g["rows"][0]["lean"], lean["lean"]);
+        assert_eq!(g["rows"][0]["linesMore"], json!(lines + 1));
+    }
+
+    /// **A live row stays whole, and an ended one keeps what its line
+    /// reads**: a decision's answer, an approval's or a decided row's last
+    /// note. One with nothing to leave off isn't marked.
+    #[test]
+    fn live_rows_stay_whole_and_an_ended_line_keeps_what_it_reads() {
+        let t = store();
+        row(&t, 1, 300, &[200, 200], None);
+        let mut f = facts_of(&t);
+        let live = f["rows"][0].clone();
+        assert_eq!(live["state"], "open");
+        lean_payload(&mut f, &t.rows().unwrap());
+        assert_eq!(f["rows"][0], live, "a live row is never lean");
+        let ask = json!({"by": "j1", "byName": "j1", "text": "Lisbon or Porto?"});
+        let decided =
+            json!({"by": "yuki", "byName": "Yuki", "act": "decided", "at": 5, "text": "Lisbon"});
+        let mut rows = vec![
+            json!({"id": "t1", "state": "closed", "kind": "decision", "outcome": decided, "ask": ask}),
+            json!({"id": "t2", "state": "closed", "kind": "task", "approval": {"reference": "a1", "decide": false},
+                "notes": [{"by": "Yuki", "act": "finished", "at": 5, "text": "not allowed"}], "ask": ask}),
+            json!({"id": "t3", "state": "closed", "kind": "task",
+                "notes": [{"by": "Yuki", "act": "decided", "at": 5, "text": "Porto"}], "ask": ask}),
+            json!({"id": "t4", "state": "closed", "kind": "decision", "outcome": decided}),
+            json!({"id": "t5", "state": "failed", "kind": "task", "ask": ask}),
+            json!({"id": "t6", "state": "declined", "kind": "task", "ask": ask}),
+            json!({"id": "t7", "state": "cancelled", "kind": "task", "ask": ask}),
+            json!({"id": "t8", "state": "claimed", "kind": "task", "ask": ask}),
+        ];
+        let before = rows.clone();
+        lean_with(&mut rows, &|id| Some(format!("m-{id}")));
+        assert_eq!(
+            rows[0]["outcome"], decided,
+            "a decision's answer is its line"
+        );
+        assert_eq!(rows[1]["notes"], before[1]["notes"], "an approval's line");
+        assert_eq!(rows[2]["notes"], before[2]["notes"], "a decided row's line");
+        assert_eq!(rows[3], before[3], "nothing to leave off, so no mark");
+        assert_eq!(rows[7], before[7], "a live row");
+        for i in [0, 1, 2, 4, 5, 6] {
+            assert!(rows[i].get("ask").is_none(), "{}", rows[i]);
+            assert_eq!(
+                rows[i]["lean"],
+                json!(format!("m-{}", before[i]["id"].as_str().unwrap())),
+                "{}",
+                rows[i]
+            );
+        }
+    }
+
+    /// **A busy board, 80 rows half done, in at most 60 KB** (#2221
+    /// part F3; j2's target). MEASURED (j2, 19 Dec): a snapshot of 80 rows
+    /// was 130 KB, and its 42 ended rows' notes, asks, lines and outcomes 84
+    /// KB of it. These rows make a snapshot as big, the ended ones carrying
+    /// about 2 KB each that their line doesn't show.
+    #[test]
+    fn an_eighty_row_board_half_done_is_at_most_60_kb() {
+        let t = store();
+        for i in 0..40 {
+            row(&t, i, 150, &[], None);
+        }
+        for i in 40..80 {
+            row(&t, i, 250, &[250, 250], Some(300));
+        }
+        let mut f = facts_of(&t);
+        assert_eq!(f["rows"].as_array().map(Vec::len), Some(80));
+        let whole = f.to_string().len();
+        lean_payload(&mut f, &t.rows().unwrap());
+        let lean = f.to_string().len();
+        println!("# 80 rows, half done: whole {whole} bytes, lean {lean}");
+        assert!(
+            (120_000..140_000).contains(&whole) && lean <= 60_000,
+            "whole {whole} bytes, lean {lean}"
+        );
+    }
+
+    /// **Asked only as the card asks** (#2221 part F3): a task's id, each
+    /// once; never the harness's own answer, and never another word.
+    #[test]
+    fn a_rows_notes_are_asked_by_a_tasks_id() {
+        let raw = json!([
+            {"payload": {"type": "rowNotes", "id": "t12"}},
+            {"payload": {"type": "rowNotes", "id": "t12"}},
+            {"payload": {"type": "rowNotes", "id": "t13", "lean": "x", "row": {}}},
+            {"payload": {"type": "rowNotes", "id": "../t14"}},
+            {"payload": {"type": "rowNotes", "id": "t"}},
+            {"payload": {"type": "rowNotes", "id": 15}},
+            {"payload": {"type": "rowNotes", "id": format!("t{}", "1".repeat(20))}},
+            {"payload": {"type": "left", "id": "t16"}},
+            {"payload": {"type": "rowNotes", "id": "t17"}},
+        ])
+        .to_string();
+        assert_eq!(
+            row_notes_in(&raw),
+            [TaskId("t12".into()), TaskId("t17".into())]
+        );
+        assert_eq!(
+            row_notes_with(&json!({"id": "t1", "state": "open"}), "1".into()),
+            None
+        );
     }
 }

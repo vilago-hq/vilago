@@ -122,9 +122,9 @@ pub fn act_from(
                 text: note.unwrap_or_default(),
             }
         }
-        "reassign" => TaskAct::Reassigned {
-            to: to.ok_or_else(|| "a reassign needs somebody to reassign to".to_string())?,
-        },
+        "reassign" => TaskAct::reassigned(
+            to.ok_or_else(|| "a reassign needs somebody to reassign to".to_string())?,
+        ),
         "now" => TaskAct::BroughtBack,
         // **A mark says whose word it is** (#1649), which [`mark`] is given.
         "urgent" | "stat" | "not_urgent" => {

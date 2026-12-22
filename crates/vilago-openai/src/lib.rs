@@ -110,6 +110,11 @@ pub struct ChatCompletions {
     /// for every request with the same fixed instructions. True for
     /// OpenRouter and for OpenAI. See the function `cache_key`.
     cache_key: bool,
+    /// **Whether a request may offer OpenRouter's own web search** (#1119),
+    /// its `openrouter:web_search` server tool, where the surface offers it
+    /// ([`vilago_core::ToolSurface::web_search`]). True for an OpenRouter
+    /// address: OpenAI and Ollama don't know it.
+    server_tools: bool,
     /// **How long one answer is read for, at most**: [`ANSWER_WITHIN`], which
     /// only a test changes (`with_answer_within`).
     answer_within: Duration,
@@ -283,6 +288,7 @@ impl ChatCompletions {
             window: None,
             deny_data_collection: openrouter,
             require_parameters: openrouter,
+            server_tools: openrouter,
             answer_within: ANSWER_WITHIN,
             parameters_unmet: std::sync::atomic::AtomicBool::new(false),
             client: std::sync::OnceLock::new(),
@@ -320,6 +326,19 @@ impl ChatCompletions {
     #[cfg(test)]
     fn with_cache_key(mut self, send: bool) -> Self {
         self.cache_key = send;
+        self
+    }
+
+    /// Whether a request may offer OpenRouter's web search (#1119): true
+    /// for OpenRouter. Set rather than read from the address in a test, as
+    /// [`Self::denies_data_collection`] is.
+    pub fn offers_server_tools(&self) -> bool {
+        self.server_tools
+    }
+
+    #[cfg(test)]
+    fn with_server_tools(mut self, offer: bool) -> Self {
+        self.server_tools = offer;
         self
     }
 
@@ -889,22 +908,50 @@ fn sent_again_without_requiring(name: &str, model: &str, body: &Value) -> String
     )
 }
 
-/// Render the tool surface as this API expects it.
-fn tools_json(defs: &[ToolDef]) -> Value {
-    Value::Array(
-        defs.iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.schema,
-                    }
-                })
+/// Render the tool surface as this API expects it: each of the harness's
+/// tools, and **OpenRouter's own web search** after them when `search` says
+/// this request may offer it (#1119) -- a server tool, which OpenRouter runs
+/// and whose results the model is handed within the same request, so no call
+/// of it comes back here.
+///
+/// DOCUMENTED, OpenRouter's web search server tool guide, read 2026-12-19:
+/// `{"type": "openrouter:web_search", "parameters": {"max_uses": n}}` in
+/// `tools`, beside function tools; `max_uses` caps the request's searches,
+/// enforced by OpenRouter for its own engines and forwarded only to
+/// Anthropic's native search. In beta.
+fn tools_json(defs: &[ToolDef], search: Option<vilago_core::WebSearch>) -> Value {
+    let mut tools: Vec<Value> = defs
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.schema,
+                }
             })
-            .collect(),
-    )
+        })
+        .collect();
+    if let Some(s) = search {
+        tools.push(json!({
+            "type": "openrouter:web_search",
+            "parameters": {"max_uses": s.max_uses},
+        }));
+    }
+    Value::Array(tools)
+}
+
+/// **How many web searches an answer says ran** (#1119): OpenRouter's
+/// `usage.server_tool_use_details.web_search_requests`, which counts a
+/// provider's native search too; or Anthropic's spelling,
+/// `usage.server_tool_use.web_search_requests`, which OpenRouter's Messages
+/// API uses and the issue first named. Nothing said is none.
+fn web_searches(usage: &Value) -> u32 {
+    ["server_tool_use_details", "server_tool_use"]
+        .iter()
+        .find_map(|k| usage.get(k)?.get("web_search_requests")?.as_u64())
+        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// **The room's recent history as the entries a fresh conversation starts
@@ -1162,7 +1209,13 @@ impl ChatCompletions {
             if let Some(k) = &key {
                 body.insert("prompt_cache_key".into(), json!(k));
             }
-            let tools = offer.then(|| tools_json(&defs));
+            // **OpenRouter's web search, where the surface offers it**
+            // (#1119), and never where no tools are offered, nor on the last
+            // calls of the budget, which are kept for recording.
+            let search = (self.server_tools && offer && left > RESERVED_FOR_RECORDING)
+                .then(|| ask.tools.web_search())
+                .flatten();
+            let tools = offer.then(|| tools_json(&defs, search));
             // What this round should cost the server to read, for noticing
             // one that read far less (#592).
             let sent = estimated_prompt_tokens(&msgs, tools.as_ref());
@@ -1171,6 +1224,11 @@ impl ChatCompletions {
             }
             let resp = self.post(&Value::Object(body))?;
 
+            // **The searches it ran, told to the surface** (#1119), which
+            // counts them for the turn.
+            if let Some(n) = resp.get("usage").map(web_searches).filter(|n| *n > 0) {
+                ask.tools.searched(n);
+            }
             if let Some(u) = resp.get("usage").and_then(normalise_usage) {
                 // **A server that cut the prompt says so only here** (#592).
                 // MEASURED 2026-09-30, Ollama 0.35.0 at a 2048-token window:
@@ -1727,6 +1785,199 @@ pub(crate) mod tests {
         assert!(
             stub.requests()[0].get("reasoning_effort").is_none(),
             "an unasked-for effort must not appear on the wire"
+        );
+    }
+
+    /// **A surface that offers the provider's web search** (#1119): `run` and
+    /// `task_act`, then only `task_act` at the reserve, as the real one;
+    /// three searches a request when `offers`; and the searches it was told
+    /// ran.
+    struct Searching {
+        all: Vec<vilago_core::ToolDef>,
+        recording: Vec<vilago_core::ToolDef>,
+        offers: bool,
+        searched: std::sync::atomic::AtomicU32,
+    }
+
+    impl Searching {
+        fn new(offers: bool) -> Self {
+            Self {
+                all: vec![def("run"), def("task_act")],
+                recording: vec![def("task_act")],
+                offers,
+                searched: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+
+        fn without_tools() -> Self {
+            Self {
+                all: Vec::new(),
+                recording: Vec::new(),
+                ..Self::new(true)
+            }
+        }
+
+        fn searched(&self) -> u32 {
+            self.searched.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl vilago_core::ToolSurface for Searching {
+        fn list(&self) -> &[vilago_core::ToolDef] {
+            &self.all
+        }
+        fn list_within(&self, left: u32) -> &[vilago_core::ToolDef] {
+            if left > RESERVED_FOR_RECORDING {
+                &self.all
+            } else {
+                &self.recording
+            }
+        }
+        fn call(&self, _name: &str, _args: &Value) -> vilago_core::Told {
+            vilago_core::Told::done("ok")
+        }
+        fn withheld(&self, _name: &str, _why: &str) {}
+        fn guard(&self) -> Option<&Mutex<vilago_core::Repeats>> {
+            None
+        }
+        fn web_search(&self) -> Option<vilago_core::WebSearch> {
+            self.offers
+                .then_some(vilago_core::WebSearch { max_uses: 3 })
+        }
+        fn searched(&self, n: u32) {
+            self.searched
+                .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The server tools a request offered.
+    fn server_tools(req: &Value) -> Vec<Value> {
+        req["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] != "function")
+            .cloned()
+            .collect()
+    }
+
+    /// The function tools a request offered, by name.
+    fn function_tools(req: &Value) -> Vec<String> {
+        req["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "function")
+            .map(|t| t["function"]["name"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// **OpenRouter offers its own web search beside the tools, where the
+    /// surface does** (#1119): `openrouter:web_search`, with the request's
+    /// `max_uses`, after the function tools, every round. Not where the
+    /// surface doesn't offer it, nor from an address that isn't OpenRouter's,
+    /// which wouldn't know it.
+    #[test]
+    fn openrouter_offers_its_web_search_beside_the_tools_where_the_surface_does() {
+        let replies = || vec![calls_reply(&[("c1", "run")]), text_reply("found it")];
+        let stub = Stub::serving(replies());
+        let surface = Searching::new(true);
+        let a = stub
+            .adapter()
+            .with_server_tools(true)
+            .ask(asking(&surface, 10))
+            .unwrap();
+        assert_eq!(a.text, "found it");
+        let reqs = stub.requests();
+        assert_eq!(reqs.len(), 2);
+        for r in &reqs {
+            assert_eq!(function_tools(r), ["run", "task_act"]);
+            assert_eq!(
+                server_tools(r),
+                [json!({"type": "openrouter:web_search", "parameters": {"max_uses": 3}})]
+            );
+        }
+        let not_offered = Stub::serving(replies());
+        not_offered
+            .adapter()
+            .with_server_tools(true)
+            .ask(asking(&Searching::new(false), 10))
+            .unwrap();
+        assert!(server_tools(&not_offered.requests()[0]).is_empty());
+        let elsewhere = Stub::serving(replies());
+        elsewhere
+            .adapter()
+            .ask(asking(&Searching::new(true), 10))
+            .unwrap();
+        assert!(server_tools(&elsewhere.requests()[0]).is_empty());
+        assert!(ChatCompletions::openrouter("sk", "m")
+            .unwrap()
+            .offers_server_tools());
+        assert!(!ChatCompletions::openai("sk", "m")
+            .unwrap()
+            .offers_server_tools());
+        assert!(!ChatCompletions::ollama("m").unwrap().offers_server_tools());
+    }
+
+    /// **The web search is left out where only the recording tools are
+    /// offered, or none** (#1119): the last calls of the budget are kept for
+    /// recording what happened, and a request with no tools offers no server
+    /// tool either.
+    #[test]
+    fn the_web_search_is_left_out_where_only_recording_tools_or_none_are_offered() {
+        let stub = Stub::serving(vec![
+            calls_reply(&[("c1", "run")]),
+            calls_reply(&[("c2", "task_act")]),
+            text_reply("done"),
+        ]);
+        let surface = Searching::new(true);
+        stub.adapter()
+            .with_server_tools(true)
+            .ask(asking(&surface, 3))
+            .unwrap();
+        let reqs = stub.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(server_tools(&reqs[0]).len(), 1, "3 calls left: offered");
+        assert_eq!(function_tools(&reqs[1]), ["task_act"]);
+        assert!(
+            server_tools(&reqs[1]).is_empty(),
+            "2 left: kept for recording"
+        );
+        assert!(
+            server_tools(&reqs[2]).is_empty(),
+            "1 left: kept for recording"
+        );
+        let none = Stub::serving(vec![text_reply("hi")]);
+        none.adapter()
+            .with_server_tools(true)
+            .ask(asking(&Searching::without_tools(), 10))
+            .unwrap();
+        assert!(none.requests()[0].get("tools").is_none());
+    }
+
+    /// **The searches an answer says ran are told to the surface** (#1119),
+    /// which counts them for the turn: OpenRouter's
+    /// `usage.server_tool_use_details.web_search_requests`, and Anthropic's
+    /// `server_tool_use` spelling. None said is none.
+    #[test]
+    fn the_searches_an_answer_says_ran_are_told_to_the_surface() {
+        let mut first = calls_reply(&[("c1", "run")]);
+        first["usage"] = json!({"prompt_tokens": 10, "completion_tokens": 2,
+            "server_tool_use_details": {"web_search_requests": 2, "tool_calls_requested": 2}});
+        let mut second = text_reply("found it");
+        second["usage"] = json!({"prompt_tokens": 12, "completion_tokens": 3,
+            "server_tool_use": {"web_search_requests": 1}});
+        let stub = Stub::serving(vec![first, second]);
+        let surface = Searching::new(true);
+        stub.adapter()
+            .with_server_tools(true)
+            .ask(asking(&surface, 10))
+            .unwrap();
+        assert_eq!(surface.searched(), 3);
+        assert_eq!(web_searches(&json!({"prompt_tokens": 5})), 0);
+        assert_eq!(
+            web_searches(&json!({"server_tool_use_details": {"tool_calls_requested": 1}})),
+            0
         );
     }
 

@@ -302,7 +302,7 @@ test("the flows' wiring writes nothing into the page, and empties a secret's fie
     for (const st of src.split(/[;{}]/).map((x) => x.trim()).filter(Boolean)) {
       assert.ok(!NODE_WRITES.test(st), fn + ' writes into the page: ' + st);
       // A field's value only ever emptied, once sealed.
-      if (/\.value\s*=(?!=)/.test(st)) assert.match(st, /^\w+\.value = ""$/, fn + ' writes a value: ' + st);
+      if (/\.value\s*=(?!=)/.test(st)) assert.match(st, /^\w+\.value\s*=\s*""$/, fn + ' writes a value: ' + st);
       // `Object.assign` only on the draft or the page's own state: a
       // picker's is its copy, `s`.
       for (const m of st.matchAll(/Object\.assign\(\s*([\w.]+)/g)) {
@@ -316,7 +316,7 @@ test("the flows' wiring writes nothing into the page, and empties a secret's fie
     'n.className = "x"', 'n.placeholder = "x"', 'n.checked = true', 'n.removeAttribute("disabled")']) {
     assert.ok(NODE_WRITES.test(bad), bad);
   }
-  assert.doesNotMatch('key.value = "x"', /^\w+\.value = ""$/);
+  assert.doesNotMatch('key.value = "x"', /^\w+\.value\s*=\s*""$/);
 });
 
 // ---- A field's state is its step's (j2's follow-ups on #1905) ----

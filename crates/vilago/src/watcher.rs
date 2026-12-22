@@ -2805,7 +2805,7 @@ mod end_to_end {
         let chat = their_copy(&ctx, &grpid).await;
         let mut m = crate::dc::Message::new(crate::dc::Viewtype::File);
         m.set_text(lead.to_string());
-        m.set_file_from_bytes(&ctx, "gl1-1.md", whole.as_bytes(), None)
+        m.set_file_from_bytes(&ctx, "gl1-1.md", whole.as_bytes())
             .expect("the file set");
         let id = crate::dc::send(&ctx, chat, &mut m).await.expect("sent");
         let mid = crate::dc::Message::load_from_db(&ctx, id)

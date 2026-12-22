@@ -1762,6 +1762,7 @@ fn codex_takes_a_turns_exec_flags(
     for (handle, what) in [(None, "exec"), (Some(CHECK_THREAD), "exec resume")] {
         let mut args = crate::codex::exec_argv(
             handle,
+            false,
             &last,
             &bridge,
             &sock,
@@ -2036,6 +2037,7 @@ fn claude_takes_a_turns_flags(
         .context("seeding the check's plugin")?;
     let argv = crate::claude_code::claude_argv(
         CHECK_SESSION,
+        false,
         false,
         &sys,
         &mcp,
@@ -2617,6 +2619,7 @@ esac
             .collect();
         let want = crate::claude_code::claude_argv(
             CHECK_SESSION,
+            false,
             false,
             &dir.join("system.txt"),
             &dir.join("mcp.json"),

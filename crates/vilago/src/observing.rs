@@ -853,6 +853,7 @@ fn ask_a_ring(
                 brief: text.to_string(),
                 in_person: false,
                 written: false,
+                row: None,
             },
         )
         .map_err(|e| format!("{e:#}"))?;

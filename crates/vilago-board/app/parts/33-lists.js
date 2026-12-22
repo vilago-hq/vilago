@@ -79,10 +79,51 @@ function listCount(mode) {
   return rows.filter((r) => liveRow(r) && listOf(r) === mode).length;
 }
 
+// **Every screen opens at the top** (#2338). The window is the app's only
+// scroller, and a redraw keeps its scroll, so a screen drawn in place of
+// another began where that one was scrolled to. Every drawing comes here, so
+// here is the one rule: the screen drawn last (`drawnKey`), and when the one
+// just drawn is another, the window goes to its top. After drawing, since a
+// link opens its row's page as Work is drawn. A redraw of the same screen --
+// new facts, typing, a picker or a sheet opening or closing -- never scrolls.
+// What the screen asks to have in view (`placeInView`) is placed after that.
+let DRAWN = null;
+let PLACE = null;
 function render() {
+  PLACE = null;
   drawScreen();
+  const key = drawnKey();
+  if (key !== DRAWN) {
+    // The first screen is where the window already is: at its top.
+    if (DRAWN !== null) toTop();
+    DRAWN = key;
+  }
   // A field's picker, over whatever the screen is (#1982).
   drawField();
+  const p = PLACE;
+  PLACE = null;
+  if (p && typeof p.el.scrollIntoView === "function") p.el.scrollIntoView({ block: p.block });
+}
+// **Which screen was drawn**: a frozen one, or what the hash names with the
+// row whose page is open -- the tab, a request's or a confirmation's, What's
+// left for a tag, an agent and its page, Watching's section, and Setup's page,
+// flow and what it is for.
+function drawnKey() {
+  if (OUTDATED) return REPLACED_TOLD ? "replaced" : "coming";
+  if (VISITOR_ADDRS.includes(SELF)) return "visitor";
+  return JSON.stringify([screen(), PAGE]);
+}
+function toTop() {
+  if (typeof window === "undefined" || typeof window.scrollTo !== "function") return;
+  window.scrollTo(0, 0);
+  // New task's lock, taken as this screen was drawn, lets go at its top too.
+  if (PAGE_LOCK) PAGE_LOCK = { x: 0, y: 0 };
+}
+// **Put `el` in view once the screen is drawn** (#2338): after the top, so a
+// row a link names, the row Back came from and Watching's section stay where
+// they are placed. The last one asked for wins.
+function placeInView(el, block) {
+  if (el) PLACE = { el, block };
 }
 function drawScreen() {
   // **A frozen card stays frozen, whoever asked for the paint** (#531). The
@@ -90,6 +131,7 @@ function drawScreen() {
   // replaced -- or found itself out of date -- queued one that fires AFTER
   // the outdated screen was drawn, and drew the rows back over it.
   const list = document.getElementById("list");
+  const pending = !OUTDATED && !VISITOR_ADDRS.includes(SELF) && followLink();
   // **Only New task's sheet holds the page still** (#1907): any other screen
   // -- another tab, a request's, the replaced card -- is drawn free.
   if (!newTaskShows()) lockPage(false);
@@ -112,6 +154,18 @@ function drawScreen() {
   }
   const sc = screen();
   renderTabs(sc);
+  if (pending) {
+    heading("");
+    showTasksParts(false);
+    document.getElementById("foot").textContent = "";
+    const late = LINK_WAIT && Date.now() - LINK_WAIT >= NOTES_WAIT_MS;
+    showView(list, html`<button class="back" data-go="work">‹ Tasks</button><div class="empty">${late
+      ? html`Couldn’t get this item. <button class="link" data-link-retry>Try again</button>`
+      : "Getting this item…"}</div>`);
+    for (const b of list.querySelectorAll("[data-go]")) b.onclick = () => go("work");
+    for (const b of list.querySelectorAll("[data-link-retry]")) b.onclick = () => { LINK_WAIT = 0; render(); };
+    return;
+  }
   // Away from the Agents tab, its icon page is drawn afresh when it's back;
   // and the Jobs tab, with nothing open.
   if (sc.tab !== "agents") AGENT_VIEW = null;
@@ -147,6 +201,16 @@ function drawScreen() {
 
 function renderWork() {
   const list = document.getElementById("list");
+  // **No empty board while there is none to draw** (#2221): while the
+  // replay is checked, or once the wait is long enough to say what it is
+  // for, the line that says so (`waitingText`).
+  if (waitingShown()) {
+    heading("");
+    showTasksParts(false);
+    document.getElementById("foot").textContent = "";
+    showView(list, html`<div class="empty" key="waiting">${waitingText()}</div>`);
+    return;
+  }
   // **The page** (#1076): a row opened, while it is in the facts. One that
   // left takes its menu and picker with it, before a refused New task is
   // looked at: what was being edited is gone.
@@ -188,21 +252,23 @@ function renderWork() {
   CHIP_EDGES = "";
   document.getElementById("pills").inert = false;
   // **A link opens its row's page, once per link** (#899's `#row-<id>`): the
-  // hash stays in the URL for the life of the card, and closing the page must
-  // not bring it back on the next update.
-  const hash = typeof location === "undefined" ? "" : (location.hash || "").replace(/^#/, "");
-  const linked = hash.startsWith("row-") ? hash.slice(4) : "";
+  // fragment can stay in the URL after Back. An update must not reopen it.
+  const linked = LINK_HASH.startsWith("row-") ? LINK_HASH.slice(4) : "";
   // Not on the way back from a finished flow: that row is outlined, not opened.
-  if (linked && hash !== HASH_PAGED && !FINISHED_FLOW && ROWS.some((x) => x.id === linked)) {
-    HASH_PAGED = hash;
-    const r = ROWS.find((x) => x.id === linked);
-    if (r && !r.approval) PAGE = linked;
+  const r = linked && rowById(linked);
+  if (r && LINK_HASH !== HASH_PAGED && !FINISHED_FLOW) {
+    HASH_PAGED = LINK_HASH;
+    // An approval outside the visible lists has no row to outline.
+    if (!r.approval || !ROWS.includes(r)) {
+      PAGE = linked;
+      if (r.lean) NOTES_ASKED.delete(r.id + ":" + r.lean);
+    }
     // A group card's Done fold, opened once for a link to a row in it:
     // closing it keeps it closed.
-    if (r && !STANDING && sectionOf(r) === "done") FOLDS.add("groupdone");
+    if (!STANDING && sectionOf(r) === "done") FOLDS.add("groupdone");
     // **On a seat card, in the row's own list** (#1022 PR 3), once: the
     // switches stay the person's after.
-    if (r && STANDING) {
+    if (STANDING) {
       MODE = listOf(r) || "agents";
       if (MODE !== "mine" && !liveRow(r)) FOLDS.add(MODE);
       if (MODE === "mine" && !liveRow(r)) FOLDS.add(r.deleted ? "deleted" : "done");
@@ -216,7 +282,11 @@ function renderWork() {
     // **The page, drawn by Preact** (#1869 PR 7c), keyed by its row, its
     // picker over it.
     const typing = typingIn();
-    const r = rowById(PAGE);
+    // A lean row's notes put back once they have come, and asked for until
+    // then (#2221 part F3).
+    const r = fullRow(rowById(PAGE));
+    if (r.approval && ownChat()) return renderApproval({ page: "approve", row: PAGE });
+    askRowNotes(r);
     showView(list, html`<${PageView} key=${r.id} r=${r}/>`);
     wireWork(list);
     wirePage(list);
@@ -370,7 +440,7 @@ function agentLine(r) {
   if (mine(r) && r.with) return standsAs(r.with.state === "claimed" ? "started" : "asked") + " · you gave it";
   if (r.state === "claimed") return (r.waitName ? standsAs("waiting", r.waitName) : standsAs("started")) + roomNote(r);
   if (r.state === "asked") return happening(r) + roomNote(r);
-  return standsAs(isMarker(r) ? "added" : "asked") + roomNote(r);
+  return (r.handedBy ? standsAs("asked") + " · " + agentAge(r) : standsAs(isMarker(r) ? "added" : "asked")) + roomNote(r);
 }
 // How a gift stands, on its row: "Sam is working on it", "Sam hasn't answered
 // yet", and, for its giver to move, "Mia: not for me" or "Sam couldn't finish".

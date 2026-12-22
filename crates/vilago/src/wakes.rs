@@ -216,6 +216,7 @@ async fn tell_whose_row_ended(
                 brief: note.to_string(),
                 in_person: false,
                 written: true,
+                row: Some(row.id.clone()),
             };
             match vilago_core::callrequests::CallRequests::open(home).and_then(|c| {
                 c.request(

@@ -516,7 +516,8 @@ test('a link or the back button to another tab lets the page go, and back to New
     const run = openLocked();
     go(run, tab);
     assert.equal(run.ev('LOCK.has("qopen")'), false, tab + ' draws scrollable');
-    assert.deepEqual(JSON.parse(run.ev('JSON.stringify(SCROLLED)')), [[0, 240]], tab + ': at the place it was');
+    // Let go at the place it was, then the other tab at its top (#2338).
+    assert.deepEqual(JSON.parse(run.ev('JSON.stringify(SCROLLED)')), [[0, 240], [0, 0]], tab + ': at the place it was, then the top');
   }
   const run = openLocked();
   go(run, 'work');

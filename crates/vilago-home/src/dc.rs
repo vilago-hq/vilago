@@ -28,14 +28,14 @@ pub use deltachat::contact::Origin;
 pub use deltachat::context::Context;
 
 /// **A test account's address** (dc-core v2.61, upstream `f7c97d8`): a
-/// transport with no login, then the address made primary -- what dc-core's
-/// own test context does. Before v2.61 setting the address made that
-/// transport implicitly; it now refuses ("Address does not belong to any
-/// transport").
+/// transport with no login -- what dc-core's own test context does. Before
+/// v2.61 setting the address made that transport implicitly; it now refuses
+/// ("Address does not belong to any transport"). Since v2.66 the first
+/// transport is the primary address, and `Config::ConfiguredAddr` is gone, so
+/// there is nothing more to set.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn give_test_address(ctx: &Context, addr: &str) -> Result<()> {
-    deltachat::transport::add_pseudo_transport(ctx, addr).await?;
-    ctx.set_config(Config::ConfiguredAddr, Some(addr)).await
+    deltachat::transport::add_pseudo_transport(ctx, addr).await
 }
 pub use deltachat::download::DownloadState;
 pub use deltachat::key::DcKey;
@@ -109,6 +109,12 @@ pub async fn send_text_ungated(ctx: &Context, chat: ChatId, text: String) -> Res
 pub async fn send(ctx: &Context, chat: ChatId, msg: &mut Message) -> Result<MsgId> {
     gated(ctx, chat).await?;
     deltachat::chat::send_msg(ctx, chat, msg).await
+}
+
+/// **`ctx`'s own account taken out of `chat`**: it leaves the group. A
+/// removed agent's last act (#2214).
+pub async fn leave_chat(ctx: &Context, chat: ChatId) -> Result<()> {
+    deltachat::chat::remove_contact_from_chat(ctx, chat, ContactId::SELF).await
 }
 
 /// **`ids` deleted from `ctx`'s account**, and for everybody in the chat

@@ -19,6 +19,7 @@ path = "src/main.rs"
 # §3's note checkable against the log.
 chrono = "0.4"
 vilago-calls = { path = "../vilago-calls" }
+vilago-vp8 = { path = "../vilago-vp8" }
 vilago-core = { path = "../vilago-core" }
 vilago-integrations = { path = "../vilago-integrations" }
 vilago-home = { path = "../vilago-home" }
@@ -48,8 +49,8 @@ sha2 = "0.10"
 # Checking a Delta Chat key's OpenPGP signature (pgp_check.rs, #2112 PR D):
 # the rPGP and mailparse dc-core already builds, at its versions, so no new
 # crate. `pgp`'s default `bzip2` is left off, as dc-core leaves it.
-pgp = { version = "0.21.0", default-features = false }
-mailparse = "0.17"
+pgp = { version = "0.22.1", default-features = false }
+mailparse = "0.19"
 qrcodegen = "1.7.0"
 # **A codex login's access token checked against the keys OpenAI publishes**
 # (#1246): RS256, PKCS#1 v1.5 with SHA-256. Already in the tree via iroh and
@@ -88,6 +89,7 @@ http-body-util = "0.1"
 bytes = "1"
 
 [dev-dependencies]
+vilago-vp8 = { path = "../vilago-vp8", features = ["decode-tests"] }
 # The bottom layer's stand-ins (`dc::give_test_address`, `state::onboarding_on_disk`), for this crate's tests only (#1641).
 vilago-home = { path = "../vilago-home", features = ["test-support"] }
 vilago-core = { path = "../vilago-core", features = ["test-support"] }

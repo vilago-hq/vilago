@@ -1059,7 +1059,6 @@ mod tests {
             &j1,
             "board.xdc",
             &vilago_board::card("", false, false, "").unwrap(),
-            None,
         )
         .unwrap();
         let app = crate::dc::send(&j1, chat, &mut m)
@@ -1339,7 +1338,6 @@ mod tests {
             i.person("yuki"),
             "yuki-j1.schedules.yaml",
             EXPORTED.as_bytes(),
-            None,
         )
         .unwrap();
         deltachat::chat::send_msg(i.person("yuki"), group, &mut m)

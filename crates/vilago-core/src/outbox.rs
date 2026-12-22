@@ -111,6 +111,21 @@ pub struct ReviewAsk {
     /// card names, and nothing else. `None` for any other review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// **The file's path in the folder it was written in** (#1958, H1), such
+    /// as `docs/plan.md`: what the copy kept for an agent that isn't in the
+    /// chat it asked for is named after ([`seat_copy`]). Empty on an ask
+    /// written before this, and for a file with no folder.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rel: String,
+}
+
+/// **Where a file sent for review from `origin` is kept for the agent that
+/// sent it, in its own chat's folder** (#1958, H1): when the agent isn't in
+/// `origin`, the reviewer goes to its own chat instead, and the file stays in a
+/// folder it can't reach from there. The path is the same one the tool says,
+/// the delivery writes and the comment's wake names, so the three can't differ.
+pub fn seat_copy(origin: &ConvId, rel: &str) -> String {
+    format!("inbox/from-{}/{rel}", origin.slug())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -508,6 +523,7 @@ mod what_is_still_waiting {
             title: "draft".into(),
             language: String::new(),
             sha256: None,
+            rel: String::new(),
         };
         o.ask_review(&j1, &here, "/ws/draft.md", "", review)
             .unwrap();
@@ -532,6 +548,7 @@ mod what_is_still_waiting {
             title: "t".into(),
             language: "csv".into(),
             sha256: None,
+            rel: String::new(),
         };
         o.ask_review(&j1, &here, "/ws/before.csv", "", review())
             .unwrap();

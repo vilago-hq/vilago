@@ -1,4 +1,5 @@
 use crate::accounts::AccountMap;
+use crate::cards::Cause;
 use crate::dc::ChatId;
 use crate::dc::Context;
 use crate::dc::Message;
@@ -100,28 +101,63 @@ impl Cards {
 }
 
 /// **When a card is renewed** (#1042, Yuki 10-16): at 2,000 updates or
-/// 20 MB, whichever comes first.
+/// 12 MB, whichever comes first, once it is quiet; at 12.5 MB however busy.
+///
+/// **Under Parla's 24 MiB** (#2221 part F1): Parla hands a page its whole
+/// history in one message capped at 25,165,824 bytes, its updates escaped
+/// into it, about 9% more. A card renewed at 20 MB only once nobody had
+/// tapped it for ten minutes could pass that on a busy day, and then never
+/// open in Parla again.
+///
+/// **And under what Parla reopens** (#2272, from #2184's phone test): a
+/// copy of about 15 MB wouldn't reopen in Parla ("Webxdc IPC queue limit
+/// exceeded"), well short of that cap. So the hard ceilings are 12.5 MB,
+/// and 13 MB mid-flow.
 #[derive(Clone, Copy)]
 pub(crate) struct RenewAt {
     pub(crate) updates: u64,
     pub(crate) bytes: u64,
+    /// **Renewed at this size even while it is being tapped**: a tap is
+    /// lost at worst, and tapped again on the new card.
+    pub(crate) hard: u64,
+    /// **And at this size even mid-flow**: a Setup, sign-in or Agent Config
+    /// flow on it is cut off, and started again on the new card -- 13 MB
+    /// escaped is about 14.2 MB, still under the 15 MB Parla didn't reopen.
+    pub(crate) flow_cap: u64,
 }
 pub(crate) const RENEW_AT: RenewAt = RenewAt {
     updates: 2_000,
-    bytes: 20_000_000,
+    bytes: 12_000_000,
+    hard: 12_500_000,
+    flow_cap: 13_000_000,
 };
 /// Quiet for this long since a member's tap, and this long since a flow.
 const RENEW_QUIET_SECS: u64 = 10 * 60;
 const RENEW_FLOW_SECS: u64 = 60 * 60;
 
-/// **Whether card `c` is due to be renewed at `now`** (#1042): counted, big,
-/// quiet -- nobody mid-tap or mid-draft -- and no Setup, sign-in or Agent
-/// Config flow on it, which belongs to the card and would be cut off.
+/// **Whether card `c` is due to be renewed at `now`** (#1042): counted, and
+/// either big and quiet -- nobody mid-tap or mid-draft, and no Setup,
+/// sign-in or Agent Config flow on it, which belongs to the card and would
+/// be cut off -- or past its hard ceiling (#2221 part F1), however busy,
+/// waiting only on a flow, and on that only up to `flow_cap`.
 fn renew_due(c: &CardRef, now: u64, at: &RenewAt) -> bool {
     let big = c.updates.is_some_and(|n| n >= at.updates) || c.bytes >= at.bytes;
     let quiet = now.saturating_sub(c.tapped_at) >= RENEW_QUIET_SECS;
     let no_flow = now.saturating_sub(c.flowed_at) >= RENEW_FLOW_SECS;
-    c.updates.is_some() && big && quiet && no_flow
+    let too_big = c.bytes >= at.hard && (no_flow || c.bytes >= at.flow_cap);
+    c.updates.is_some() && ((big && quiet && no_flow) || too_big)
+}
+
+/// **Whether the live card `msg` on `account` is past its hard ceiling**
+/// (#2221 part F1), and waiting for its renewal: the snapshots it is sent
+/// meanwhile are slowed (`cards::post`).
+pub(crate) fn over_the_ceiling(home: &Path, account: u32, msg: u32) -> bool {
+    let hard = renew_at_for(home).hard;
+    cards(home)
+        .load()
+        .by_conv
+        .values()
+        .any(|c| c.account == account && c.msg == msg && c.bytes >= hard)
 }
 
 /// **This module's state, the install's** (#1668, step 3 of #1661): what were
@@ -490,10 +526,10 @@ pub(crate) fn adopt_conv_cursor(home: &Path, slug: &str, account: u32, msg: u32)
 /// key goes too: it was this card's, and left there the next card would
 /// take it over.
 fn forget_cursors(home: &Path, slug: &str, old: &CardRef) {
+    crate::cards::forget_card(home, old.account, old.msg);
     crate::cards::remove_file(&tap_cursor_path(home, old.account, old.msg));
     crate::cards::remove_file(&taps_dealt_with_path(home, old.account, old.msg));
     crate::cards::remove_file(&home.join(format!("card-cursor-{slug}")));
-    crate::cards::remove_file(&facts_path(home, old.account, old.msg));
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -556,6 +592,10 @@ pub(crate) struct CardRef {
     /// it is now, and anything else's was built as a group's.
     #[serde(default)]
     pub(crate) seat: Option<bool>,
+    /// Reader support built into this copy at issuance (#2272).
+    /// Missing on older records. Never learned from a card update.
+    #[serde(default)]
+    pub(crate) board_delta: bool,
 }
 
 /// **The conversation a card is recorded for** (#553): `conv` itself, or,
@@ -718,7 +758,6 @@ async fn card_for(
         ctx,
         "tasks.xdc",
         &vilago_board::card(&identity, seat, seat, &card_id)?,
-        None,
     )?;
     let id = crate::dc::send(ctx, chat, &mut m).await?;
     let card = CardRef {
@@ -737,6 +776,7 @@ async fn card_for(
         retire_tries: 0,
         id: card_id,
         seat: Some(seat),
+        board_delta: seat && conv.pair().is_some(),
     };
     let displaced = cards(home).update(|c| {
         let old = c.by_conv.insert(slug.to_string(), card);
@@ -1217,12 +1257,15 @@ pub(crate) fn retired(home: &Path) -> &'static std::sync::Mutex<Vec<Retired>> {
 /// **Tell a replaced card so** (#531), once, on the account that sent it:
 /// it then shows that a newer card was sent, and sends nothing. Best effort:
 /// a card that does not hear is still not answered.
-async fn tell_replaced(home: &Path, accounts: &AccountMap, old: &CardRef) -> bool {
+pub(crate) async fn tell_replaced(home: &Path, accounts: &AccountMap, old: &CardRef) -> bool {
     let Some(ctx) = accounts.get(&old.account) else {
         return false;
     };
     let msg = crate::dc::MsgId::new(old.msg);
-    match crate::cards::post(home, ctx, msg, vilago_board::replaced(), None).await {
+    // **At once** (#2221 part F2's review): its last snapshot, and the one
+    // that stops it. Held back, it would wait on a card already replaced,
+    // and be dropped.
+    match crate::cards::post_now(home, ctx, msg, vilago_board::replaced(), None).await {
         Ok(()) => true,
         Err(e) => {
             eprintln!("vilago: a replaced board card was not told so: {e:#}");
@@ -2274,7 +2317,8 @@ pub(crate) async fn seat_rows(
 /// 2026-10-13): a move pushes facts only to the seats of the agents it
 /// concerns, so a person's other seat cards catch up when opened. Answered
 /// only when the facts changed since that card last heard, or when the card
-/// says it holds none (dc-core drops an update that arrives before its app).
+/// reports a different revision or holds none (dc-core drops an update
+/// that arrives before its app).
 /// A group's card is pushed on every move, as before, and is not answered.
 pub(crate) async fn answer_opened(
     home: &Path,
@@ -2289,10 +2333,32 @@ pub(crate) async fn answer_opened(
     };
     let key = inst.key();
     let here = card_conv(&st.registry, here);
-    if !st.registry.is_own_one_to_one(&here, &key) || !seat_card_current(home, &st.registry, &key) {
+    if !st.registry.is_own_one_to_one(&here, &key) {
         return Ok(());
     }
-    refresh_seat_card_with(home, accounts, &st.registry, &key, &[], opened.none).await
+    let issued = cards(home).load();
+    let Some(card) = issued.by_conv.get(&here.slug()) else {
+        return Ok(());
+    };
+    // A lost final update leaves no later base to expose the gap. The
+    // reader's revision can ask for a full, never enable differences.
+    let behind = card.board_delta
+        && opened
+            .board_rev
+            .is_some_and(|n| crate::cards::board_revision(home, card) != Some(n));
+    refresh_seat_card_with(
+        home,
+        accounts,
+        &st.registry,
+        &key,
+        &[],
+        if opened.none || behind {
+            Cause::Empty
+        } else {
+            Cause::Open
+        },
+    )
+    .await
 }
 
 /// The homes whose page answers fail, for the test that a failed one leaves
@@ -2303,7 +2369,7 @@ pub(crate) fn fail_more(home: &Path) -> &'static std::sync::Mutex<Vec<std::path:
 }
 
 /// **One page of a seat card's list, for that card alone** (#1022 PR 3): the
-/// rows past what its facts carry, asked for by "Show 20 more". A read, so
+/// rows beyond its facts, for "Show 20 more" or an info link. A read, so
 /// nobody's identity is needed -- a seat's chat is its person and their
 /// agent -- and posted to this card's message only, once per ask. A group's
 /// card has no pages.
@@ -2344,16 +2410,24 @@ pub(crate) async fn answer_more(
     // **What's left's ended rows, by its tag** (#2080, §4), in its order.
     let (rows, more_left) = match (&more.list, &more.tag) {
         (vilago_board::List::Left, Some(tag)) => {
-            vilago_board::left_page_rows(&all, tag, &more.before)
+            vilago_board::left_page_rows(&all, tag, &more.cursor)
         }
-        _ => vilago_board::seat_page(&all, &person, more.list, &more.before),
+        // A link can arrive before a held snapshot (#2254). As for
+        // Show more, look only among the rows this seat can read.
+        (vilago_board::List::Linked, _) => (
+            all.into_iter()
+                .find(|r| r.id == more.cursor)
+                .into_iter()
+                .collect(),
+            false,
+        ),
+        _ => vilago_board::seat_page(&all, &person, more.list, &more.cursor),
     };
     let board = seat_board(home, accounts, st, &ctx, &named, &here, &tasks, &rows).await;
-    let page = match (&more.list, &more.tag) {
-        (vilago_board::List::Left, Some(tag)) => vilago_board::left_page(tag, board, more_left),
-        _ => vilago_board::page(more.list, board, more_left),
-    };
-    crate::cards::post(home, &ctx, crate::dc::MsgId::new(msg), page, None).await
+    let mut page = more.answer(board, more_left);
+    // **Its ended rows lean, as the facts' are** (#2221 part F3).
+    vilago_board::lean_payload(&mut page, &rows);
+    crate::cards::post_now(home, &ctx, crate::dc::MsgId::new(msg), page, None).await
 }
 
 /// **Rows as a seat card's page draws them** (#1022 PR 3): their rooms,
@@ -2432,7 +2506,70 @@ pub(crate) async fn answer_left(
     let named = crate::names::named_on(&ctx, &st.registry).await;
     let rows = seat_board(home, accounts, st, &ctx, &named, &here, &tasks, &left.rows).await;
     let ended = seat_board(home, accounts, st, &ctx, &named, &here, &tasks, &left.ended).await;
-    let answer = vilago_board::left(&left, rows, ended);
+    let mut answer = vilago_board::left(&left, rows, ended);
+    // **Its ended rows lean, as the facts' are** (#2221 part F3).
+    let shown: Vec<vilago_core::Row> = left.rows.iter().chain(&left.ended).cloned().collect();
+    vilago_board::lean_payload(&mut answer, &shown);
+    crate::cards::post(home, &ctx, crate::dc::MsgId::new(msg), answer, None).await
+}
+
+/// **An ended row's notes, for the seat card that opened it** (#2221 part
+/// F3): what a seat card's facts, pages and What's left leave off its ended
+/// rows ([`vilago_board::lean_ended`]) -- its notes, ask, lines, outcome,
+/// results and links -- read as this person reads them, as a page's rows
+/// are, and posted to that card alone, once an ask. Only a row among the
+/// seat's own. **A group's card is answered nothing**, as for What's left:
+/// its answer would reach every member's device, and a group's rows are
+/// never lean.
+pub(crate) async fn answer_row_notes(
+    home: &Path,
+    accounts: &AccountMap,
+    st: &State,
+    account: u32,
+    msg: u32,
+    here: &ConvId,
+    id: &vilago_core::TaskId,
+) -> Result<()> {
+    let here = card_conv(&st.registry, here);
+    if st.registry.seat_owner(&here).is_none() {
+        return Ok(());
+    }
+    let Some(ctx) = accounts.get(&account).cloned() else {
+        return Ok(());
+    };
+    // **Only the card the seat has now**, as a page is.
+    let current = cards(home)
+        .load()
+        .by_conv
+        .get(&here.slug())
+        .is_some_and(|c| c.msg == msg);
+    if !current {
+        return Ok(());
+    }
+    let tasks = vilago_core::Tasks::open(home)?;
+    let all = seat_rows(accounts, &tasks, &st.registry, &here).await?;
+    let Some(row) = all.into_iter().find(|r| &r.id == id) else {
+        return Ok(());
+    };
+    let named = crate::names::named_on(&ctx, &st.registry).await;
+    let board = seat_board(
+        home,
+        accounts,
+        st,
+        &ctx,
+        &named,
+        &here,
+        &tasks,
+        std::slice::from_ref(&row),
+    )
+    .await;
+    let Some(answer) = board
+        .first()
+        .and_then(|b| serde_json::to_value(b).ok())
+        .and_then(|b| vilago_board::row_notes(&b, &row))
+    else {
+        return Ok(());
+    };
     crate::cards::post(home, &ctx, crate::dc::MsgId::new(msg), answer, None).await
 }
 
@@ -2545,6 +2682,44 @@ pub(crate) async fn answer_giving(
     if !current {
         return Ok(());
     }
+    let target = if let Some(id) = for_row {
+        let rows = vilago_core::Tasks::open(home)?
+            .view(&vilago_core::Viewer::Person { human: &person })?
+            .into_rows();
+        let Some(row) = rows.into_iter().find(|r| r.id.0 == id) else {
+            return Ok(());
+        };
+        // Move uses For's question, but only offers this person's agents.
+        // No list of people or sweep of their shared rooms is needed.
+        if row.kind == vilago_core::RowKind::Agent {
+            let who = vilago_core::Party::Human {
+                human: person.clone(),
+            };
+            if vilago_core::authorize_in(home, &row, &who, "move", &st.registry).is_err() {
+                return Ok(());
+            }
+            let mut agents = Vec::new();
+            for i in st.registry.instances_of(&person) {
+                let to = resolve_party(&st.registry, &person, &i.agent.0);
+                if crate::card_taps::move_target(accounts, &st.registry, &row, to)
+                    .await
+                    .is_ok()
+                {
+                    agents.push(&i.agent.0);
+                }
+            }
+            let mut answer = vilago_board::giving(&[], for_row);
+            answer["agents"] = serde_json::json!(agents);
+            answer["assignment"] = row.handed_seq.into();
+            if crate::card_taps::note_in_group(&st.registry, &row, &here) {
+                answer["noNote"] = true.into();
+            }
+            return crate::cards::post(home, &ctx, crate::dc::MsgId::new(msg), answer, None).await;
+        }
+        Some(row)
+    } else {
+        None
+    };
     let mut people: Vec<vilago_board::Giving> = st
         .registry
         .humans
@@ -2590,13 +2765,7 @@ pub(crate) async fn answer_giving(
     // **For one task** (#1072, LLD proposed 11 and 12): only whom the
     // harness would let it go to -- its holder's, as a hand-on is checked;
     // its giver's, in the chat it was given in. A row not theirs is no ask.
-    if let Some(id) = for_row {
-        let rows = vilago_core::Tasks::open(home)?
-            .view(&vilago_core::Viewer::Person { human: &person })?
-            .into_rows();
-        let Some(row) = rows.iter().find(|r| r.id.0 == id) else {
-            return Ok(());
-        };
+    if let Some(row) = target.as_ref() {
         let holds =
             matches!(&row.addressee, vilago_core::Party::Human { human } if *human == person);
         let gave = vilago_core::giver(row).as_ref() == Some(&person);
@@ -3113,6 +3282,7 @@ async fn open_one(
                             language: vilago_reviewer::language_for(&name),
                             title: name,
                             sha256: None,
+                            rel: String::new(),
                         },
                     )
                     .map_err(|e| format!("{e:#}"))?,
@@ -3301,19 +3471,18 @@ pub(crate) async fn refresh_seat_card(
     // ordinary catch-up refresh, which stays silent.
     moves: &[vilago_board::Move],
 ) -> Result<()> {
-    refresh_seat_card_with(home, accounts, humans, key, moves, false).await
+    refresh_seat_card_with(home, accounts, humans, key, moves, Cause::Seat).await
 }
 
-/// [`refresh_seat_card`], **with the facts posted even when they have not
-/// changed** when `always`: for a card that says it holds none
-/// ([`answer_opened`]).
+/// Build the seat view for a refresh or an open. An empty open
+/// always gets it. Other opens catch up immediately if behind.
 async fn refresh_seat_card_with(
     home: &Path,
     accounts: &AccountMap,
     humans: &vilago_core::Humans,
     key: &InstanceKey,
     moves: &[vilago_board::Move],
-    always: bool,
+    cause: Cause,
 ) -> Result<()> {
     let _lane = BOARD_LANE.lock(home.to_path_buf()).await;
     let Some(seat) = seat_of(humans, key) else {
@@ -3325,8 +3494,6 @@ async fn refresh_seat_card_with(
     let Some(ctx) = accounts.get(&inst.account).cloned() else {
         return Ok(());
     };
-    // **Names as this agent's own Delta Chat has them** (#983).
-    let named = crate::names::named_on(&ctx, humans).await;
     // Opened rather than looked up: the first card an agent ever puts in its
     // own chat is also the thing that creates the chat.
     let chat = open_seat(&ctx, humans, key).await?;
@@ -3343,44 +3510,10 @@ async fn refresh_seat_card_with(
         println!("vilago: sent {key} its own board, {}", vilago_board::name());
     }
 
-    let tasks = vilago_core::Tasks::open(home)?;
-    let mine = seat_rows(accounts, &tasks, humans, &seat).await?;
-    // **Every tag on the person's rows, counted over all of them** (#2080,
-    // §4), before the bound below: the ended and Someday rows its facts page
-    // are counted too.
-    let tags = vilago_board::tag_counts(&mine);
-    // **Bounded** (#1022 PR 3): every live row, the last 20 of each ended
-    // list, and how many each has; the rest are paged in on request.
-    let (mine, counts) = vilago_board::seat_lists(&mine, &key.human);
-    let people = people_for(&ctx, humans, &mine, msg_id).await?;
-    let rooms = rooms_for(&ctx, &named, &mine, &seat).await;
-    let view = seat_view(home, humans, &seat);
-    let (approvals, confirms, creates) = approval_facts(home, &mine, view.as_ref());
-    let mut facts = vilago_board::facts_with(
-        &mine,
-        &named,
-        None,
-        &people,
-        &rooms,
-        view.as_ref(),
-        &approvals,
-        &confirms,
-        &creates,
-    );
-    facts["app"] = serde_json::json!(app_told(home, &seat.slug()));
-    facts["counts"] = serde_json::json!(counts);
-    if !tags.is_empty() {
-        facts["tags"] = serde_json::json!(tags);
-    }
-    // **Who has each item** (#1022 PR 7).
-    vilago_board::put_with(&mut facts, &children_of(&tasks, &mine), &named);
-    // **Results and paths, as this person reads them** (#1022 PR 8).
-    let at = results_where(&tasks, &mine);
-    let paths = match &view {
-        Some(v) => seat_path_view(home, accounts, humans, v, &at).await,
-        None => room_path_view(home, humans, &seat, None, &at),
-    };
-    vilago_board::put_results(&mut facts, &mine, &at, &paths);
+    let facts = card_facts(
+        home, accounts, humans, &ctx, chat, &seat, msg_id, inst, None,
+    )
+    .await?;
     // **A seat says what ARRIVED, and stays quiet otherwise** (owner,
     // 2026-09-19). The rule below still holds for a catch-up refresh -- a
     // board that merely caught up is a Glance and notifying on it would be a
@@ -3394,7 +3527,7 @@ async fn refresh_seat_card_with(
     // call raises landed on the one surface that could not announce it. Two
     // silent-by-design paths, and the gap between them is exactly where calls
     // live.
-    post_facts(home, &ctx, inst.account, msg_id, &facts, moves, always).await
+    post_facts(home, &ctx, msg_id, &facts, moves, cause).await
 }
 
 /// **The app's name as the card now recorded in chat `slug` is told it**
@@ -3529,7 +3662,7 @@ pub(crate) async fn refresh_board(
     conv: &ConvId,
     moves: &[vilago_board::Move],
 ) -> Result<bool> {
-    refresh_board_with(home, accounts, st, conv, moves, false).await
+    refresh_board_with(home, accounts, st, conv, moves, Cause::Room).await
 }
 
 /// **[`refresh_board`], with the facts posted even when they have not
@@ -3543,7 +3676,7 @@ pub(crate) async fn resend_board(
     st: &State,
     conv: &ConvId,
 ) -> Result<bool> {
-    refresh_board_with(home, accounts, st, conv, &[], true).await
+    refresh_board_with(home, accounts, st, conv, &[], Cause::Restore).await
 }
 
 /// Whether `ctx`'s account can send into `chat` now, as dc-core decides it
@@ -3555,13 +3688,126 @@ async fn can_send_to(ctx: &Context, chat: ChatId) -> bool {
     }
 }
 
+/// One authorized view per card (#2272). A seat refresh and a room
+/// refresh of the same one-to-one must build identical bytes. The room
+/// caller checks current membership before granting a personal seat.
+#[allow(clippy::too_many_arguments)]
+async fn card_facts(
+    home: &Path,
+    accounts: &AccountMap,
+    registry: &vilago_core::Humans,
+    ctx: &Context,
+    chat: ChatId,
+    card: &ConvId,
+    msg_id: crate::dc::MsgId,
+    poster: &vilago_core::Instance,
+    members: Option<Vec<crate::rooms::Member>>,
+) -> Result<serde_json::Value> {
+    let tasks = vilago_core::Tasks::open(home)?;
+    // **A card carries only rows every person in its chat may see** (#688):
+    // [`rows_on_card`], from the chat's real members, as its taps read them.
+    // A one-to-one that is not a seat -- Mia's chat with Yuki's agent -- is
+    // read the same as a group (ADR 0011 G2): it was given nobody, and every
+    // row touched there passed. A seat's card takes `seat_rows`, which does
+    // not read them.
+    let (persons, strangers) = match members {
+        Some(m) => (
+            humans_among(&m, registry),
+            crate::rooms::strangers_among(&m, registry),
+        ),
+        // Not read: anybody could be there, so only the chat's own rows.
+        None => (Vec::new(), true),
+    };
+    let rows = rows_on_card(accounts, &tasks, registry, card, &persons, strangers).await?;
+    // **Names as the posting agent's own Delta Chat has them** (#983).
+    let named = crate::names::named_on(ctx, registry).await;
+    // A one-to-one's card is its agent's seat, and refresh_seat_card posts
+    // to the same card: both must send the same standing yeses (#689), and
+    // bound its rows the same way (#1022 PR 3), or each would post again
+    // what the other just did.
+    let view = seat_view(home, registry, card);
+    // **Every tag on the rows it counts** (#2080, §4): a seat's over all its
+    // rows, before they're bounded; a group's over the rows it carries, which
+    // every member may see.
+    let tags = vilago_board::tag_counts(&rows);
+    let (rows, counts) = match &view {
+        Some(v) => {
+            let (rows, counts) = vilago_board::seat_lists(&rows, &v.agent.human);
+            (rows, Some(counts))
+        }
+        None => (rows, None),
+    };
+    let people = people_for(ctx, registry, &rows, msg_id).await?;
+    let rooms = rooms_for(ctx, &named, &rows, card).await;
+    let (approvals, confirms, creates) = approval_facts(home, &rows, view.as_ref());
+    let mut facts = vilago_board::facts_with(
+        &rows,
+        &named,
+        None,
+        &people,
+        &rooms,
+        view.as_ref(),
+        &approvals,
+        &confirms,
+        &creates,
+    );
+    facts["app"] = serde_json::json!(app_told(home, &card.slug()));
+    if let Some(c) = counts {
+        facts["counts"] = serde_json::json!(c);
+    }
+    if !tags.is_empty() {
+        facts["tags"] = serde_json::json!(tags);
+    }
+    // **Who has each item** (#1022 PR 7).
+    vilago_board::put_with(&mut facts, &children_of(&tasks, &rows), &named);
+    // **Results and paths, as this card's viewers read them** (#1022 PR 8):
+    // a seat's person's, or the room's own folder.
+    let at = results_where(&tasks, &rows);
+    let paths = match &view {
+        Some(v) => seat_path_view(home, accounts, registry, v, &at).await,
+        None => {
+            // **A one-to-one's folder is its agent's** (#1052's follow-ups).
+            let name = if card.pair().is_some() {
+                Some(poster.agent.0.clone())
+            } else {
+                crate::dc::chat(ctx, chat)
+                    .await
+                    .ok()
+                    .map(|c| c.get_name().to_string())
+            };
+            room_path_view(home, registry, card, name, &at)
+        }
+    };
+    vilago_board::put_results(&mut facts, &rows, &at, &paths);
+    // Only a seat can fetch the rest through answer_row_notes (#2221).
+    // Both paths must trim after adding results, including on a put-back.
+    if view.is_some() {
+        vilago_board::lean_payload(&mut facts, &rows);
+    }
+    // **A group's envoys, read-only** (#971 transparency): whose each is,
+    // what an envoy is, and its Job. Never on a one-to-one's card.
+    if view.is_none() && !card.is_direct() && card.pair().is_none() {
+        if let Some(m) = members_of_chat(ctx, chat).await {
+            let envoys = crate::envoy_job::envoys_among(home, registry, poster.account, &m);
+            vilago_board::put_envoys(&mut facts, &envoys);
+            // **Its visitors can't read it** (#971 7b; Yuki, 2026-10-24).
+            let mid = Message::load_from_db(ctx, msg_id)
+                .await?
+                .rfc724_mid()
+                .to_string();
+            vilago_board::put_visitors(&mut facts, &visitor_ids(registry, card, &m, &mid));
+        }
+    }
+    Ok(facts)
+}
+
 async fn refresh_board_with(
     home: &Path,
     accounts: &AccountMap,
     st: &State,
     conv: &ConvId,
     moves: &[vilago_board::Move],
-    always: bool,
+    cause: Cause,
 ) -> Result<bool> {
     let _lane = BOARD_LANE.lock(home.to_path_buf()).await;
     let index = cards(home).load();
@@ -3700,96 +3946,18 @@ async fn refresh_board_with(
         );
     }
 
-    let tasks = vilago_core::Tasks::open(home)?;
-    // **A card carries only rows every person in its chat may see** (#688):
-    // [`rows_on_card`], from the chat's real members, as its taps read them.
-    // A one-to-one that is not a seat -- Mia's chat with Yuki's agent -- is
-    // read the same as a group (ADR 0011 G2): it was given nobody, and every
-    // row touched there passed. A seat's card takes `seat_rows`, which does
-    // not read them.
-    let (persons, strangers) = match members {
-        Some(m) => (
-            humans_among(&m, &st.registry),
-            crate::rooms::strangers_among(&m, &st.registry),
-        ),
-        // Not read: anybody could be there, so only the chat's own rows.
-        None => (Vec::new(), true),
-    };
-    let rows = rows_on_card(accounts, &tasks, &st.registry, &card, &persons, strangers).await?;
-    // **Names as the posting agent's own Delta Chat has them** (#983).
-    let named = crate::names::named_on(&ctx, &st.registry).await;
-    // A one-to-one's card is its agent's seat, and refresh_seat_card posts
-    // to the same card: both must send the same standing yeses (#689), and
-    // bound its rows the same way (#1022 PR 3), or each would post again
-    // what the other just did.
-    let view = seat_view(home, &st.registry, &card);
-    // **Every tag on the rows it counts** (#2080, §4): a seat's over all its
-    // rows, before they're bounded; a group's over the rows it carries, which
-    // every member may see.
-    let tags = vilago_board::tag_counts(&rows);
-    let (rows, counts) = match &view {
-        Some(v) => {
-            let (rows, counts) = vilago_board::seat_lists(&rows, &v.agent.human);
-            (rows, Some(counts))
-        }
-        None => (rows, None),
-    };
-    let people = people_for(&ctx, &st.registry, &rows, msg_id).await?;
-    let rooms = rooms_for(&ctx, &named, &rows, &card).await;
-    let (approvals, confirms, creates) = approval_facts(home, &rows, view.as_ref());
-    let mut facts = vilago_board::facts_with(
-        &rows,
-        &named,
-        None,
-        &people,
-        &rooms,
-        view.as_ref(),
-        &approvals,
-        &confirms,
-        &creates,
-    );
-    facts["app"] = serde_json::json!(app_told(home, &slug));
-    if let Some(c) = counts {
-        facts["counts"] = serde_json::json!(c);
-    }
-    if !tags.is_empty() {
-        facts["tags"] = serde_json::json!(tags);
-    }
-    // **Who has each item** (#1022 PR 7).
-    vilago_board::put_with(&mut facts, &children_of(&tasks, &rows), &named);
-    // **Results and paths, as this card's viewers read them** (#1022 PR 8):
-    // a seat's person's, or the room's own folder.
-    let at = results_where(&tasks, &rows);
-    let paths = match &view {
-        Some(v) => seat_path_view(home, accounts, &st.registry, v, &at).await,
-        None => {
-            // **A one-to-one's folder is its agent's** (#1052's follow-ups).
-            let name = if card.pair().is_some() {
-                Some(poster.agent.0.clone())
-            } else {
-                crate::dc::chat(&ctx, chat)
-                    .await
-                    .ok()
-                    .map(|c| c.get_name().to_string())
-            };
-            room_path_view(home, &st.registry, &card, name, &at)
-        }
-    };
-    vilago_board::put_results(&mut facts, &rows, &at, &paths);
-    // **A group's envoys, read-only** (#971 transparency): whose each is,
-    // what an envoy is, and its Job. Never on a one-to-one's card.
-    if view.is_none() && !card.is_direct() && card.pair().is_none() {
-        if let Some(m) = members_of_chat(&ctx, chat).await {
-            let envoys = crate::envoy_job::envoys_among(home, &st.registry, poster.account, &m);
-            vilago_board::put_envoys(&mut facts, &envoys);
-            // **Its visitors can't read it** (#971 7b; Yuki, 2026-10-24).
-            let mid = Message::load_from_db(&ctx, msg_id)
-                .await?
-                .rfc724_mid()
-                .to_string();
-            vilago_board::put_visitors(&mut facts, &visitor_ids(&st.registry, &card, &m, &mid));
-        }
-    }
+    let facts = card_facts(
+        home,
+        accounts,
+        &st.registry,
+        &ctx,
+        chat,
+        &card,
+        msg_id,
+        &poster,
+        members,
+    )
+    .await?;
     // **`info` is what the room SEES.** Without it the update is silent: no
     // message, no notification, nothing in the chat at all -- which is right
     // for the ordinary refresh and wrong when work has actually moved. dc-core
@@ -3808,7 +3976,7 @@ async fn refresh_board_with(
     // The FACTS ride on the first update only. They are the same payload every
     // time and the card folds them identically; sending them N times would put
     // the whole board on the wire once per moved row.
-    post_facts(home, &ctx, poster.account, msg_id, &facts, moves, always).await?;
+    post_facts(home, &ctx, msg_id, &facts, moves, cause).await?;
     Ok(true)
 }
 
@@ -3833,42 +4001,26 @@ pub(crate) fn move_payload(i: usize, facts: &serde_json::Value) -> serde_json::V
     }
 }
 
-/// Where the facts last posted to the card that is `msg` on `account` are
-/// kept: what [`post_facts`] compares a refresh's against (#681).
-fn facts_path(home: &Path, account: u32, msg: u32) -> PathBuf {
+/// Last signed board view for this copy, kept by [`crate::cards`].
+pub(crate) fn facts_path(home: &Path, account: u32, msg: u32) -> PathBuf {
     home.join(format!("board-facts-{account}-{msg}"))
 }
 
-/// **The facts posted to a card** (#681): with moves, one update per move,
-/// each with its line in the chat, the facts riding on the first
-/// ([`move_payload`]); with none, the facts alone -- and, unless `always`,
-/// only when they differ from the facts last posted to this card.
-///
-/// A refresh with nothing new used to post the same facts again, and each
-/// post is a status update dc-core keeps in the card's log, which it never
-/// prunes, and sends to the chat. `always` is for the callers that post the
-/// facts to put a card back as it is ([`resend_board`]): a copy that arrived
-/// on another account, a tap that applied nothing, a tap whose handling
-/// panicked.
+/// Offer the facts once. Each move keeps its own line, even if
+/// [`crate::cards`] holds or skips the first move's snapshot.
 ///
 /// Only ever called by [`refresh_seat_card`] and [`refresh_board_with`],
 /// with the card `cards(home)` recorded for the conversation.
 async fn post_facts(
     home: &Path,
     ctx: &Context,
-    account: u32,
     msg: crate::dc::MsgId,
     facts: &serde_json::Value,
     moves: &[vilago_board::Move],
-    always: bool,
+    cause: Cause,
 ) -> Result<()> {
-    let last: json::Store<String> = json::Store::new(facts_path(home, account, msg.to_u32()));
-    let now = facts.to_string();
     if moves.is_empty() {
-        if !always && unchanged(&last.load(), facts) {
-            return Ok(());
-        }
-        crate::cards::post(home, ctx, msg, facts.clone(), None).await?;
+        crate::cards::post_from(home, ctx, msg, facts.clone(), None, cause).await?;
     } else {
         for (i, m) in moves.iter().enumerate() {
             let line = crate::cards::Line {
@@ -3878,11 +4030,12 @@ async fn post_facts(
             crate::cards::post(home, ctx, msg, move_payload(i, facts), Some(line)).await?;
         }
     }
-    last.update(|l| *l = now)
+    Ok(())
 }
 
 /// **Whether `facts` are what `last` posted, but for what nobody acts on**
 /// (#1740): an install request's free-space figure ([`compared`]).
+#[cfg(test)]
 fn unchanged(last: &str, facts: &serde_json::Value) -> bool {
     serde_json::from_str::<serde_json::Value>(last).is_ok_and(|l| compared(&l) == compared(facts))
 }
@@ -3894,7 +4047,7 @@ fn unchanged(last: &str, facts: &serde_json::Value) -> bool {
 /// it cross a tenth of a GiB posted the seat card again and offered the
 /// same request a second time. The card keeps the figure of its last real
 /// post until something else changes.
-fn compared(facts: &serde_json::Value) -> String {
+pub(crate) fn compared(facts: &serde_json::Value) -> String {
     let mut f = facts.clone();
     for row in f["rows"].as_array_mut().into_iter().flatten() {
         let asked = &mut row["approval"]["asked"];
@@ -4133,11 +4286,44 @@ mod a_card_of_another_version {
             )
             .await
             .unwrap();
-        serde_json::from_str::<Vec<serde_json::Value>>(&raw)
-            .unwrap()
+        crate::cards::test_views(&raw).collect()
+    }
+
+    /// **A seat card's row as its page draws it once opened** (#2221 part
+    /// F3): an ended row is lean on the card, so it is asked for its notes
+    /// as the card asks, and the answer, for the mark the row carries, put
+    /// back on it. Any other row as it is.
+    pub(super) async fn opened(
+        i: &Install,
+        card: &CardRef,
+        row: &serde_json::Value,
+    ) -> serde_json::Value {
+        if row.get("lean").is_none() {
+            return row.clone();
+        }
+        super::standing_yeses::tap(
+            i,
+            card,
+            serde_json::json!({"type": "rowNotes", "id": row["id"]}),
+        )
+        .await;
+        let answer = posted(i, card)
+            .await
             .into_iter()
-            .map(|u| crate::cards::unsigned(u["payload"].clone()))
-            .collect()
+            .rev()
+            .find(|p| p["type"] == "rowNotes" && p["id"] == row["id"] && p.get("row").is_some())
+            .expect("its notes");
+        assert_eq!(
+            answer["lean"], row["lean"],
+            "for the row as the card has it"
+        );
+        let mut out = row.clone();
+        let whole = out.as_object_mut().unwrap();
+        for k in vilago_board::LEAN_KEYS.iter().chain(&["lean"]) {
+            whole.remove(*k);
+        }
+        whole.extend(answer["row"].as_object().unwrap().clone());
+        out
     }
 
     /// **What the harness posts to a card is signed for that card** (#1065):
@@ -4265,6 +4451,8 @@ mod a_card_of_another_version {
             RenewAt {
                 updates: 1,
                 bytes: u64::MAX,
+                hard: u64::MAX,
+                flow_cap: u64::MAX,
             },
         );
         let now = std::time::SystemTime::now()
@@ -4297,6 +4485,564 @@ mod a_card_of_another_version {
             .any(|c| c.msg == first.msg));
     }
 
+    /// #2221 part F1: **a card past its hard ceiling is renewed however
+    /// busy**, a flow on it holding it only up to its cap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_card_past_its_ceiling_is_renewed_however_busy() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ceiling = RenewAt {
+            updates: u64::MAX,
+            bytes: u64::MAX,
+            hard: 100,
+            flow_cap: 200,
+        };
+        let set = |i: &Install, slug: &str, bytes: u64, flowed_at: u64| {
+            cards(&i.home)
+                .update(|c| {
+                    let r = c.by_conv.get_mut(slug).unwrap();
+                    r.updates = Some(5);
+                    r.bytes = bytes;
+                    r.tapped_at = now - 60;
+                    r.flowed_at = flowed_at;
+                })
+                .unwrap()
+        };
+
+        let i = Install::new("board-ceiling", &[("yuki", &["bc1"])]).await;
+        let (slug, first) = seat_card(&i, "bc1").await;
+        renew_overrides(&i.home)
+            .lock()
+            .unwrap()
+            .insert(i.home.clone(), ceiling);
+        set(&i, &slug, 99, 0);
+        let (_, kept) = seat_card(&i, "bc1").await;
+        assert_eq!(kept.msg, first.msg, "under its ceiling and tapped: not now");
+        set(&i, &slug, 150, 0);
+        let (_, renewed) = seat_card(&i, "bc1").await;
+        assert_ne!(renewed.msg, first.msg, "past its ceiling: a fresh card");
+
+        let i = Install::new("board-ceiling-flow", &[("yuki", &["bc2"])]).await;
+        let (slug, first) = seat_card(&i, "bc2").await;
+        renew_overrides(&i.home)
+            .lock()
+            .unwrap()
+            .insert(i.home.clone(), ceiling);
+        set(&i, &slug, 150, now - 60);
+        let (_, kept) = seat_card(&i, "bc2").await;
+        assert_eq!(kept.msg, first.msg, "past its ceiling in a flow: not now");
+        set(&i, &slug, 200, now - 60);
+        let (_, renewed) = seat_card(&i, "bc2").await;
+        assert_ne!(renewed.msg, first.msg, "at its cap in a flow: a fresh card");
+    }
+
+    /// Card `card`'s updates once there are `n` past `from`, or as they are
+    /// after `within`.
+    pub(super) async fn posted_by(
+        i: &Install,
+        card: &CardRef,
+        from: usize,
+        n: usize,
+        within: std::time::Duration,
+    ) -> Vec<serde_json::Value> {
+        let until = std::time::Instant::now() + within;
+        loop {
+            let all = posted(i, card).await;
+            if all.len() >= from + n || std::time::Instant::now() > until {
+                return all[from..].to_vec();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_snapshots_keep_the_lines_and_forced_answers() {
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let i = Install::new("snapshot-same", &[("p1", &["vs1", "vs2"])]).await;
+            let (slug, card) = seat_card(&i, "vs1").await;
+            let (_, other) = seat_card(&i, "vs2").await;
+            let ctx = &i.accounts[&card.account];
+            let msg = crate::dc::MsgId::new(card.msg);
+            let board = serde_json::json!({"type":"facts","v":1,"n":1});
+            let config = serde_json::json!({"kind":"agentconfig.facts","v":1,"n":1});
+            let before = posted(&i, &card).await.len();
+            for p in [&board, &config] {
+                crate::cards::post(&i.home, ctx, msg, p.clone(), None)
+                    .await
+                    .unwrap();
+            }
+            crate::cards::forget_held(&i.home);
+            for p in [&board, &config] {
+                crate::cards::post(&i.home, ctx, msg, p.clone(), None)
+                    .await
+                    .unwrap();
+                crate::cards::post_now(&i.home, ctx, msg, p.clone(), None)
+                    .await
+                    .unwrap();
+            }
+            let moves = ["1", "2"].map(|n| vilago_board::Move {
+                line: n.into(),
+                anchor: format!("index.html#row-t{n}"),
+            });
+            post_facts(&i.home, ctx, msg, &board, &moves, Cause::Seat)
+                .await
+                .unwrap();
+            let all = posted(&i, &card).await;
+            let moved = serde_json::json!({"type":"move","v":1});
+            assert_eq!(
+                all[before..],
+                [
+                    board.clone(),
+                    config.clone(),
+                    board.clone(),
+                    config,
+                    moved.clone(),
+                    moved
+                ]
+            );
+            let raw = ctx
+                .get_webxdc_status_updates(msg, deltachat::webxdc::StatusUpdateSerial::new(0))
+                .await
+                .unwrap();
+            let updates: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+            for (u, m) in updates[before + 4..].iter().zip(&moves) {
+                assert!(u["info"] == m.line && u["href"] == m.anchor);
+                assert!(u["payload"]["sig"]["n"].is_u64());
+            }
+            let n = posted(&i, &other).await.len();
+            crate::cards::post(
+                &i.home,
+                &i.accounts[&other.account],
+                crate::dc::MsgId::new(other.msg),
+                board.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(posted(&i, &other).await.len(), n + 1);
+            cards(&i.home)
+                .update(|c| c.by_conv.get_mut(&slug).unwrap().id.push('0'))
+                .unwrap();
+            crate::cards::post(&i.home, ctx, msg, board, None)
+                .await
+                .unwrap();
+            assert_eq!(posted(&i, &card).await.len(), before + 7);
+            i.stop_io().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A→B→A never sends B or another A. C must still make it through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reverting_a_held_view_cancels_it_on_both_streams() {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(45), async {
+            let i = Install::new("snapshot-back", &[("p1", &["vs3"])]).await;
+            let (_, card) = seat_card(&i, "vs3").await;
+            let ctx = &i.accounts[&card.account];
+            let msg = crate::dc::MsgId::new(card.msg);
+            let before = posted(&i, &card).await.len();
+            let pair = |n: u64| {
+                [
+                    serde_json::json!({"type":"facts","v":1,"n":n}),
+                    serde_json::json!({"kind":"agentconfig.facts","v":1,"n":n}),
+                ]
+            };
+            for p in pair(1) {
+                crate::cards::post_now(&i.home, ctx, msg, p, None)
+                    .await
+                    .unwrap();
+            }
+            *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(Duration::from_secs(2));
+            for n in [2, 3, 1] {
+                for p in pair(n) {
+                    crate::cards::post(&i.home, ctx, msg, p, None)
+                        .await
+                        .unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(posted(&i, &card).await[before..], pair(1));
+            for p in pair(4) {
+                crate::cards::post(&i.home, ctx, msg, p, None)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(posted(&i, &card).await[before + 2..], pair(4));
+            i.stop_io().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsigned_snapshot_does_not_suppress_the_signed_retry() {
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let i = Install::new("snapshot-unsigned", &[("p1", &["vs4"])]).await;
+            let (_, card) = seat_card(&i, "vs4").await;
+            let ctx = &i.accounts[&card.account];
+            let msg = crate::dc::MsgId::new(card.msg);
+            let f = serde_json::json!({"type":"facts","v":1,"n":5});
+            let before = posted(&i, &card).await.len();
+            let path = i.home.join("handoffs/identity");
+            let saved = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"0").unwrap();
+            post_facts(&i.home, ctx, msg, &f, &[], Cause::Seat)
+                .await
+                .unwrap();
+            std::fs::write(&path, saved).unwrap();
+            for _ in 0..2 {
+                post_facts(&i.home, ctx, msg, &f, &[], Cause::Seat)
+                    .await
+                    .unwrap();
+            }
+            let raw = ctx
+                .get_webxdc_status_updates(msg, deltachat::webxdc::StatusUpdateSerial::new(0))
+                .await
+                .unwrap();
+            let u: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+            assert!(u[before]["payload"].get("sig").is_none());
+            assert_eq!(u.len(), before + 2);
+            assert!(u[before + 1]["payload"]["sig"]["n"].is_u64());
+            i.stop_io().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A timer may not sign one copy's data as another copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_facts_belong_to_the_original_copy() {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(45), async {
+            let i = Install::new("snapshot-copy", &[("p1", &["vs5"])]).await;
+            *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(Duration::from_secs(2));
+            let (slug, card) = seat_card(&i, "vs5").await;
+            let ctx = &i.accounts[&card.account];
+            let msg = crate::dc::MsgId::new(card.msg);
+            let before = posted(&i, &card).await.len();
+            let f = serde_json::json!({"type":"facts","v":1,"n":2});
+            crate::cards::post(&i.home, ctx, msg, f.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(posted(&i, &card).await.len(), before);
+            cards(&i.home)
+                .update(|c| c.by_conv.get_mut(&slug).unwrap().id.push('0'))
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(posted(&i, &card).await.len(), before);
+            crate::cards::post(&i.home, ctx, msg, f.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(posted(&i, &card).await[before..], [f]);
+            i.stop_io().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    /// #2221 part F2: **a card is sent at most one snapshot of each kind a
+    /// minute**: of four `facts` and two `agentconfig.facts` in a moment, the
+    /// first of each goes out, and the newest of the rest once the minute is
+    /// up. A line asked for meanwhile goes out at once, with a move.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshots_wait_their_minute_and_the_newest_goes_out() {
+        let i = Install::new("board-snapshots", &[("yuki", &["bs1"])]).await;
+        let every = std::time::Duration::from_secs(5);
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(every);
+        let (_, card) = seat_card(&i, "bs1").await;
+        // What the card was sent as it was made, and any snapshot that held
+        // back, out of the way.
+        let settle = every + std::time::Duration::from_secs(1);
+        tokio::time::sleep(settle).await;
+        let before = posted(&i, &card).await.len();
+        let ctx = &i.accounts[&card.account];
+        let msg = crate::dc::MsgId::new(card.msg);
+        let facts = |n: u64| serde_json::json!({"type": "facts", "v": 1, "n": n});
+        let config = |n: u64| serde_json::json!({"v": 1, "kind": "agentconfig.facts", "n": n});
+        let moved = serde_json::json!({"type": "move", "v": 1});
+        let line = || crate::cards::Line {
+            info: "a row moved",
+            href: "#row-t1",
+        };
+        for n in 1..=3 {
+            crate::cards::post(&i.home, ctx, msg, facts(n), None)
+                .await
+                .unwrap();
+        }
+        for n in 1..=2 {
+            crate::cards::post(&i.home, ctx, msg, config(n), None)
+                .await
+                .unwrap();
+        }
+        crate::cards::post(&i.home, ctx, msg, facts(4), Some(line()))
+            .await
+            .unwrap();
+        let at_once = posted(&i, &card).await;
+        assert_eq!(at_once[before..], [facts(1), config(1), moved.clone()]);
+        let raw = ctx
+            .get_webxdc_status_updates(msg, deltachat::webxdc::StatusUpdateSerial::new(0))
+            .await
+            .unwrap();
+        let raw: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            raw.last().map(|u| &u["info"]),
+            Some(&serde_json::json!("a row moved")),
+            "the line went out with the move"
+        );
+
+        let late = posted_by(&i, &card, before + 3, 2, every * 3).await;
+        assert_eq!(late.len(), 2, "{late:?}");
+        assert!(late.contains(&facts(4)), "the newest facts: {late:?}");
+        assert!(late.contains(&config(2)), "the newest config: {late:?}");
+        tokio::time::sleep(settle).await;
+        assert_eq!(
+            posted(&i, &card).await.len(),
+            before + 5,
+            "and nothing else"
+        );
+    }
+
+    /// #2221 part F2: **facts held back still go out after a restart**: the
+    /// next refresh compares with what actually went out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn facts_a_restart_held_back_go_out_with_the_next_refresh() {
+        let i = Install::new("board-snapshots-restart", &[("yuki", &["bs3"])]).await;
+        let every = std::time::Duration::from_secs(5);
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(every);
+        let (_, card) = seat_card(&i, "bs3").await;
+        tokio::time::sleep(every + std::time::Duration::from_secs(1)).await;
+        let before = posted(&i, &card).await.len();
+        let ctx = &i.accounts[&card.account];
+        let msg = crate::dc::MsgId::new(card.msg);
+        let facts = |n: u64| serde_json::json!({"type": "facts", "v": 1, "n": n});
+        for n in 1..=2 {
+            post_facts(&i.home, ctx, msg, &facts(n), &[], Cause::Seat)
+                .await
+                .unwrap();
+        }
+        assert_eq!(posted(&i, &card).await[before..], [facts(1)]);
+        let (a, m) = (card.account, card.msg);
+        assert!(
+            !crate::cards::left_waiting(&i.home, a, m, "facts"),
+            "it waits"
+        );
+        assert!(
+            i.home.join(format!("card-held/{a}-{m}-facts")).exists(),
+            "marked in a folder of their own"
+        );
+        crate::cards::forget_held(&i.home);
+        assert!(crate::cards::left_waiting(&i.home, a, m, "facts"));
+        post_facts(&i.home, ctx, msg, &facts(2), &[], Cause::Seat)
+            .await
+            .unwrap();
+        assert_eq!(posted(&i, &card).await[before..], [facts(1), facts(2)]);
+        assert!(!crate::cards::left_waiting(&i.home, a, m, "facts"));
+    }
+
+    /// #2221 part F2's review, MUST 1: **an older snapshot held back never
+    /// goes out after one sent at once**: the one sent at once is the newest,
+    /// and the minute's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_snapshot_never_goes_out_after_one_sent_at_once() {
+        let i = Install::new("board-snapshots-now", &[("yuki", &["bs4"])]).await;
+        let every = std::time::Duration::from_secs(2);
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(every);
+        let (_, card) = seat_card(&i, "bs4").await;
+        tokio::time::sleep(every + std::time::Duration::from_secs(1)).await;
+        let before = posted(&i, &card).await.len();
+        let ctx = &i.accounts[&card.account];
+        let msg = crate::dc::MsgId::new(card.msg);
+        let facts = |n: u64| serde_json::json!({"type": "facts", "v": 1, "n": n});
+        for n in 1..=2 {
+            crate::cards::post(&i.home, ctx, msg, facts(n), None)
+                .await
+                .unwrap();
+        }
+        crate::cards::post_now(&i.home, ctx, msg, facts(3), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            posted(&i, &card).await[before..],
+            [facts(1), facts(3)],
+            "the third at once"
+        );
+        tokio::time::sleep(every * 2).await;
+        assert_eq!(
+            posted(&i, &card).await[before..],
+            [facts(1), facts(3)],
+            "and the second never"
+        );
+        let (a, m) = (card.account, card.msg);
+        assert!(!crate::cards::left_waiting(&i.home, a, m, "facts"));
+        assert!(!i.home.join(format!("card-held/{a}-{m}-facts")).exists());
+
+        // **And it is the minute's**: one right after it waits.
+        crate::cards::post_now(&i.home, ctx, msg, facts(4), None)
+            .await
+            .unwrap();
+        crate::cards::post(&i.home, ctx, msg, facts(5), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            posted(&i, &card).await[before..],
+            [facts(1), facts(3), facts(4)],
+            "the fifth waits the minute the fourth began"
+        );
+        let late = posted_by(&i, &card, before, 4, every * 3).await;
+        assert_eq!(late, [facts(1), facts(3), facts(4), facts(5)]);
+    }
+
+    /// #2221 part F2's review, SHOULD 2: **a held-back snapshot whose send
+    /// fails goes with the next refresh**.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_back_snapshot_whose_send_fails_goes_with_the_next_refresh() {
+        let i = Install::new("board-snapshots-fail", &[("yuki", &["bs5"])]).await;
+        let every = std::time::Duration::from_secs(2);
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(every);
+        let (_, card) = seat_card(&i, "bs5").await;
+        tokio::time::sleep(every + std::time::Duration::from_secs(1)).await;
+        let before = posted(&i, &card).await.len();
+        let ctx = &i.accounts[&card.account];
+        let msg = crate::dc::MsgId::new(card.msg);
+        let (a, m) = (card.account, card.msg);
+        let facts = |n: u64| serde_json::json!({"type": "facts", "v": 1, "n": n});
+        let fails = crate::cards::trailing_fails(&i.home);
+        fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        for n in 1..=2 {
+            post_facts(&i.home, ctx, msg, &facts(n), &[], Cause::Seat)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(every + std::time::Duration::from_secs(1)).await;
+        assert_eq!(posted(&i, &card).await[before..], [facts(1)], "it failed");
+        assert!(crate::cards::left_waiting(&i.home, a, m, "facts"));
+        fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        post_facts(&i.home, ctx, msg, &facts(2), &[], Cause::Seat)
+            .await
+            .unwrap();
+        let late = posted_by(&i, &card, before, 2, every * 3).await;
+        assert_eq!(late, [facts(1), facts(2)], "sent with the next refresh");
+        assert!(!crate::cards::left_waiting(&i.home, a, m, "facts"));
+    }
+
+    /// #2221 part F2's review, SHOULD 3: **a card's marks go with it when it
+    /// is replaced**, and what waits for it is never sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_cards_marks_go_with_it() {
+        let i = Install::new("board-snapshots-replaced", &[("yuki", &["bs6"])]).await;
+        let every = std::time::Duration::from_secs(2);
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(every);
+        let (slug, first) = seat_card(&i, "bs6").await;
+        tokio::time::sleep(every + std::time::Duration::from_secs(1)).await;
+        let ctx = &i.accounts[&first.account];
+        let msg = crate::dc::MsgId::new(first.msg);
+        let facts = |n: u64| serde_json::json!({"type": "facts", "v": 1, "n": n});
+        let config = |n: u64| serde_json::json!({"v": 1, "kind": "agentconfig.facts", "n": n});
+        for n in 1..=2 {
+            for p in [facts(n), config(n)] {
+                crate::cards::post(&i.home, ctx, msg, p, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let (a, m) = (first.account, first.msg);
+        let marks =
+            ["facts", "agentconfig.facts"].map(|k| i.home.join(format!("card-held/{a}-{m}-{k}")));
+        assert!(marks.iter().all(|m| m.exists()), "the premise: two wait");
+        // What waits is forgotten, as a restart forgets it, so only the
+        // replacement is left to drop the mark.
+        crate::cards::forget_held(&i.home);
+        let before = posted(&i, &first).await.len();
+        renew_overrides(&i.home).lock().unwrap().insert(
+            i.home.clone(),
+            RenewAt {
+                updates: u64::MAX,
+                bytes: u64::MAX,
+                hard: 1,
+                flow_cap: 1,
+            },
+        );
+        cards(&i.home)
+            .update(|c| {
+                let r = c.by_conv.get_mut(&slug).unwrap();
+                r.updates = Some(5);
+                r.bytes = 10;
+            })
+            .unwrap();
+        let (_, renewed) = seat_card(&i, "bs6").await;
+        assert_ne!(renewed.msg, first.msg, "the premise: replaced");
+        assert!(!marks.iter().any(|m| m.exists()), "its marks went with it");
+        for kind in ["facts", "agentconfig.facts"] {
+            assert!(!crate::cards::left_waiting(&i.home, a, m, kind), "{kind}");
+        }
+        tokio::time::sleep(every * 2).await;
+        let after = posted(&i, &first).await[before..].to_vec();
+        let snapshots: Vec<_> = after
+            .iter()
+            .filter(|p| p["type"] == "facts" || p["kind"] == "agentconfig.facts")
+            .collect();
+        assert_eq!(
+            snapshots,
+            [&vilago_board::replaced()],
+            "told it was replaced, and nothing that waited went out"
+        );
+    }
+
+    /// #2221 part F1: **a card past its hard ceiling is sent a snapshot a
+    /// fifth as often** while its renewal waits on a flow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_card_past_its_ceiling_is_sent_fewer_snapshots() {
+        let i = Install::new("board-snapshots-over", &[("yuki", &["bs2"])]).await;
+        let every = std::time::Duration::from_millis(500);
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(every);
+        let (slug, card) = seat_card(&i, "bs2").await;
+        tokio::time::sleep(every * 2).await;
+        renew_overrides(&i.home).lock().unwrap().insert(
+            i.home.clone(),
+            RenewAt {
+                updates: u64::MAX,
+                bytes: u64::MAX,
+                hard: 100,
+                flow_cap: u64::MAX,
+            },
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        cards(&i.home)
+            .update(|c| {
+                let r = c.by_conv.get_mut(&slug).unwrap();
+                r.bytes = 150;
+                r.flowed_at = now;
+            })
+            .unwrap();
+        tokio::time::sleep(every * 5).await;
+        let before = posted(&i, &card).await.len();
+        let ctx = &i.accounts[&card.account];
+        let msg = crate::dc::MsgId::new(card.msg);
+        let facts = |n: u64| serde_json::json!({"type": "facts", "v": 1, "n": n});
+        let start = std::time::Instant::now();
+        for n in 1..=2 {
+            crate::cards::post(&i.home, ctx, msg, facts(n), None)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(every * 2).await;
+        assert_eq!(
+            posted(&i, &card).await[before..],
+            [facts(1)],
+            "the second waits past a minute"
+        );
+        let late = posted_by(&i, &card, before, 2, every * 10).await;
+        assert_eq!(late, [facts(1), facts(2)]);
+        assert!(start.elapsed() >= every * 5, "{:?}", start.elapsed());
+    }
+
     /// The review's M4: **a card whose delete keeps failing is let go after
     /// three tries**, not tried every tick for ever.
     #[test]
@@ -4315,6 +5061,7 @@ mod a_card_of_another_version {
             replaced_at: 0,
             retire_tries: 0,
             seat: None,
+            board_delta: false,
             id: String::new(),
         };
         for _ in 0..2 {
@@ -4330,6 +5077,8 @@ mod a_card_of_another_version {
         let at = RenewAt {
             updates: 2_000,
             bytes: 20_000_000,
+            hard: u64::MAX,
+            flow_cap: u64::MAX,
         };
         let card = |updates, bytes, tapped_at, flowed_at| CardRef {
             account: 1,
@@ -4345,6 +5094,7 @@ mod a_card_of_another_version {
             replaced_at: 0,
             retire_tries: 0,
             seat: None,
+            board_delta: false,
             id: String::new(),
         };
         let now = 10_000_000;
@@ -4364,7 +5114,114 @@ mod a_card_of_another_version {
             !renew_due(&card(Some(3_000), 0, 0, now - 3_599), now, &at),
             "a flow under an hour ago"
         );
-        assert_eq!((RENEW_AT.updates, RENEW_AT.bytes), (2_000, 20_000_000));
+        assert_eq!(
+            (
+                RENEW_AT.updates,
+                RENEW_AT.bytes,
+                RENEW_AT.hard,
+                RENEW_AT.flow_cap
+            ),
+            (2_000, 12_000_000, 12_500_000, 13_000_000)
+        );
+    }
+
+    /// A card with `bytes` in its history, tapped at `tapped_at` and in a
+    /// flow at `flowed_at`.
+    fn sized(bytes: u64, tapped_at: u64, flowed_at: u64) -> CardRef {
+        CardRef {
+            account: 1,
+            msg: 1,
+            version: String::new(),
+            conv: String::new(),
+            identity: String::new(),
+            updates: Some(1),
+            bytes,
+            tapped_at,
+            flowed_at,
+            retired: false,
+            replaced_at: 0,
+            retire_tries: 0,
+            seat: None,
+            board_delta: false,
+            id: String::new(),
+        }
+    }
+
+    /// **What a card goes through in a busy day** (#2221 part F1): a
+    /// snapshot of `step` bytes every minute, tapped every minute, and in a
+    /// flow throughout when `flowing`. Before each post the card is checked
+    /// for renewal, as `card_for` does, and renewed when due. The size each
+    /// post found its card at, and how many were renewed.
+    fn a_busy_day(step: u64, flowing: bool) -> (Vec<u64>, usize) {
+        let mut card = sized(0, 0, 0);
+        let (mut sizes, mut renewed) = (Vec::new(), 0);
+        for minute in 1..=24 * 60 {
+            let now = 1_000_000 + minute * 60;
+            card.tapped_at = now - 60;
+            if flowing {
+                card.flowed_at = now - 60;
+            }
+            if renew_due(&card, now, &RENEW_AT) {
+                card = sized(0, card.tapped_at, card.flowed_at);
+                renewed += 1;
+            }
+            sizes.push(card.bytes);
+            card.bytes += step;
+        }
+        (sizes, renewed)
+    }
+
+    /// #2221 part F1: **a card tapped all day is renewed before it passes
+    /// its hard ceiling**: nothing is posted to one at 12.5 MB. It was
+    /// renewed only once quiet, and a busy card passed Parla's 24 MiB.
+    #[test]
+    fn a_card_tapped_all_day_never_passes_its_hard_ceiling() {
+        let (sizes, renewed) = a_busy_day(130_000, false);
+        let most = sizes.iter().max().copied().unwrap_or(0);
+        assert!(most < RENEW_AT.hard, "posted to a card at {most} bytes");
+        assert!(renewed >= 5, "renewed {renewed} times in a day");
+    }
+
+    /// #2221 part F1: **a flow holds a card past its hard ceiling, only up
+    /// to `flow_cap`**, still under what Parla reopens once escaped.
+    #[test]
+    fn a_flow_holds_a_card_past_its_ceiling_only_up_to_its_cap() {
+        let (sizes, renewed) = a_busy_day(130_000, true);
+        let most = sizes.iter().max().copied().unwrap_or(0);
+        assert!(most >= RENEW_AT.hard, "renewed mid-flow at {most} bytes");
+        assert!(most < RENEW_AT.flow_cap, "posted to a card at {most} bytes");
+        assert!(renewed >= 5, "renewed {renewed} times in a day");
+        // Escaped, still under Parla's cap, and under the copy of about
+        // 15 MB Parla wouldn't reopen (#2272).
+        const { assert!(RENEW_AT.flow_cap * 109 / 100 < 25_165_824) };
+        const { assert!(RENEW_AT.flow_cap * 109 / 100 < 15_000_000) };
+    }
+
+    /// #2221 part F1: **a quiet card is renewed at 12 MB**, a tapped one at
+    /// 12.5, and one in a flow at 13 (#2272).
+    #[test]
+    fn renew_due_reads_the_ceilings() {
+        let now = 10_000_000;
+        let (tapped, flowed) = (now - 60, now - 60);
+        assert!(!renew_due(&sized(11_999_999, 0, 0), now, &RENEW_AT));
+        assert!(renew_due(&sized(12_000_000, 0, 0), now, &RENEW_AT));
+        assert!(!renew_due(&sized(12_499_999, tapped, 0), now, &RENEW_AT));
+        assert!(renew_due(&sized(12_500_000, tapped, 0), now, &RENEW_AT));
+        assert!(!renew_due(
+            &sized(12_999_999, tapped, flowed),
+            now,
+            &RENEW_AT
+        ));
+        assert!(renew_due(
+            &sized(13_000_000, tapped, flowed),
+            now,
+            &RENEW_AT
+        ));
+        let uncounted = CardRef {
+            updates: None,
+            ..sized(30_000_000, 0, 0)
+        };
+        assert!(!renew_due(&uncounted, now, &RENEW_AT), "not counted yet");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5299,6 +6156,7 @@ mod a_card_found_by_its_chat {
             replaced_at: 0,
             retire_tries: 0,
             seat: None,
+            board_delta: false,
             id: String::new(),
         };
         cards(&i.home)
@@ -5677,7 +6535,6 @@ mod a_card_knows_its_viewer {
                 agent,
                 "chess.xdc",
                 &vilago_core::xdc::build(&[("index.html", b"<p>chess</p>".as_slice())]),
-                None,
             )
             .unwrap();
             crate::dc::send(agent, chat, &mut m).await.unwrap()
@@ -5689,7 +6546,6 @@ mod a_card_knows_its_viewer {
                 i.person("yuki"),
                 "tasks.xdc",
                 &vilago_board::card("", false, false, "").unwrap(),
-                None,
             )
             .unwrap();
         crate::dc::send(i.person("yuki"), yukis_chat, &mut theirs)
@@ -6454,6 +7310,51 @@ mod a_card_knows_its_viewer {
             .await
             .unwrap());
         assert_eq!(facts_on(&i, &card).await, before + 1, "resent");
+    }
+
+    /// #2221 part F2's review, MUST 1: **a put-back goes out at once**, a
+    /// second after a snapshot, where a refresh's facts wait their minute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_put_back_goes_out_at_once() {
+        let i = Install::new("viewer-put-back-now", &[("yuki", &["vd10"])]).await;
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() =
+            Some(std::time::Duration::from_secs(60));
+        a_row_for_yuki(&i, "vd10");
+        let (_, card) = seat_card(&i, "vd10").await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let before = facts_on(&i, &card).await;
+        assert!(before >= 1, "the premise: a snapshot went out");
+        let key = i.agent("vd10").0.key();
+        let seat = seat_of(&i.st.registry, &key).unwrap();
+        assert!(resend_board(&i.home, &i.accounts, &i.st, &seat)
+            .await
+            .unwrap());
+        assert_eq!(facts_on(&i, &card).await, before + 1, "put back at once");
+    }
+
+    /// #2221 part F2's review, MUST 1: **a card that opens holding no facts
+    /// gets them at once**, a second after a snapshot: dc-core dropped one
+    /// that came before the app, and the card shows nothing until they come.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_card_that_opens_with_no_facts_gets_them_at_once() {
+        let i = Install::new("viewer-none-now", &[("yuki", &["vd11"])]).await;
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() =
+            Some(std::time::Duration::from_secs(60));
+        a_row_for_yuki(&i, "vd11");
+        let (_, card) = seat_card(&i, "vd11").await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let before = facts_on(&i, &card).await;
+        assert!(before >= 1, "the premise: a snapshot went out");
+        // A follow-up sample is for the log only, even if it still says none.
+        let sample = serde_json::json!({"type":"opened","none":true,"report":true,
+            "checks":"webcrypto-refused","board":{"arrived":2,"checked":1,"failed":1,"accepted":0},
+            "agentconfig":{"arrived":0,"checked":0,"failed":0,"accepted":0},
+            "asks":{"sent":1,"failed":0},"openFailed":0});
+        super::standing_yeses::tap(&i, &card, sample).await;
+        assert_eq!(facts_on(&i, &card).await, before, "no refresh for a report");
+        let none = serde_json::json!({"type": "opened", "none": true});
+        super::standing_yeses::tap(&i, &card, none).await;
+        assert_eq!(facts_on(&i, &card).await, before + 1, "answered at once");
     }
 
     /// **A tap is handled off the event loop** (#681, D4): `hand_off_tap`
@@ -9774,11 +10675,11 @@ mod a_persons_lists {
     /// which has its counts, never the card's own ask.
     async fn newest_sent(i: &Install, card: &CardRef, kind: &str) -> Option<serde_json::Value> {
         use super::a_card_of_another_version::posted;
-        posted(i, card)
-            .await
-            .into_iter()
-            .rev()
-            .find(|p| p["type"] == kind && (kind != "left" || p.get("open").is_some()))
+        posted(i, card).await.into_iter().rev().find(|p| {
+            p["type"] == kind
+                && (kind != "left" || p.get("open").is_some())
+                && (kind != "rowNotes" || p.get("row").is_some())
+        })
     }
 
     /// **A seat card's tags are counted over every row of the person's**
@@ -9921,7 +10822,7 @@ mod a_persons_lists {
         use super::standing_yeses::tap;
         let i = Install::new("tags-group", &[("yuki", &["tg1"]), ("mia", &[])]).await;
         let seat = seat_of(&i.st.registry, &i.agent("tg1").0.key()).unwrap();
-        tagged(&i, &seat, "tg1", yuki(), "call the bank", &["parents"]);
+        let personal = tagged(&i, &seat, "tg1", yuki(), "call the bank", &["parents"]);
         let chat = i.group("yuki", "family", &["tg1", "mia"]).await;
         i.says("yuki", chat, "hello family").await;
         i.deliver().await;
@@ -9958,6 +10859,489 @@ mod a_persons_lists {
         assert!(
             newest_sent(&i, &group, "left").await.is_none(),
             "no What's left on a group's card"
+        );
+        // A link on a group card cannot read a seat's task either (#2254).
+        tap(
+            &i,
+            &group,
+            serde_json::json!({"type":"more","list":"linked","id":personal.id.0}),
+        )
+        .await;
+        assert!(newest_sent(&i, &group, "page").await.is_none());
+    }
+
+    /// The info line, the live answer and the next snapshot must agree
+    /// even when the line goes out on its own (#2254).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_row_is_answered_before_its_held_snapshot() {
+        use super::a_card_of_another_version::{posted, posted_by};
+        use super::standing_yeses::tap;
+        use std::time::Duration;
+
+        let i = Install::new("held-link", &[("yuki", &["hl1"])]).await;
+        let every = Duration::from_secs(5);
+        let key = i.agent("hl1").0.key();
+        let seat = seat_of(&i.st.registry, &key).unwrap();
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() = Some(every);
+        let (_, card) = seat_card(&i, "hl1").await;
+        let before = posted(&i, &card).await.len();
+        let row = tagged(&i, &seat, "hl1", yuki(), "buy bread", &[]);
+        let line = vilago_board::Move {
+            line: "Added bread".into(),
+            anchor: vilago_board::row_anchor(&row.id),
+        };
+        refresh_seat_card(&i.home, &i.accounts, &i.st.registry, &key, &[line])
+            .await
+            .unwrap();
+
+        let raw = i.accounts[&card.account]
+            .get_webxdc_status_updates(
+                crate::dc::MsgId::new(card.msg),
+                deltachat::webxdc::StatusUpdateSerial::new(0),
+            )
+            .await
+            .unwrap();
+        let updates: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        let moved = &updates[before];
+        assert_eq!(moved["payload"]["type"], "move");
+        assert_eq!(moved["info"], "Added bread");
+        let id = moved["href"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("index.html#row-")
+            .unwrap();
+        assert_eq!(id, row.id.0);
+        let ask = serde_json::json!({"type":"more", "list":"linked", "id":id});
+        tokio::time::timeout(every, tap(&i, &card, ask))
+            .await
+            .expect("answer before the next facts");
+        let sent = posted(&i, &card).await;
+        assert!(sent[before..].iter().all(|p| p["type"] != "facts"));
+        let answer = sent.last().unwrap();
+        assert_eq!(answer["type"], "page");
+        assert_eq!(answer["list"], "linked");
+        assert_eq!(answer["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["rows"][0]["id"], id);
+
+        let next = posted_by(&i, &card, sent.len(), 1, every * 3).await;
+        assert_eq!(next[0]["type"], "facts");
+        assert!(next[0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == id));
+    }
+
+    // A line can beat the snapshot that carries its row (#2254). The
+    // same lookup works when the row has aged out of the first twenty.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_info_link_reads_just_its_row_from_the_current_seat() {
+        use super::standing_yeses::tap;
+        let i = Install::new("linked-row", &[("yuki", &["lr1"]), ("mia", &["mr1"])]).await;
+        let seat = seat_of(&i.st.registry, &i.agent("lr1").0.key()).unwrap();
+        let other = seat_of(&i.st.registry, &i.agent("mr1").0.key()).unwrap();
+        let private = tagged(&i, &other, "mr1", agent(&i, "mr1"), "another room", &[]);
+        let old = tagged(&i, &seat, "lr1", yuki(), "first task", &[]);
+        vilago_core::Tasks::open(&i.home)
+            .unwrap()
+            .append(
+                &old.id,
+                &seat,
+                Some(yuki()),
+                vilago_core::act_from("close", Some("early".into()), None, Vec::new()).unwrap(),
+            )
+            .unwrap();
+        done_for_yuki(&i, &seat, "lr1", 20);
+        let (_, card) = seat_card(&i, "lr1").await;
+        let now = tagged(&i, &seat, "lr1", yuki(), "new task", &[]);
+        let facts = newest_sent(&i, &card, "facts").await.unwrap();
+        let ask =
+            |r: &vilago_core::Row| serde_json::json!({"type":"more","list":"linked","id":r.id.0});
+        for r in [&now, &old] {
+            assert!(!facts["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["id"] == r.id.0));
+            tap(&i, &card, ask(r)).await;
+            let p = newest_sent(&i, &card, "page").await.expect("linked page");
+            assert_eq!(p["list"], "linked");
+            assert_eq!(p["rows"].as_array().unwrap().len(), 1);
+            assert_eq!(p["rows"][0]["id"], r.id.0);
+            assert_eq!(p["rows"][0]["lean"].is_string(), r.id == old.id);
+        }
+        tap(&i, &card, ask(&private)).await;
+        let absent = newest_sent(&i, &card, "page").await.unwrap();
+        assert_eq!(absent["rows"], serde_json::json!([]));
+    }
+
+    /// #2272. Force each path to send so that a skipped refresh cannot
+    /// disguise a difference. Compare the bytes before signing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn seat_and_room_send_byte_identical_views() {
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let person = || Party::Human {
+                human: HumanId("p1".into()),
+            };
+            let i = Install::new("seat-both", &[("p1", &["vb1"])]).await;
+            let key = i.agent("vb1").0.key();
+            let seat = seat_of(&i.st.registry, &key).unwrap();
+            let r = tagged(&i, &seat, "vb1", person(), "1", &["t"]);
+            vilago_core::Tasks::open(&i.home)
+                .unwrap()
+                .append(
+                    &r.id,
+                    &seat,
+                    Some(person()),
+                    vilago_core::act_from("close", Some("2".into()), None, vec![]).unwrap(),
+                )
+                .unwrap();
+            tagged(&i, &seat, "vb1", person(), "3", &["t"]);
+            let (_, card) = seat_card(&i, "vb1").await;
+            let first = facts_on(&i, &card).await;
+            let a = first.last().unwrap();
+            assert!(a["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["lean"].is_string()));
+            assert!(resend_board(&i.home, &i.accounts, &i.st, &seat)
+                .await
+                .unwrap());
+            let both = facts_on(&i, &card).await;
+            assert_eq!(both.len(), first.len() + 1);
+            assert!(
+                serde_json::to_vec(a).unwrap() == serde_json::to_vec(both.last().unwrap()).unwrap(),
+                "room and seat rebuilt different views"
+            );
+            seat_card(&i, "vb1").await;
+            assert!(refresh_board(&i.home, &i.accounts, &i.st, &seat, &[])
+                .await
+                .unwrap());
+            assert_eq!(facts_on(&i, &card).await.len(), both.len());
+            i.stop_io().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An open catches up at once if a change is still waiting. A second
+    /// ordinary open already has that view. An empty one needs it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_catches_up_to_a_held_view() {
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let person = || Party::Human {
+                human: HumanId("p1".into()),
+            };
+            let i = Install::new("seat-catchup", &[("p1", &["vb2"])]).await;
+            *crate::cards::snapshot_every(&i.home).lock().unwrap() =
+                Some(std::time::Duration::from_secs(120));
+            let seat = seat_of(&i.st.registry, &i.agent("vb2").0.key()).unwrap();
+            let (_, card) = seat_card(&i, "vb2").await;
+            let before = facts_on(&i, &card).await.len();
+            tagged(&i, &seat, "vb2", person(), "1", &[]);
+            seat_card(&i, "vb2").await;
+            assert_eq!(facts_on(&i, &card).await.len(), before);
+            for (none, n) in [(false, 1), (false, 1), (true, 2)] {
+                answer_opened(
+                    &i.home,
+                    &i.accounts,
+                    &i.st,
+                    card.account,
+                    &seat,
+                    &vilago_board::Opened {
+                        none,
+                        board_rev: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let f = facts_on(&i, &card).await;
+                assert_eq!(f.len(), before + n);
+                assert!(carries(f.last(), "1"));
+            }
+            i.stop_io().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    /// **A seat card's ended rows are lean, and their notes come when one is
+    /// opened** (#2221 part F3): the facts carry a closed row's line and its
+    /// mark, never its lines or links, and a live row whole; a `rowNotes`
+    /// from the card is answered there with what was left off, under the
+    /// facts' own mark. A live row, and one that isn't the seat's, get no
+    /// answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seat_cards_ended_rows_are_lean_and_their_notes_come_when_opened() {
+        use super::standing_yeses::tap;
+        let i = Install::new("lean-seat", &[("yuki", &["ls1"])]).await;
+        let seat = seat_of(&i.st.registry, &i.agent("ls1").0.key()).unwrap();
+        let t = vilago_core::Tasks::open(&i.home).unwrap();
+        let note = |text: &str| {
+            vilago_core::act_from("note", Some(text.to_string()), None, Vec::new()).unwrap()
+        };
+        let pharmacy = tagged(&i, &seat, "ls1", yuki(), "ring the pharmacy", &[]);
+        t.append(
+            &pharmacy.id,
+            &seat,
+            Some(agent(&i, "ls1")),
+            note("They open at nine."),
+        )
+        .unwrap();
+        t.append(
+            &pharmacy.id,
+            &seat,
+            Some(yuki()),
+            vilago_core::TaskAct::Closed {
+                note: Some("Ready on Thursday.".into()),
+                files: Vec::new(),
+                decided: false,
+                links: vec!["https://example.com/pharmacy".into()],
+            },
+        )
+        .unwrap();
+        let bank = tagged(&i, &seat, "ls1", yuki(), "call the bank", &[]);
+        t.append(
+            &bank.id,
+            &seat,
+            Some(agent(&i, "ls1")),
+            note("Ask for the new card."),
+        )
+        .unwrap();
+
+        let (_, card) = seat_card(&i, "ls1").await;
+        let facts = newest_sent(&i, &card, "facts").await.unwrap();
+        let row = |id: &vilago_core::TaskId| {
+            facts["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id.0)
+                .cloned()
+                .unwrap()
+        };
+        let done = row(&pharmacy.id);
+        assert!(done["lean"].is_string(), "{done}");
+        assert!(
+            done.get("lines").is_none() && done.get("links").is_none(),
+            "{done}"
+        );
+        assert_eq!(done["linesMore"], 2, "{done}");
+        let live = row(&bank.id);
+        assert!(live.get("lean").is_none(), "{live}");
+        assert_eq!(live["lines"][0]["text"], "Ask for the new card.", "{live}");
+
+        tap(
+            &i,
+            &card,
+            serde_json::json!({"type": "rowNotes", "id": pharmacy.id.0}),
+        )
+        .await;
+        let notes = newest_sent(&i, &card, "rowNotes").await.expect("its notes");
+        assert_eq!(
+            (&notes["id"], &notes["lean"]),
+            (&serde_json::json!(pharmacy.id.0), &done["lean"]),
+            "the facts' own mark: {notes}"
+        );
+        let lines: Vec<&str> = notes["row"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l["text"].as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            ["They open at nine.", "Ready on Thursday."],
+            "{notes}"
+        );
+        assert_eq!(
+            notes["row"]["links"],
+            serde_json::json!(["https://example.com/pharmacy"])
+        );
+        let answers = |all: Vec<serde_json::Value>| {
+            all.iter()
+                .filter(|p| p["type"] == "rowNotes" && p.get("row").is_some())
+                .count()
+        };
+        use super::a_card_of_another_version::posted;
+        assert_eq!(answers(posted(&i, &card).await), 1);
+        for id in [bank.id.0.as_str(), "t999999"] {
+            tap(&i, &card, serde_json::json!({"type": "rowNotes", "id": id})).await;
+        }
+        assert_eq!(
+            answers(posted(&i, &card).await),
+            1,
+            "a live row's, and a row not the seat's"
+        );
+    }
+
+    /// **An ended row's mark is its stored revision, however it is shown**
+    /// (#2221 part F3; j2's MUST 1 on #2239): A's closing words name a file
+    /// in Trip's folder, and Trip is in a view only for B's results there.
+    /// So the facts and a page show that path by its room, and an answer
+    /// for A alone by its name. The marks still agree, in the facts and on
+    /// a page, and A opened draws its lines.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_rows_mark_agrees_however_its_paths_are_shown() {
+        use super::a_card_of_another_version::opened;
+        use super::standing_yeses::tap;
+        let i = Install::new("lean-mark", &[("yuki", &["lm1"])]).await;
+        let seat = seat_of(&i.st.registry, &i.agent("lm1").0.key()).unwrap();
+        let chat = i.group("yuki", "trip", &["lm1"]).await;
+        i.says("yuki", chat, "hello trip").await;
+        i.deliver().await;
+        let trip = ConvId(
+            chat::Chat::load_from_db(i.person("yuki"), chat)
+                .await
+                .unwrap()
+                .grpid,
+        );
+        let t = vilago_core::Tasks::open(&i.home).unwrap();
+        let close = |note: &str, files: &[&str]| vilago_core::TaskAct::Closed {
+            note: Some(note.to_string()),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            decided: false,
+            links: Vec::new(),
+        };
+        let plan = format!("{}/shared/{}/docs/plan.md", i.home.display(), trip.slug());
+        let a = tagged(&i, &seat, "lm1", yuki(), "pack the bags", &[]);
+        t.append(
+            &a.id,
+            &seat,
+            Some(yuki()),
+            close(&format!("packed, see {plan}"), &[]),
+        )
+        .unwrap();
+        let b = tagged(&i, &trip, "lm1", yuki(), "plan the trip", &[]);
+        t.append(
+            &b.id,
+            &trip,
+            Some(yuki()),
+            close("planned", &["docs/plan.md"]),
+        )
+        .unwrap();
+        let said = |row: &serde_json::Value| {
+            row["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["text"].as_str())
+                .any(|l| l.starts_with("packed, see ") && !l.contains(".vilago"))
+        };
+
+        let (_, card) = seat_card(&i, "lm1").await;
+        let facts = newest_sent(&i, &card, "facts").await.unwrap();
+        let in_facts = facts["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == a.id.0)
+            .cloned()
+            .expect("A in the facts");
+        assert!(in_facts["lean"].is_string(), "{in_facts}");
+        let full = opened(&i, &card, &in_facts).await;
+        assert!(said(&full), "{full}");
+
+        // **On a page**: twenty-one newer ended rows push A and B off the
+        // facts, and "Show 20 more" pages them in together.
+        done_for_yuki(&i, &seat, "lm1", 21);
+        let (_, card) = seat_card(&i, "lm1").await;
+        let facts = newest_sent(&i, &card, "facts").await.unwrap();
+        let rows = t.rows().unwrap();
+        let seq = |id: &str| {
+            rows.iter()
+                .find(|r| r.id.0 == id)
+                .map(|r| r.last_moved)
+                .unwrap()
+        };
+        let shown: Vec<String> = facts["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["state"] == "closed")
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!shown.contains(&a.id.0), "A is paged off: {shown:?}");
+        let oldest = shown.iter().min_by_key(|id| seq(id)).unwrap().clone();
+        tap(
+            &i,
+            &card,
+            serde_json::json!({"type": "more", "list": "done", "before": oldest}),
+        )
+        .await;
+        let page = newest_sent(&i, &card, "page").await.expect("a page");
+        let on_page = page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == a.id.0)
+            .cloned()
+            .expect("A on the page");
+        assert!(
+            page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == b.id.0),
+            "B with it: {page}"
+        );
+        assert!(on_page["lean"].is_string(), "{on_page}");
+        let full = opened(&i, &card, &on_page).await;
+        assert!(said(&full), "{full}");
+    }
+
+    /// **A group's card carries its ended rows whole, and is answered no
+    /// notes** (#2221 part F3): an answer there would reach every member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_cards_ended_rows_are_whole_and_it_is_answered_no_notes() {
+        use super::standing_yeses::tap;
+        let i = Install::new("lean-group", &[("yuki", &["lg1"]), ("mia", &[])]).await;
+        let chat = i.group("yuki", "family", &["lg1", "mia"]).await;
+        i.says("yuki", chat, "hello family").await;
+        i.deliver().await;
+        let family = ConvId(
+            chat::Chat::load_from_db(i.person("yuki"), chat)
+                .await
+                .unwrap()
+                .grpid,
+        );
+        let cabin = tagged(&i, &family, "lg1", agent(&i, "lg1"), "book the cabin", &[]);
+        vilago_core::Tasks::open(&i.home)
+            .unwrap()
+            .append(
+                &cabin.id,
+                &family,
+                Some(agent(&i, "lg1")),
+                vilago_core::TaskAct::Closed {
+                    note: Some("Booked for the long weekend.".into()),
+                    files: Vec::new(),
+                    decided: false,
+                    links: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(refresh_board(&i.home, &i.accounts, &i.st, &family, &[])
+            .await
+            .unwrap());
+        let group = cards(&i.home).load().by_conv[&family.slug()].clone();
+        let facts = newest_sent(&i, &group, "facts").await.unwrap();
+        let row = &facts["rows"][0];
+        assert_eq!(
+            (&row["state"], row.get("lean")),
+            (&serde_json::json!("closed"), None),
+            "{facts}"
+        );
+        assert_eq!(row["lines"][0]["text"], "Booked for the long weekend.");
+        tap(
+            &i,
+            &group,
+            serde_json::json!({"type": "rowNotes", "id": cabin.id.0}),
+        )
+        .await;
+        assert!(
+            newest_sent(&i, &group, "rowNotes").await.is_none(),
+            "no notes on a group's card"
         );
     }
 
@@ -11946,7 +13330,7 @@ mod between_people {
             &made.id,
             &seat,
             Some(person("yuki")),
-            TaskAct::Reassigned { to: person("mia") },
+            TaskAct::reassigned(person("mia")),
         )
         .unwrap();
         let close = || vilago_core::act_from("close", None, None, Vec::new()).unwrap();
@@ -12331,6 +13715,7 @@ mod giving_on_the_card {
             .find(|r| r["pointer"] == "map")
             .expect("on Yuki's card")
             .clone();
+        let row = super::a_card_of_another_version::opened(&i, &yukis, &row).await;
         assert_eq!(row["outcome"]["text"], "the map is done", "{row}");
     }
 
@@ -12398,6 +13783,7 @@ mod giving_on_the_card {
             .find(|r| r["pointer"] == pointer.as_str())
             .expect("on Yuki's card")
             .clone();
+        let row = super::a_card_of_another_version::opened(&i, &yukis, &row).await;
         assert!(
             !row.to_string().contains("draft in"),
             "Sam's agent's working note: {row}"
@@ -12465,6 +13851,7 @@ mod giving_on_the_card {
             .find(|r| r["pointer"] == "map")
             .expect("on Yuki's card")
             .clone();
+        let row = super::a_card_of_another_version::opened(&i, &yukis, &row).await;
         let lines: Vec<(&str, &serde_json::Value)> = row["lines"]
             .as_array()
             .unwrap()
@@ -13965,6 +15352,7 @@ mod handing {
             .await
             .expect("on Yuki's card");
         assert_eq!(f["state"], "closed", "{f}");
+        let f = super::a_card_of_another_version::opened(&i, &yukis, &f).await;
         assert!(
             f.to_string().contains("packed by the door"),
             "its result: {f}"
@@ -14538,6 +15926,7 @@ mod results {
         let f = fact(&i, &card, "research SUVs")
             .await
             .expect("on Yuki's seat card");
+        let f = super::a_card_of_another_version::opened(&i, &card, &f).await;
         assert_eq!(f["state"], "closed", "{f}");
         assert_eq!(
             f["results"],
@@ -14713,6 +16102,7 @@ mod results {
         let f = fact(&i, &card, "tidy 🏠 ro1/notes.md")
             .await
             .expect("titled as Yuki reads it");
+        let f = super::a_card_of_another_version::opened(&i, &card, &f).await;
         assert_eq!(
             f["notes"].as_array().unwrap().last().unwrap()["text"],
             "see 🏠 ro1/notes.md and plan.md"
@@ -15548,6 +16938,8 @@ mod opening_a_result {
             &seat,
             Some(Party::Human { human: yuki() }),
             TaskAct::Reassigned {
+                reason: None,
+                from_their_words: false,
                 to: Party::Human {
                     human: HumanId("sam".into()),
                 },
@@ -16269,6 +17661,13 @@ mod a_cancel_stops_the_running_work {
                     "{name}: {}",
                     told.text
                 );
+                if args["act"] == "move" {
+                    assert!(
+                        told.text.contains("turn") && told.text.contains("ends"),
+                        "{}",
+                        told.text
+                    );
+                }
             }
             self.started.store(true, Ordering::SeqCst);
             if self.fails {
@@ -16542,6 +17941,87 @@ mod a_cancel_stops_the_running_work {
         .await;
     }
 
+    // Force a wake while the old tool is still returning. The watcher
+    // cannot stop that call and the new lane cannot overlap this turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_move_waits_for_the_reply_and_the_old_turn() {
+        let (i, key, seat, id, _) = a_row("move-reply", &["sw3", "sw4"], false).await;
+        let (i, _, release) = runs(i, &key, &id, None, HELD, false).await;
+        let watched = crate::stops::StopKey::for_work(&i.home, &seat, &key, &id);
+        let stop = crate::stops::stoppable(&watched).unwrap();
+        let mut ctx = i.tool_ctx("sw3", Requester::Owner, &seat, None);
+        ctx.task = Some(id.clone());
+        ctx.stop = Some(stop.clone());
+        ctx.tasks = ctx.tasks.with_own_moves(stop.own_moves());
+        let args = json!({"id":id.0,"act":"move","to":"sw4","note":"use branch prints"});
+        let reply = ctx.move_reply("task_act", &args).unwrap();
+        let result = vilago_tools::Registry::standard().call(&ctx, "task_act", &args);
+        assert!(result.is_ok(), "{}", result.text());
+        bounded(
+            "early wake",
+            WITHIN,
+            crate::work::deliver_wakes(&i.home, &i.accounts, &i.st),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let pending = !stop.is_stopped() && state_of(&i, &id) == vilago_core::State::Open;
+        drop(reply);
+        let done = ends(&i).await;
+        let _ = release.send(());
+        assert!(
+            pending,
+            "turn stopped or new agent started before the tool replied"
+        );
+        assert!(done);
+        assert!(outcome(&i, &key, &id).1.unwrap().contains("gave it to"));
+        assert!(recorded(&i, &i.agent("sw4").0.key(), &id).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_move_returns_before_stopping_and_starts_once() {
+        let (i, key, _, id, _) = a_row("move-self", &["sw3", "sw4"], false).await;
+        let other = i.agent("sw4").0.key();
+        let first = (
+            "task_act".into(),
+            json!({"id": id.0,"act":"move","to":"sw4","note":"finish branch prints"}),
+        );
+        let (i, work, release) = runs(i, &key, &id, Some(first), HELD, false).await;
+        let done = ends(&i).await;
+        let _ = release.send(());
+        assert!(done);
+        assert_eq!(work.asked.load(Ordering::SeqCst), 1);
+        let (_, note) = outcome(&i, &key, &id);
+        assert!(note.unwrap().contains("gave it to"));
+        let tasks = vilago_core::Tasks::open(&i.home).unwrap();
+        let r = tasks
+            .sweep(vilago_core::Sweep::Tick)
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        let to = Party::Agent { instance: other };
+        assert_eq!(r.addressee, to);
+        assert_eq!(
+            r.notes
+                .iter()
+                .filter(|n| n.text.contains("finish branch prints"))
+                .count(),
+            1
+        );
+        let log = tasks.sweep(vilago_core::Sweep::Watch).unwrap().all;
+        assert_eq!(
+            log.iter()
+                .filter(|t| t.id == id
+                    && t.by.as_ref() == Some(&to)
+                    && matches!(t.act, TaskAct::Claimed))
+                .count(),
+            1,
+            "{log:?}"
+        );
+    }
+
     /// **Yuki giving the row to another agent stops its running work**, the
     /// note naming who has it now.
     #[tokio::test(flavor = "multi_thread")]
@@ -16556,6 +18036,8 @@ mod a_cancel_stops_the_running_work {
                 &seat,
                 Some(yuki()),
                 TaskAct::Reassigned {
+                    reason: None,
+                    from_their_words: false,
                     to: Party::Agent { instance: other },
                 },
             )
@@ -17060,8 +18542,12 @@ mod a_cancel_stops_the_running_work {
         std::fs::write(&login, r#"{"OPENAI_API_KEY":"sk-made-up"}"#).unwrap();
         std::fs::write(
             home.join("config.toml"),
+            // **At "per-chat"** (#2256 PR 5): what these tests show is a
+            // lane's, a second row waiting for the reap of the first; at
+            // "slots", the default now, it would run beside it.
             format!(
-                "[providers.stand-in]\nkind = \"codex\"\nbin = {:?}\ncredentials = {:?}\n",
+                "[providers.stand-in]\nkind = \"codex\"\nbin = {:?}\ncredentials = {:?}\n\
+                 [work]\nmode = \"per-chat\"\n",
                 fake.bin.display().to_string(),
                 login.display().to_string(),
             ),
@@ -17287,6 +18773,91 @@ mod marks_from_a_card {
     use vilago_core::{HumanId, Party, Pointer, Urgency, Verb};
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn agent_move_only_from_the_owners_card_and_the_assignment_seen() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let i = Install::new(
+                "tap-move",
+                &[("yuki", &["mv1", "mv2", "mv3"]), ("sam", &["mv4"])],
+            )
+            .await;
+            let chat = i.group("yuki", "trip", &["sam", "mv1"]).await;
+            i.says("yuki", chat, "hello").await;
+            i.deliver().await;
+            let conv = ConvId(
+                deltachat::chat::Chat::load_from_db(i.person("yuki"), chat)
+                    .await
+                    .unwrap()
+                    .grpid,
+            );
+            let agent = |a| Party::Agent {
+                instance: i.agent(a).0.key(),
+            };
+            let yuki = Party::Human {
+                human: HumanId("yuki".into()),
+            };
+            let tasks = vilago_core::Tasks::open(&i.home).unwrap();
+            let id = tasks
+                .create(vilago_core::NewRow {
+                    conv: conv.clone(),
+                    by: Some(yuki.clone()),
+                    verb: Verb::Do,
+                    pointer: Pointer::new("report.md").unwrap(),
+                    to: agent("mv1"),
+                    ..Default::default()
+                })
+                .unwrap()
+                .id;
+            let row = || tasks.row(&id).unwrap().unwrap();
+            let payload = |hash: &str, to: &str, seq: u64, note: &str| {
+                json!({
+                    "type": "act", "id": id.0, "action": "move", "to": to, "self": hash,
+                    "assignment": seq, "note": note
+                })
+            };
+            refresh_board(&i.home, &i.accounts, &i.st, &conv, &[])
+                .await
+                .unwrap();
+            let group = cards(&i.home).load().by_conv[&conv.slug()].clone();
+            let hash = hash_for(&i, "yuki", &group).await;
+            tap(&i, &group, payload(&hash, "mv2", 0, "")).await;
+            assert_eq!(row().addressee, agent("mv1"));
+
+            let (_, card) = seat_card(&i, "mv1").await;
+            let me = hash_for(&i, "yuki", &card).await;
+            tap(&i, &card, json!({"type": "giving", "for": id.0})).await;
+            let replies = super::a_card_of_another_version::posted(&i, &card).await;
+            let choices = replies
+                .iter()
+                .rev()
+                .find(|p| p["type"] == "giving" && p["for"] == id.0 && p.get("people").is_some())
+                .unwrap();
+            assert_eq!(choices["people"], json!([]));
+            assert_eq!(choices["agents"], json!(["mv2", "mv3"]));
+            assert_eq!(choices["assignment"], 0);
+            for bad in ["mv1", "mv4", "yuki", "missing"] {
+                tap(&i, &card, payload(&me, bad, 0, "")).await;
+                assert_eq!(row().handed_seq, 0, "{bad}");
+            }
+            tap(&i, &card, payload(&me, "mv2", 0, "Use the draft")).await;
+            let moved = row();
+            assert_eq!(moved.addressee, agent("mv2"));
+            assert_eq!(moved.origin, conv);
+            assert_eq!(moved.notes.len(), 1);
+            assert_eq!(moved.notes[0].by, Some(yuki));
+            assert!(moved.notes[0].text.ends_with("Use the draft"));
+            tap(&i, &card, payload(&me, "mv1", moved.handed_seq, "")).await;
+            assert_eq!(row().addressee, agent("mv1"));
+            assert!(row().notes[1].text.ends_with('.'));
+            // The first sheet is still stale even after a round trip.
+            tap(&i, &card, payload(&me, "mv3", 0, "old sheet")).await;
+            assert_eq!(row().addressee, agent("mv1"));
+            assert_eq!(row().notes.len(), 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn yuki_marks_his_agents_work_from_his_own_chat() {
         let i = Install::new("card-marks", &[("yuki", &["mk1"])]).await;
         let key = i.agent("mk1").0.key();
@@ -17407,10 +18978,12 @@ mod personal_groups {
         let i = Install::new("personal-built", &[("yuki", &["pb1"]), ("mia", &[])]).await;
         let (_, _, home) = group_card(&i, "home", &["pb1"]).await;
         assert!(built_as_a_seat(&i, &home).await);
+        assert!(!home.board_delta);
         let f = last_facts(&i, &home).await;
         assert_eq!(f["standing"]["agent"], "pb1", "{f}");
         let (_, _, family) = group_card(&i, "family", &["pb1", "mia"]).await;
         assert!(!built_as_a_seat(&i, &family).await);
+        assert!(!family.board_delta);
         let f = last_facts(&i, &family).await;
         assert!(f["standing"].is_null(), "{f}");
     }

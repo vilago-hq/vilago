@@ -27,7 +27,7 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT=${MERGE_CHECK:-$here/merge-check.sh}
 
-for tool in git jq awk date; do
+for tool in git jq awk date tar; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "needs $tool" >&2
     exit 2
@@ -121,6 +121,14 @@ cat >"$S/docker" <<'STUB'
 # A docker with one container per host: FAKE_HOST is build or base.
 host=${FAKE_HOST:-build}
 case "$1" in
+buildx)
+  [[ "$*" == "buildx build "* && " $* " == *" --target licenses "* && " $* " == *" -f deploy/Containerfile "* && "${!#}" == - ]] || exit 3
+  tar -xOf - Cargo.lock deploy/about.toml >"$FAKE_STATE/inputs" || exit 4
+  if grep -qx 'unlisted' "$FAKE_STATE/inputs"; then
+    echo 'unlisted dependency' >&2
+    exit 1
+  fi
+  ;;
 inspect) var=FAKE_IMAGE_$host; echo "localhost/vilago:${!var}" ;;
 logs) cat "$FAKE_STATE/$host.container.log" ;;
 *) echo "the fake docker does not know: $*" >&2; exit 3 ;;
@@ -182,6 +190,8 @@ put() { # put <path under the work tree>: its contents on stdin
 }
 
 seed() {
+  echo 'locked' | put Cargo.lock
+  echo 'accepted' | put deploy/about.toml
   # The statics' list: sixty entries, one on three lines the way rustfmt writes a long one.
   {
     echo '//! the fixture'
@@ -513,6 +523,26 @@ cp "$W/k" "$WORK/crates/vilago/src/statics_tests.rs"
 finish_pr
 run review $PR "$HEAD"
 expect_fail "KEPT has too few entries to be the real one: the check says it is blind, it does not pass" statics-kept "blind"
+# A deleted file can't add a static (#2306): the diff lists it, the merged tree no longer has it.
+new_world; start_pr
+rm "$WORK/crates/vilago-core/src/a.rs"
+finish_pr
+run review $PR "$HEAD"
+expect_pass "a PR that only deletes a Rust file under crates/*/src/" base-and-head merges-cleanly statics-kept seat-facts-pinned card-version closes-no-issues nothing-private
+new_world; start_pr
+rm "$WORK/crates/vilago-core/src/a.rs"
+echo 'static UNLISTED: u8 = 0;' >"$WORK/crates/vilago-core/src/b.rs"
+finish_pr
+run review $PR "$HEAD"
+expect_fail "a PR that deletes one Rust file and adds an unlisted static in another" statics-kept "vilago-core/src/b.rs UNLISTED"
+assert "and does not say it could not read the deleted file" bash -c '! grep -q "could not read" <<<"$1"' _ "$OUT"
+new_world; start_pr
+rm "$WORK/crates/vilago-core/src/a.rs"
+echo 'static LISTED: u8 = 0;' >"$WORK/crates/vilago-core/src/b.rs"
+sed -i 's|^    ("vilago-core/src/a.rs", "OLD", "an old one"),|    ("vilago-core/src/b.rs", "LISTED", "a new one, kept"),|' "$WORK/crates/vilago/src/statics_tests.rs"
+finish_pr
+run review $PR "$HEAD"
+expect_pass "a PR that deletes one Rust file and adds a listed static in another" statics-kept
 
 echo "4. seat-facts-pinned"
 new_world; start_pr
@@ -821,6 +851,21 @@ merge_world() { # a clean PR, ready to merge
   finish_pr
   gate_log "$W/gate.log"
 }
+
+echo "8. licences on the merged tree"
+new_world; start_pr; echo 'on the branch' >>"$WORK/Cargo.lock"; finish_pr
+main_moves deploy/about.toml 'on main'
+run review $PR "$HEAD"
+expect_pass "the image's licence stage succeeds" licences
+assert "checked the PR's lockfile" grep -qx 'on the branch' "$W/state/inputs"
+assert "with the policy from the newer main" grep -qx 'on main' "$W/state/inputs"
+new_world; start_pr; echo 'unlisted' >>"$WORK/Cargo.lock"; finish_pr
+run review $PR "$HEAD"
+expect_fail "an unlisted licence blocks review" licences
+gate_log "$W/gate.log"
+run merge $PR "$HEAD" "$W/gate.log"
+expect_fail "an unlisted licence still blocks a green gate" licences
+assert "no gh pr merge on a licence failure" gh_was_not_called 'pr merge'
 
 echo "7d. (merge) an accept for a gate check is refused"
 merge_world

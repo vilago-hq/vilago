@@ -39,6 +39,7 @@ fn a_rows_creation_time_is_kept_through_its_moves() {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         },
     );

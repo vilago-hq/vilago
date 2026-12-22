@@ -81,10 +81,13 @@ pub(crate) fn send_file_tool() -> Tool {
             // the turn and opens that path with no link allowed on
             // it, so a directory relinked in between is refused.
             let file = vilago_core::atomic::open_regular_beneath(&root, &at).map_err(|e| {
-                crate::refused(format!(
-                    "there is no {rel} to send ({e}). Write it first, and check \
-                     `shared` names the place you wrote it."
-                ))
+                crate::refused(match crate::where_it_is(ctx, args, rel) {
+                    Some(there) => format!("there is no {rel} to send. {there}"),
+                    None => format!(
+                        "there is no {rel} to send ({e}). Write it first, and check \
+                         `shared` names the place you wrote it."
+                    ),
+                })
             })?;
             let meta = file.metadata()?;
             let path = vilago_core::atomic::real_path(&file)?;
@@ -198,7 +201,7 @@ pub(crate) fn send_for_review_tool() -> Tool {
                 "shared": {"type": "boolean", "description": "True if the file is in THIS ROOM'S folder, false or omitted if it is in your own workspace."},
                 "share": {"type": "boolean", "description": "True if the file is in your person's share folder."},
                 "title": {"type": "string", "description": "What to call it in the reviewer. Optional -- the file name is used."},
-                "language": {"type": "string", "description": "Override the syntax language. Optional; the extension decides. Empty string forces prose-with-paragraph-comments, which is right only for markdown."},
+                "language": {"type": "string", "description": "Override the syntax language: a programming or markup language such as `python` or `markup`, never a human one like English (that is ignored). Optional; the extension decides. Empty string forces prose-with-paragraph-comments, which is right only for markdown."},
                 "note": {"type": "string", "description": "A line to send with it, as an ordinary message. Optional."}
             },
             "required": ["path"]
@@ -218,10 +221,13 @@ pub(crate) fn send_for_review_tool() -> Tool {
             // Opened with no link on the way, and recorded as the
             // file that was opened, for `send_file`'s reason (#574).
             let mut file = vilago_core::atomic::open_regular_beneath(&root, &at).map_err(|e| {
-                crate::refused(format!(
-                    "there is no {rel} to send for review ({e}). Write it first, \
+                crate::refused(match crate::where_it_is(ctx, args, rel) {
+                    Some(there) => format!("there is no {rel} to send for review. {there}"),
+                    None => format!(
+                        "there is no {rel} to send for review ({e}). Write it first, \
                          and check `shared` names the place you wrote it."
-                ))
+                    ),
+                })
             })?;
             let meta = file.metadata()?;
             let path = vilago_core::atomic::real_path(&file)?;
@@ -277,8 +283,21 @@ pub(crate) fn send_for_review_tool() -> Tool {
             // default. `as_str` on a missing key gives `None`,
             // which is the distinction -- see `language_for` for
             // why the empty answer is the dangerous one.
-            let language = match args.get("language").and_then(Value::as_str) {
-                Some(l) => l.trim().to_string(),
+            //
+            // **A value that is no syntax language is ignored** (#2279): all nine
+            // of Unu's calls passed "English", which made a `.md` file source
+            // with line numbers. The extension decides, as with none given, and
+            // the reply says the value was not used.
+            let mut ignored = String::new();
+            let language = match args.get("language").and_then(Value::as_str).map(str::trim) {
+                Some(l) if l.is_empty() || vilago_reviewer::is_syntax_language(l) => l.to_string(),
+                Some(l) => {
+                    ignored = format!(
+                        " (\"{}\" is not a syntax language, so the file's extension decided)",
+                        l.chars().take(40).collect::<String>().replace('"', "'")
+                    );
+                    vilago_reviewer::language_for(&name)
+                }
                 None => vilago_reviewer::language_for(&name),
             };
             // **Refused here rather than sent oversized.** A line
@@ -308,17 +327,31 @@ pub(crate) fn send_for_review_tool() -> Tool {
                     title: title.clone(),
                     language: language.clone(),
                     sha256: None,
+                    rel: at.to_string_lossy().into_owned(),
                 },
             )?;
+            // **Said now, because the copy is made when it arrives** (#1958,
+            // H1): an agent that isn't in this chat has its reviewer in its own,
+            // where nothing it wrote here can be read, so what it is to read
+            // there is a copy, at a path it can be told before the turn ends.
+            let copy = if ctx.member_of.contains(&ctx.conv) {
+                String::new()
+            } else {
+                format!(
+                    " -- you aren't in that chat, so it goes to your own chat instead, and \
+                     a copy of the file is kept in that chat's folder at `{}`",
+                    vilago_core::outbox::seat_copy(&ctx.conv, &at.to_string_lossy())
+                )
+            };
             let how = if language.is_empty() {
                 "as prose; comments will anchor to paragraphs"
             } else {
                 "as source; comments will anchor to lines"
             };
             Ok(format!(
-                "{title} ({} bytes) is going into this chat's reviewer {how}. It \
+                "{title} ({} bytes) is going into this chat's reviewer {how}{ignored}. It \
                  arrives when this turn ends, and comments on it come back to you \
-                 as a turn [#{}]",
+                 as a turn [#{}]{copy}",
                 content.len(),
                 e.seq
             ))
@@ -463,8 +496,18 @@ pub(crate) fn read_file_tool() -> Tool {
                     READ_MAX_BYTES >> 20
                 ))
             };
-            let f = vilago_core::atomic::open_regular_beneath(&root, &at)
-                .with_context(|| format!("reading {rel}"))?;
+            let f = match vilago_core::atomic::open_regular_beneath(&root, &at) {
+                // **Where it is, when the folder named has none** (#2279).
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(there) = crate::where_it_is(ctx, args, rel) {
+                        return Err(crate::refused(format!(
+                            "there is no {rel} to read. {there}"
+                        )));
+                    }
+                    return Err(anyhow::Error::new(e).context(format!("reading {rel}")));
+                }
+                o => o.with_context(|| format!("reading {rel}"))?,
+            };
             if f.metadata()?.len() > READ_MAX_BYTES {
                 return Err(too_big());
             }
@@ -810,6 +853,36 @@ mod sending_a_file_for_review {
         let ask = p[0].review.as_ref().expect("recorded as a review");
         assert_eq!(ask.title, "main.rs", "the file name is the default title");
         assert_eq!(ask.language, "rust");
+    }
+
+    /// **An agent that isn't in the chat is told where its copy is** (#1958,
+    /// H1): its reviewer goes to its own chat, so the tool says the path of the
+    /// copy kept there, and the ask carries the file's path for the delivery to
+    /// make it from. One that is in the chat is told nothing of the kind.
+    #[test]
+    fn an_agent_outside_the_chat_is_told_where_its_copy_is_kept() {
+        let mut c = ctx(Requester::Owner);
+        write(
+            &c,
+            json!({"path":"docs/plan.md","text":"# Plan\n\nSome prose.\n"}),
+        );
+        let inside = review(&c, json!({"path":"docs/plan.md"}));
+        assert!(
+            !inside.text().contains("a copy of the file"),
+            "{}",
+            inside.text()
+        );
+        c.member_of = Default::default();
+        let outside = review(&c, json!({"path":"docs/plan.md"}));
+        let want = vilago_core::outbox::seat_copy(&c.conv, "docs/plan.md");
+        for says in [
+            "you aren't in that chat, so it goes to your own chat instead",
+            &format!("a copy of the file is kept in that chat's folder at `{want}`"),
+        ] {
+            assert!(outside.text().contains(says), "{says}: {}", outside.text());
+        }
+        let p = c.outbox.pending().unwrap();
+        assert_eq!(p[1].review.as_ref().unwrap().rel, "docs/plan.md");
     }
 
     /// **Markdown is the one thing that goes in as prose**, and prose means the
@@ -1734,5 +1807,180 @@ mod tests {
             "a member's root is the room's folder: {}",
             out.text()
         );
+    }
+}
+
+/// **A refusal that cannot find a file says where it is** (#2279). Unu wrote
+/// `docs/x.md` with `shared: true` and sent it for review nine times without
+/// it, and the refusal never named the flag that would have worked.
+#[cfg(test)]
+mod where_a_file_is {
+    use crate::tests::ctx;
+    use crate::*;
+    use serde_json::json;
+
+    fn call(c: &ToolCtx, tool: &str, args: Value) -> Outcome {
+        Registry::standard().call(c, tool, &args)
+    }
+
+    fn in_room(c: &ToolCtx, path: &str) {
+        let w = call(
+            c,
+            "write_file",
+            json!({"path": path, "shared": true, "text": "# Ideas\n\nA ship.\n"}),
+        );
+        assert!(w.is_ok(), "{}", w.text());
+    }
+
+    /// A one-to-one: the person's share folder is open, and empty.
+    fn with_share(tag: &str) -> ToolCtx {
+        let mut c = ctx(Requester::Owner);
+        let dir = vilago_core::test_support::scratch(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        c.share = Some(dir);
+        c
+    }
+
+    #[test]
+    fn a_room_file_sent_without_shared_names_shared_true() {
+        let c = ctx(Requester::Owner);
+        in_room(&c, "docs/ideas.md");
+        for tool in ["send_for_review", "send_file"] {
+            let out = call(&c, tool, json!({"path": "docs/ideas.md"}));
+            let t = out.text();
+            assert!(!out.is_ok(), "{tool}: {t}");
+            assert!(t.contains("this room's folder"), "{tool}: {t}");
+            assert!(t.contains("`shared: true`"), "{tool}: {t}");
+            assert!(t.contains("docs/ideas.md"), "{tool}: {t}");
+        }
+        assert!(
+            c.outbox.pending().unwrap().is_empty(),
+            "nothing is sent for it"
+        );
+        // And read_file, which found nothing the same way.
+        let r = call(&c, "read_file", json!({"path": "docs/ideas.md"}));
+        assert!(r.text().contains("`shared: true`"), "{}", r.text());
+    }
+
+    #[test]
+    fn share_for_shared_says_which_is_which() {
+        let c = with_share("where-share");
+        in_room(&c, "docs/ideas.md");
+        let out = call(
+            &c,
+            "send_for_review",
+            json!({"path": "docs/ideas.md", "share": true}),
+        );
+        let t = out.text();
+        assert!(t.contains("`shared: true`"), "{t}");
+        assert!(
+            t.contains("`share`") && t.contains("person's share folder"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_file_asked_for_in_the_room_names_the_workspace() {
+        let c = ctx(Requester::Owner);
+        call(&c, "write_file", json!({"path": "mine.md", "text": "x"}));
+        let out = call(
+            &c,
+            "send_for_review",
+            json!({"path": "mine.md", "shared": true}),
+        );
+        let t = out.text();
+        assert!(t.contains("your own workspace"), "{t}");
+        assert!(t.contains("leave out `shared`"), "{t}");
+        assert!(
+            !t.contains("share folder"),
+            "no share folder in a group: {t}"
+        );
+    }
+
+    #[test]
+    fn the_rooms_absolute_path_gives_the_relative_one_and_the_flag() {
+        let c = ctx(Requester::Owner);
+        in_room(&c, "docs/ideas.md");
+        let abs = c.room.join("docs/ideas.md");
+        let out = call(
+            &c,
+            "send_for_review",
+            json!({"path": abs.to_string_lossy()}),
+        );
+        let t = out.text();
+        assert!(!out.is_ok(), "{t}");
+        assert!(
+            t.contains("`docs/ideas.md`") && t.contains("`shared: true`"),
+            "{t}"
+        );
+        assert!(!t.contains("relative to your workspace"), "{t}");
+        // The workspace's own, too: the relative path and no flag.
+        let ws = c.workspace.join("a/b.md");
+        let out = call(&c, "read_file", json!({"path": ws.to_string_lossy()}));
+        assert!(out.text().contains("`a/b.md`"), "{}", out.text());
+        // Outside every root, today's refusal.
+        let out = call(&c, "send_for_review", json!({"path": "/etc/passwd"}));
+        assert!(out.text().contains("is an absolute path"), "{}", out.text());
+        assert!(c.outbox.pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_in_neither_root_keeps_todays_text() {
+        let c = ctx(Requester::Owner);
+        let out = call(&c, "send_for_review", json!({"path": "nope.md"}));
+        let t = out.text();
+        assert!(t.contains("there is no nope.md to send for review"), "{t}");
+        assert!(
+            t.contains("check `shared` names the place you wrote it"),
+            "{t}"
+        );
+        assert!(!t.contains("It is in"), "{t}");
+    }
+
+    #[test]
+    fn a_file_in_both_other_roots_is_not_guessed() {
+        let c = with_share("where-both");
+        in_room(&c, "docs/ideas.md");
+        let s = c.share.clone().unwrap();
+        std::fs::create_dir_all(s.join("docs")).unwrap();
+        std::fs::write(s.join("docs/ideas.md"), "also here").unwrap();
+        let out = call(&c, "send_for_review", json!({"path": "docs/ideas.md"}));
+        let t = out.text();
+        assert!(
+            t.contains("check `shared` names the place you wrote it"),
+            "{t}"
+        );
+        assert!(!t.contains("It is in"), "{t}");
+    }
+
+    #[test]
+    fn a_language_that_is_not_one_leaves_markdown_as_prose() {
+        let c = ctx(Requester::Owner);
+        call(
+            &c,
+            "write_file",
+            json!({"path": "n.md", "text": "# A\n\nprose\n"}),
+        );
+        let out = call(
+            &c,
+            "send_for_review",
+            json!({"path": "n.md", "language": "English"}),
+        );
+        let t = out.text();
+        assert!(out.is_ok(), "{t}");
+        assert!(t.contains("anchor to paragraphs"), "{t}");
+        assert!(t.contains("\"English\" is not a syntax language"), "{t}");
+        let p = c.outbox.pending().unwrap();
+        assert_eq!(p[0].review.as_ref().unwrap().language, "");
+        // A real one still overrides.
+        call(&c, "write_file", json!({"path": "x", "text": "print(1)\n"}));
+        let out = call(
+            &c,
+            "send_for_review",
+            json!({"path": "x", "language": "Python"}),
+        );
+        assert!(out.text().contains("anchor to lines"), "{}", out.text());
+        let p = c.outbox.pending().unwrap();
+        assert_eq!(p[1].review.as_ref().unwrap().language, "Python");
     }
 }

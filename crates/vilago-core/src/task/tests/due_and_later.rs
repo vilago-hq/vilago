@@ -274,6 +274,7 @@ fn a_due_is_absent_unless_set() {
         parent: None,
         titled_by: None,
         raised_from: None,
+        from_their_words: false,
         tags: Vec::new(),
     };
     let plain = serde_json::to_value(created(None)).unwrap();
@@ -343,7 +344,7 @@ fn a_reassigned_item_drops_its_later() {
             until: None,
         },
     );
-    let r = act(&t, &r, j1(), TaskAct::Reassigned { to: j1() });
+    let r = act(&t, &r, j1(), TaskAct::reassigned(j1()));
     assert_eq!((r.kind, r.later.clone()), (RowKind::Agent, None));
     assert_eq!(r.due, Some(due16()), "its due goes with it");
 }

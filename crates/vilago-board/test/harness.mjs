@@ -43,6 +43,11 @@ export const html = GROUP_HTML.replace('/*SEAT*/false/*SEAT_END*/', '/*SEAT*/tru
 // updated, so a notice to it has to work on exactly these.
 export const BEFORE = readFileSync(path.join(here, 'before-v0.05.html'), 'utf8');
 export const SCRIPT_RE = /<script([^>]*)>([\s\S]*?)<\/script>/g;
+// Every ```json example=<name> block in the board's wire format.
+export const BEX = Object.fromEntries(
+  [...readFileSync(path.join(here, '../../../docs/board-wire-format.md'), 'utf8')
+    .matchAll(/```json example=(\S+)\n([\s\S]*?)```/g)].map(([, name, body]) => [name, JSON.parse(body)]),
+);
 // Every ```json example=<name> block in the Agent Config wire format, which
 // the Agents tab speaks on a seat card (#802), as the Agent Config card's
 // own tests read it.
@@ -63,15 +68,8 @@ export const AEX = Object.fromEntries(
     .matchAll(/```json example=(\S+)\n([\s\S]*?)```/g)].map(([, name, body]) => [name, JSON.parse(body)]),
 );
 
-// What `replaced()` sends (vilago-board/src/lib.rs); a Rust test pins that
-// function to this same literal.
-export const REPLACED = {
-  type: 'facts',
-  v: 0,
-  replaced: true,
-  rows: [],
-  warn: 'This board has been replaced by a newer one. Scroll down for the current card.',
-};
+// The wire example is checked against replaced() in Rust.
+export const REPLACED = BEX['facts-replaced'];
 
 // Markup's text as it reads, its entities undone.
 export const unescape = (t) => t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
@@ -329,7 +327,29 @@ export const asIs = (p) => ({ __asIs: p });
 // as each arrives and before the page is read; `subtle` gives it WebCrypto
 // instead, which checks later, and a test awaits `settle()`. `instrument` runs
 // in the page before the replay is checked.
-export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = true, page = html, hash = '', resolves = false, storage = null, storageImpl = null, crypto = false, deviceZone = null, now = null, subtle = false, instrument = '', old = false } = {}) {
+//
+// **As Parla 0.13 runs a card** (#2221), given `parla`: `setUpdateListener`
+// resolves at once, before anything is handed over, and the whole replay
+// comes on the next tick in one synchronous batch, each update with its
+// `max_serial`, as Parla's `__webxdc_deliver` does. Its timers and frames
+// are real ones, and nothing pumps the queue for the page: it checks in its
+// own time, and a test waits for it. Give it `crypto: true` without
+// `subtle`, to simulate Parla without WebCrypto. `parlaDelay` is how
+// long the pull takes, in ms. The page's timers don't keep a test running.
+//
+// **Parla's one frame** (#2221 part F3): it hands the whole history to its
+// web view JSON-escaped inside one `eval` string, and a frame over
+// `Wire.MAX_FRAME`, 24 MiB, stops the pipe and closes the app ("Webxdc IPC
+// queue limit exceeded"). Given `parla`, a history whose frame is over it is
+// handed nothing, and `parlaClosed()` says so.
+//
+// `subtle: 'no-ed25519'` is a browser's WebCrypto that has no Ed25519: the
+// key's import fails. Pass an object to supply a test implementation of
+// crypto.subtle, including the startup checks.
+export const PARLA_MAX_FRAME = 25165824;
+// The frame Parla would send for `batch`: its JSON, escaped as a string.
+export const parlaFrame = (batch) => Buffer.byteLength(JSON.stringify(JSON.stringify(batch)), 'utf8');
+export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = true, page = html, hash = '', resolves = false, storage = null, storageImpl = null, crypto = false, deviceZone = null, now = null, subtle = false, userAgent, instrument = '', old = false, parla = false, parlaDelay = 0 } = {}) {
   const keyed = /\/\*IDENTITY\*\/"[^"]+"/.test(page);
   const cardId = (page.match(/\/\*CARD\*\/"([0-9a-f]*)"/) || [])[1] || '';
   let signN = 1000;
@@ -350,6 +370,7 @@ export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = tru
   let listener = null;
   let serial = 0;
   let listenedFrom = null;
+  let parlaClosed = false;
   const webxdc = {
     selfAddr,
     sendUpdate(update) {
@@ -360,6 +381,18 @@ export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = tru
     setUpdateListener(cb, start = 0) {
       listener = cb;
       listenedFrom = start;
+      if (parla) {
+        // Parla's bridge: the promise first, then the pull's answer, all of
+        // it, in one `forEach` (#2221).
+        const batch = replay.map((u) => ({ payload: clone(u), serial: ++serial })).filter((u) => u.serial > start);
+        for (const u of batch) u.max_serial = serial;
+        if (parlaFrame(batch) > PARLA_MAX_FRAME) {
+          parlaClosed = true;
+          return Promise.resolve();
+        }
+        setTimeout(() => { for (const u of batch) cb(u); }, parlaDelay);
+        return Promise.resolve();
+      }
       // dc-core delivers the updates after `start` (webxdc spec); the replay
       // is numbered 1..n, alike on every load of the same replay (#1042).
       for (const u of replay) {
@@ -380,6 +413,12 @@ export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = tru
   const flush = () => {
     while (frames.length) frames.shift()();
   };
+  // A real timer, under Parla, that keeps no test running once it is done.
+  const real = (f, ms) => {
+    const t = setTimeout(f, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return 0;
+  };
   const sandbox = {
     console,
     TextEncoder,
@@ -398,10 +437,13 @@ export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = tru
         : el(id)),
     },
     location: { hash },
-    requestAnimationFrame: (f) => frames.push(f),
-    // Kept, never run: a test runs the ones it means to (#1095).
+    // As a browser's, under Parla (#2221): a frame about 60 times a second.
+    requestAnimationFrame: (f) => (parla ? real(f, 16) : frames.push(f)),
+    // Kept, never run: a test runs the ones it means to (#1095). Under Parla
+    // kept and run, as a browser runs them.
     setTimeout: (f, ms) => {
       timers.push({ f, ms });
+      if (parla) real(f, ms);
       return 0;
     },
     // Kept, so a test can fire `hashchange` as a browser does when a
@@ -417,12 +459,17 @@ export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = tru
       removeItem: (k) => storage.delete(k),
     };
   }
+  if (userAgent !== undefined) sandbox.navigator = { userAgent };
   sandbox.window = sandbox;
   sandbox.self = sandbox;
   const opened = [];
   sandbox.open = (u) => opened.push(u);
   if (crypto) {
-    sandbox.crypto = subtle ? webcrypto : { getRandomValues: (a) => webcrypto.getRandomValues(a) };
+    const getRandomValues = (a) => webcrypto.getRandomValues(a);
+    sandbox.crypto = subtle === 'no-ed25519'
+      ? { getRandomValues, subtle: { importKey: () => Promise.reject(new Error('Unrecognized name')), verify: () => Promise.reject(new Error('Unrecognized name')) } }
+      : typeof subtle === 'object' && subtle ? { getRandomValues, subtle }
+      : subtle ? webcrypto : { getRandomValues };
     sandbox.btoa = (x) => Buffer.from(x, 'latin1').toString('base64');
     sandbox.atob = (x) => Buffer.from(x, 'base64').toString('latin1');
   }
@@ -459,13 +506,19 @@ export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = tru
       sandbox.webxdc = webxdc;
     } else vm.runInContext(body, ctx, { filename: 'app.js' });
   }
+  // **One slice, the whole queue** (#2221's review), but under Parla: a
+  // slice's end yields to a timer, and these timers never run.
+  if (keyed && !parla) vm.runInContext('if (typeof SLICE_MS !== "undefined") SLICE_MS = Infinity;', ctx);
   if (instrument) vm.runInContext(instrument, ctx);
+  // **Checked at once**, every update queued (#2221: `Infinity`, the whole
+  // queue in one go, where the page checks in slices). Not under Parla, whose
+  // page checks in its own time.
   const pumpNow = () => {
-    if (keyed && !subtle) vm.runInContext('pump()', ctx);
+    if (keyed && !subtle && !parla) vm.runInContext('pump(Infinity)', ctx);
   };
   pumpNow();
-  const arrive = (payload) => {
-    listener({ payload: clone(harness(payload)), serial: ++serial });
+  const arrive = (payload, max_serial) => {
+    listener({ payload: clone(harness(payload)), serial: ++serial, max_serial });
     pumpNow();
   };
   const text = () => {
@@ -479,7 +532,13 @@ export function loadCard(replay = [], { selfAddr = 'somebody-s-hash', echo = tru
   const ev = (src) => vm.runInContext(src, ctx);
   const focused = () => FOCUSED;
   const settle = () => vm.runInContext('drained()', ctx);
-  return { sent, arrive, text, el, location: sandbox.location, fire, opened, sandbox, ev, focused, listenedFrom: () => listenedFrom, timers, settle };
+  // A pull delivered after the listener's promise, with replies in its window.
+  const batch = (updates) => {
+    const end = serial + updates.length;
+    for (const u of updates) arrive(u, end);
+  };
+  return { sent, arrive: (p) => arrive(p), batch, text, el, location: sandbox.location, fire, opened, sandbox, ev, focused, listenedFrom: () => listenedFrom, timers, settle,
+    parlaClosed: () => parlaClosed };
 }
 
 // UTF-8 shims defined INSIDE the vm realm (from the key card's tests).
@@ -675,6 +734,47 @@ export const agentsFacts = (agents, over = {}) => ({
   agents, providers: [{ name: 'claude-mia', kind: 'claude-code', whose: 'yours', model: 'sonnet' }],
   prefs: null, colors: {}, ...over,
 });
+// **A hash a route takes, from the route itself** (#1623; shared since #2338,
+// whose scroll walk opens every Setup screen too). The registry's own regexes
+// are the input here, so filling their groups in is the test's job: a group
+// naming a hex run gets hex, the id pattern gets an id, and a group of
+// alternatives takes its first.
+const routeGroup = (group) => {
+  // **A group's own source, filled in**: its character classes become
+  // characters they match, and everything else is kept as it is written, so
+  // `d-[0-9a-f]{16}` gives `d-0123456789abcdef`, not `0123456789abcdef`.
+  let g = group.replace(/^\(\?:/, '').replace(/^\(/, '').replace(/\)$/, '');
+  g = g.replace(/\[([^\]]*)\](\{\d+(?:,\d*)?\})?/g, (_, cls, count) => {
+    const hex = /0-9a-f/.test(cls);
+    const n = count ? Math.min(Number(count.slice(1, -1).split(',')[0]), 16) : 1;
+    return (hex ? '0123456789abcdef' : 'x').slice(0, n);
+  });
+  if (g.indexOf('|') >= 0) g = g.split('|')[0];
+  return g.replace(/[?^$]/g, '');
+};
+export const routeHash = (r) => {
+  if (typeof r.hash === 'string') return r.hash;
+  const src = r.regex.source.replace(/^\^/, '').replace(/\$$/, '');
+  // One pass over the source: a group becomes what it matches, anything else
+  // is kept, and an optional `?` drops.
+  let out = '';
+  for (let i = 0; i < src.length; i += 1) {
+    if (src[i] === '\\') { out += src[i + 1] || ''; i += 1; continue; }
+    if (src[i] !== '(') { out += src[i]; continue; }
+    let depth = 0;
+    let j = i;
+    for (; j < src.length; j += 1) {
+      if (src[j] === '\\') { j += 1; continue; }
+      if (src[j] === '(') depth += 1;
+      if (src[j] === ')' && (depth -= 1) === 0) break;
+    }
+    const group = src.slice(i, j + 1);
+    out += routeGroup(group);
+    if (src[j + 1] === '?') j += 1;
+    i = j;
+  }
+  return out.replace(/^\.\*$/, '').replace(/[?^$]/g, '');
+};
 export const go = (run, hash) => { run.location.hash = '#' + hash; run.fire('hashchange'); return run.text(); };
 export const type = (run, field, value) => {
   const n = run.el('list').querySelectorAll('[data-job]').find((x) => x.dataset.job === field);

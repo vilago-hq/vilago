@@ -52,9 +52,18 @@ bootcmd:
   # 2026-12-05, cloud-init 26.2).
   # Made as /swapfile.part and moved into place when it's ready (j2, #2165),
   # so a boot cut off halfway leaves no /swapfile that every later boot
-  # would take as made. The DigitalOcean image's 001_onboot makes the same
-  # one: keep the two in step.
-  - [sh, -c, "[ -e /swapfile ] || { rm -f /swapfile.part; (fallocate -l 1G /swapfile.part || dd if=/dev/zero of=/swapfile.part bs=1M count=1024 status=none) && chmod 600 /swapfile.part && mkswap /swapfile.part >/dev/null && mv /swapfile.part /swapfile; }; grep -q '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab; swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile"]
+  # would take as made.
+  # **Made only with 1.1 GB free on /, and never failing the boot** (#2291).
+  # On the first boot bootcmd runs before the disk grows: on Hetzner the
+  # image's small filesystem had no room for it, so it failed, left a
+  # half-made /swapfile.part, and put a /swapfile in /etc/fstab that wasn't
+  # there (MEASURED 2026-12-21, cloud-init 26.2). Now, with too little room,
+  # it removes any /swapfile.part, leaves /etc/fstab alone, and goes on; the
+  # same line first in runcmd, once the disk has grown, makes it.
+  # **The same line as runcmd's, and the DigitalOcean image's 001_onboot
+  # makes the same one:** keep the three in step
+  # (deploy/cloud-init-swap-test.sh checks them).
+  - [sh, -c, "[ -e /swapfile ] || { rm -f /swapfile.part; df -Pk / | awk 'NR == 2 { ok = $4 >= 1153434 } END { exit !ok }' && { fallocate -l 1G /swapfile.part || dd if=/dev/zero of=/swapfile.part bs=1M count=1024 status=none; } && chmod 600 /swapfile.part && mkswap /swapfile.part >/dev/null && mv /swapfile.part /swapfile; rm -f /swapfile.part; }; [ -e /swapfile ] || { echo 'vilago: no swap file this time: it needs 1.1 GB free on /'; exit 0; }; grep -q '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab; swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile || true"]
 
 write_files:
   # **The login message**: the invite until you remove it, that it's still
@@ -96,8 +105,14 @@ write_files:
       echo "To update Vilago: $TRY"
 
 # **Keep runcmd last.** deploy/cloud-init-check.sh's pre-launch run swaps
-# everything from here to the end, and refuses a section after it.
+# everything from here to the end but the swap line, and refuses a section
+# after it.
 runcmd:
+  # **The swap file, once the disk has grown** (#2291): runcmd runs after
+  # cloud-init has grown the disk to the server's size, so on the first boot
+  # this makes the swap file that bootcmd had no room for. Exactly bootcmd's
+  # line: keep the two the same.
+  - [sh, -c, "[ -e /swapfile ] || { rm -f /swapfile.part; df -Pk / | awk 'NR == 2 { ok = $4 >= 1153434 } END { exit !ok }' && { fallocate -l 1G /swapfile.part || dd if=/dev/zero of=/swapfile.part bs=1M count=1024 status=none; } && chmod 600 /swapfile.part && mkswap /swapfile.part >/dev/null && mv /swapfile.part /swapfile; rm -f /swapfile.part; }; [ -e /swapfile ] || { echo 'vilago: no swap file this time: it needs 1.1 GB free on /'; exit 0; }; grep -q '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab; swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile || true"]
   # Downloaded first, then run: piped, a download that failed would still end
   # well. --install-docker: there's no terminal to ask at, and making this
   # server is the yes. The output goes to /var/log/cloud-init-output.log too.

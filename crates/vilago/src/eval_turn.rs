@@ -559,6 +559,8 @@ fn run(home: &Path, a: &Args, login: &Login) -> Result<std::process::ExitStatus>
             .context("the eval turn's sandbox")?,
         ceiling: a.limit,
         stop: None,
+        rate: None,
+        fork: false,
     };
     // **The flags production uses** (`claude_argv`), for one turn: a fresh
     // session, the system prompt appended, exactly the MCP server named, and
@@ -673,6 +675,7 @@ mod tests {
             "/edit_agent/refusals/style",
             "/task_act/wait/cut",
             "/task_act/wait/ask",
+            "/task_act/wait/paths",
             "/calendar/busy_only",
             "/calendar/all_day",
             "/calendar/as_of",
@@ -680,12 +683,14 @@ mod tests {
         ] {
             text(p);
         }
-        let forms: [(&str, &[&str]); 8] = [
+        let forms: [(&str, &[&str]); 10] = [
             ("/task_act/note_too_long", &["{n}", "{max}", "{cut}"]),
             ("/task_act/summary/refused", &["{wrong}"]),
             ("/task_act/summary/names", &["{named}"]),
             ("/task_act/summary/sentences", &["{n}"]),
             ("/task_act/summary/no_blank", &["{len}"]),
+            ("/task_act/summary/paths", &["{paths}"]),
+            ("/task_act/wait/paths", &["{paths}"]),
             (
                 "/calendar/busy_form",
                 &["{as_of}", "{listed}", "{busy_only}"],

@@ -248,6 +248,21 @@ where
     }
 }
 
+fn proxy_store(s: ponto::catalog::SecretStore) -> vilago_proxy::Store {
+    vilago_proxy::Store {
+        route: s.route,
+        paths: s
+            .paths
+            .into_iter()
+            .map(|p| vilago_proxy::StorePath {
+                path: p.path,
+                when: p.when,
+                name: p.name,
+            })
+            .collect(),
+    }
+}
+
 /// The CA, the bundle, and the proxy started and told them.
 async fn spawn<F>(
     home: &Path,
@@ -266,6 +281,10 @@ where
         ca_key_pem: key,
         listen: None,
         spill_dir: Some(spill.clone()),
+        paste_sites: ponto::catalog::paste_sites()
+            .into_iter()
+            .map(|(host, stores)| (host, stores.into_iter().map(proxy_store).collect()))
+            .collect(),
     };
     let mut cmd = make()?;
     cmd.env(SPILL_ENV, &spill);
@@ -1465,10 +1484,10 @@ pub(crate) fn connections_note(
 
 /// **How an agent asks its person to paste a key** (#1981), as the turn's
 /// connections line says it.
-pub(crate) const PASTE_SAID: &str = " To store a key you don't hold, or in a place vilago doesn't \
-     list as a store, send the service's own store call through its connection with \
-     vilago-paste:<NAME> as the value in its JSON body: your person is asked to paste the key, \
-     and once they have, you send the same request again.";
+pub(crate) const PASTE_SAID: &str = " To store a key you don't hold, use the service's secret \
+     field with vilago-paste:<NAME> as its JSON value. If a card opens, your person pastes there \
+     and you repeat that exact request once. An unfamiliar destination may return the key later. \
+     If refused, explain why. Never ask for a key in chat or retry an uncertain send automatically.";
 
 /// [`vilago_proxy::LINK_HEADER`], as people write it.
 const LINK_HEADER_SAID: &str = "X-Vilago-Link";
@@ -1700,21 +1719,7 @@ pub(crate) fn entry_of(d: &ponto::Description, secret: &vilago_core::Secret) -> 
         all_money: ponto::moves_all_money(d),
         // **Where another connection's key can be stored in its service,
         // and whether its own can be stored elsewhere** (#1947 PR 2).
-        stores: ponto::stores_for(d)
-            .into_iter()
-            .map(|s| vilago_proxy::Store {
-                route: s.route,
-                paths: s
-                    .paths
-                    .into_iter()
-                    .map(|p| vilago_proxy::StorePath {
-                        path: p.path,
-                        when: p.when,
-                        name: p.name,
-                    })
-                    .collect(),
-            })
-            .collect(),
+        stores: ponto::stores_for(d).into_iter().map(proxy_store).collect(),
         storable: ponto::may_be_stored(d),
         swap_only: None,
         refuses: None,

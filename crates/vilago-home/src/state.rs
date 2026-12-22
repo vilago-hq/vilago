@@ -405,7 +405,11 @@ pub fn load_state(home: &Path) -> Result<State> {
     // install passes through, and saved once; an older build reads the name
     // it is left with.
     let unserialled = st.registry.without_serials();
-    if moved_onboarding || moved_rig || unserialled {
+    // **No old name once its notice is told** (#2299): an install whose people
+    // were told of the rename drops theirs here, at its first start, and the
+    // file is saved once.
+    let forgot = st.registry.forget_told_old_names();
+    if moved_onboarding || moved_rig || unserialled || forgot {
         write_state(home, &st)?;
     }
     Ok(st)
@@ -599,8 +603,14 @@ pub async fn name_agents(
     for (i, id) in minted.iter().enumerate() {
         let name = vilago_core::serial(prefix, i as u32 + 1);
         let ctx = accounts.get_account(*id).context("agent account")?;
-        ctx.set_config(Config::Displayname, Some(&display_for(&name)))
-            .await?;
+        // **A new person's agents take the list's names in order** (#2222),
+        // as `add_agent` stores them a moment later; past the list's end,
+        // the number word.
+        let shown = match vilago_core::naming::LIST.get(i) {
+            Some(listed) => vilago_core::naming::compose(&name, listed),
+            None => display_for(&name),
+        };
+        ctx.set_config(Config::Displayname, Some(&shown)).await?;
         out.push((*id, name));
     }
     Ok(out)
@@ -747,6 +757,61 @@ mod saving_state {
         let back: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state_path(&h)).unwrap()).unwrap();
         assert_eq!(back["registry"]["instances"][0]["name"], "Bob", "saved so");
+    }
+
+    /// **A registry's `former_name` loads away once its person has been
+    /// told** (#2299), and the file is written so, once; one whose notice is
+    /// still owed keeps it until it is sent.
+    #[test]
+    fn an_old_name_loads_away_where_the_notice_is_told_and_stays_where_owed() {
+        use std::os::unix::fs::MetadataExt;
+        let h = vilago_core::test_support::scratch("state-old-names");
+        std::fs::write(
+            state_path(&h),
+            serde_json::to_vec(&serde_json::json!({
+                "registry": {
+                    "humans": [{"id": "yuki", "display": "Yuki", "prefix": "j",
+                                "addresses": ["yuki@x"], "fingerprints": ["A0"]}],
+                    "instances": [
+                        {"human": "yuki", "agent": "j1", "account": 1,
+                         "address": "j1@x", "name": "Ariel", "former_name": "Unu"},
+                        {"human": "yuki", "agent": "j2", "account": 2,
+                         "address": "j2@x", "name": "Nisse", "former_name": "Du",
+                         "notice_due": true}
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let st = load_state(&h).unwrap();
+        let found = |w: &str| {
+            st.registry
+                .agent_written(w, &st.registry.instances)
+                .map(|i| i.agent.0.clone())
+        };
+        assert_eq!(st.registry.instances[0].former_name, None, "told: gone");
+        assert_eq!(
+            st.registry.instances[1].former_name.as_deref(),
+            Some("Du"),
+            "owed: kept until it is sent"
+        );
+        assert_eq!(found("Unu"), None);
+        assert_eq!(found("Ariel").as_deref(), Some("j1"));
+        let back: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_path(&h)).unwrap()).unwrap();
+        assert!(
+            back["registry"]["instances"][0]
+                .get("former_name")
+                .is_none(),
+            "saved so: {back}"
+        );
+        assert_eq!(back["registry"]["instances"][1]["former_name"], "Du");
+        // Once: a second load finds nothing to change and writes nothing.
+        let ino = std::fs::metadata(state_path(&h)).unwrap().ino();
+        let again = load_state(&h).unwrap();
+        assert_eq!(again.registry.instances[0].former_name, None);
+        assert_eq!(std::fs::metadata(state_path(&h)).unwrap().ino(), ino);
     }
 
     /// A rename gives the path a new inode; `fs::write` on an existing file

@@ -64,6 +64,7 @@ impl Row {
             TaskAct::Reassigned { .. } => {
                 r.handed_by = t.by.clone();
                 r.handed_at = t.at;
+                r.handed_seq = seq;
             }
             _ => {}
         }
@@ -87,10 +88,27 @@ impl Row {
             }
             _ => {}
         }
-        // **Marked, and paused for a stat** (#1649). A mark stands until it
-        // is changed; a pause until the row moves again, and it says so in
-        // the row's notes, which its next turn reads.
+        // **Marked, and paused for a stat** (#1649), or held while its agent
+        // is paused (#2256 PR 6). A mark stands until it is changed; a pause
+        // or a hold until the row moves again, and it says so in the row's
+        // notes, which its next turn reads.
         match act {
+            TaskAct::Reassigned {
+                reason: Some(reason),
+                ..
+            } => {
+                r.mark = r.mark.take().and_then(|mut m| {
+                    m.level = reason.level?;
+                    Some(m)
+                });
+                r.notes.push(RowNote {
+                    by: t.by.clone(),
+                    act: act.said(),
+                    at: t.at,
+                    seq,
+                    text: reason.line.clone(),
+                });
+            }
             TaskAct::Marked { level, word } => {
                 r.mark = level.map(|level| Mark {
                     level,
@@ -108,7 +126,22 @@ impl Row {
                     text: format!("for the stat task {}", for_task.0),
                 });
             }
-            _ if act.state().is_some() => r.paused = None,
+            // **Held while its agent is paused** (#2256 PR 6), as a pause
+            // for a stat is: until the row moves again, with a note.
+            TaskAct::Held { why } => {
+                r.held = Some(why.clone());
+                r.notes.push(RowNote {
+                    by: t.by.clone(),
+                    act: act.said(),
+                    at: t.at,
+                    seq,
+                    text: format!("its agent was {why}"),
+                });
+            }
+            _ if act.state().is_some() => {
+                r.paused = None;
+                r.held = None;
+            }
             _ => {}
         }
         // **Stopped for its person, or ended another way** (#1296, step 5),
@@ -215,7 +248,7 @@ impl Row {
         r.last_moved = seq;
         r.moved_at = t.at;
         r.conv = t.conv.clone();
-        if let TaskAct::Reassigned { to } = act {
+        if let TaskAct::Reassigned { to, reason, .. } = act {
             r.addressee = to.clone();
             // **Its kind follows** (deploy's M1 on #1034): handed
             // to an agent it is that agent's work, handed to a
@@ -229,7 +262,11 @@ impl Row {
             // (PR 5's final review, I1). **Not its repeat** (#1072, LLD
             // proposed 13): a repeat is the task's, as New task for someone
             // else keeps one.
-            r.person_notes = None;
+            // A child can only move between this same person's agents.
+            // Its instructions still belong to that person.
+            if reason.is_none() || r.parent.is_none() {
+                r.person_notes = None;
+            }
         }
         if let Some(n) = act.note() {
             r.outcome_note = Some(n.to_string());

@@ -7,12 +7,13 @@
 //! person to paste the key, sealed on their device, and the harness puts the
 //! key in the grant beside their yes ([`crate::Grant::pasted`]). On the
 //! agent's next send of exactly that request the key goes in at every place,
-//! the answer is masked, and the key is forgotten with the yes.
+//! the answer is withheld, and the key is forgotten with the yes.
 //!
 //! **Looking for one never refuses or holds up what goes today**: a
 //! stand-in that goes out as text leaks nothing, so this is a help to the
 //! agent, not a safety check. Only a JSON body read whole is looked in.
 
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::store::Step;
@@ -45,11 +46,6 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    /// The stand-in itself.
-    pub(crate) fn stand_in(&self) -> String {
-        format!("{STAND_IN}{}", self.name)
-    }
-
     /// **Each place, as the card shows it**: `env.0.value`.
     pub(crate) fn shown(&self) -> Vec<String> {
         self.places
@@ -57,6 +53,9 @@ impl Found {
             .map(|p| {
                 p.iter()
                     .map(|s| match s {
+                        Step::Key(k) if k.contains(['.', '[', ']', '"', '\\']) => {
+                            format!("[{}]", Value::String(k.clone()))
+                        }
                         Step::Key(k) => k.clone(),
                         Step::Index(i) => i.to_string(),
                     })
@@ -89,6 +88,54 @@ pub(crate) fn in_text(text: &[u8]) -> bool {
 /// Why two aren't.
 const ONE_NAME: &str = "a request asks for one pasted key: it carries stand-ins with two NAMEs";
 
+// serde_json::Value keeps the last occurrence of a key. Check the
+// original JSON too before using a sibling as proof of the destination.
+struct Unique;
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Unique)
+    }
+}
+
+impl<'de> Visitor<'de> for Unique {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON without duplicate fields")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self, M::Error> {
+        let mut keys = std::collections::HashSet::new();
+        while let Some(key) = m.next_key::<String>()? {
+            if !keys.insert(key.to_ascii_lowercase()) {
+                return Err(de::Error::custom("duplicate field"));
+            }
+            m.next_value::<Unique>()?;
+        }
+        Ok(self)
+    }
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<Self, S::Error> {
+        while s.next_element::<Unique>()?.is_some() {}
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
 /// **The stand-ins of a JSON body**, decoded, so an escaped one counts as
 /// the one it is. A body that isn't JSON has none.
 pub(crate) fn look(body: &[u8]) -> Look {
@@ -100,6 +147,20 @@ pub(crate) fn look(body: &[u8]) -> Look {
     walk(&value, &mut Vec::new(), &mut places, &mut names);
     match names.as_slice() {
         [] => Look::None,
+        [_] if serde_json::from_slice::<Unique>(body).is_err() => {
+            Look::Bad("a paste needs one unambiguous JSON value per field")
+        }
+        [_] if places.len() > 20
+            || places.iter().any(|path| {
+                path.is_empty()
+                    || path.iter().any(|s| {
+                        matches!(s, Step::Key(k)
+                if k.is_empty() || !k.bytes().all(|b| b.is_ascii_graphic()))
+                    })
+            }) =>
+        {
+            Look::Bad("the card must show every destination clearly, up to 20 fields")
+        }
         [name] => Look::Found(Found {
             name: name.clone(),
             places,
@@ -109,6 +170,9 @@ pub(crate) fn look(body: &[u8]) -> Look {
 }
 
 fn walk(v: &Value, at: &mut Vec<Step>, places: &mut Vec<Vec<Step>>, names: &mut Vec<String>) {
+    if places.len() > 20 {
+        return;
+    }
     match v {
         Value::String(s) => {
             if let Some(n) = s.strip_prefix(STAND_IN).filter(|n| name_ok(n)) {

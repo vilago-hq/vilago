@@ -26,12 +26,18 @@ tests (`crates/vilago-agentconfig`) read them too.
 
 ### Ask for the facts
 
-The card sends this once its replay is done, if the replay held no `facts`.
-dc-core discards an update that arrives before its app ("Received webxdc
-update, but cannot assign it to message"), and the harness posts the first
-facts right after sending the card, so a person's copy can have none. The
-harness answers with `agentconfig.facts`: the person's agents, or
-`"live":false` to a card a newer one has replaced.
+A seat card asks after replay if it has no Agent Config facts. dc-core can
+discard an update that arrives before its app. The harness posts the first
+facts right after sending the card and answers each request with fresh
+`agentconfig.facts`.
+
+While the settings are missing, Setup shows a waiting message. After 10
+seconds the card asks again and offers **Try again**. After another 20
+seconds it makes its last automatic request for this open. A tap sends a
+request immediately and supersedes any pending retry. Receiving the settings
+ends the wait. A late board can start the same sequence after the initial
+open. Setup distinguishes missing updates, rejected updates and a request
+the client failed to send. See [the opening counts](board-wire-format.md#opened-a-seat-card-has-replayed-its-log-and-asks-for-its-lists).
 
 ```json example=ask_facts
 {"v":1,"kind":"agentconfig.ask_facts"}
@@ -143,6 +149,15 @@ An update with any other value is not kept.
  "prefs":{"makers":["deepseek","google"],"generations":1,"agent_ready":true,"newest_per_line":true,"sort":"new"}}
 ```
 
+Setup sends `{"v":1,"kind":"agentconfig.prefs","pictures_from":"openai"}`
+or the same with `"openrouter"`. The harness accepts only a kind the person
+has while both keys are present. This changes only their picture choice.
+A filter update leaves it alone. The harness answers with fresh facts.
+`pictures_from` there names the active kind when both keys are present
+and is `null` otherwise. The app caches the confirmed choice with the other
+facts and skips the tap itself. Reopening the card shows that choice
+without asking for fresh facts.
+
 ### After an apply
 
 After sending it, the card shows the change as being applied until an
@@ -181,6 +196,23 @@ The person's agents as they are now, and the providers that person may use.
 - A provider's `refused` is what a person must fix: `{"why": "credits"|"model",
   "model": <name or null>, "service": "OpenRouter"}`, else `null`, until a turn
   on the provider is answered. Both are kept in `provider-refusals.json`.
+- `keys` (#2250) is the person's own keys that Setup's key rows add, one entry
+  per kind they have saved, in the rows' order: `{kind, name, added_at,
+  works}`. `kind` is the row's (`openrouter`, `openai`, `ollama-cloud` or
+  `ollama`); `name` is the provider it is kept as (`openai-yuki`); `added_at`
+  is when it was first added, in seconds, or `null`; `works` is as a
+  provider's, and `false` for a key whose file is gone. OpenAI's is here and
+  in no other fact: it answers calls and makes pictures, and runs no agent, so
+  it is never one of `providers`. A removed key is not listed. Never a key or
+  any part of one. A card renewed or replaced has none of the handoff history
+  a flow reads, so Setup's front page reads this: a row whose kind is here
+  says so and offers Replace, through the same flow. A card from before it
+  ignores it.
+  The OpenAI entry also has `calls` (#2263), `"live"` for GPT-Live with
+  camera support or `"voice"` for voice only. This describes the saved
+  backend, even when one call fell back to voice. Omitted on older servers
+  and for an unrecognised backend. The successful `handoff.result` also
+  carries `provider.calls: "voice"` for a key saved on the older model.
 - `start` names the agent the card should open on, when the request named one.
 - `live: false` marks a card a newer card has replaced. It shows that a newer
   card was sent, and sends nothing more.
@@ -203,6 +235,12 @@ The person's agents as they are now, and the providers that person may use.
   not yet drawn, install-wide. The icon page greys them but the agent's own.
   Install-wide, so an agent drawn anywhere posts every person's facts again:
   a slot changes rarely.
+- Each agent's `paused` (#2214) is whether its person paused it, or is
+  removing it: it answers nobody, and what comes for it waits. `removing` is
+  whether it is being removed, and `waiting` how many messages are kept for it
+  while it is paused or being removed (`0` for one that answers, so the facts do
+  not change with every message to a working agent). A card from before this
+  ignores all three, and shows the agent as it did.
 - Each agent's `soul` sums up its soul without its text (#662):
   - `from` is `"default"` (no file), `"edited"`, `"none"` (a blank file) or
     `"unreadable"`;
@@ -212,16 +250,18 @@ The person's agents as they are now, and the providers that person may use.
 ```json example=facts
 {"v":1,"kind":"agentconfig.facts","live":true,"start":"j2",
  "agents":[
-  {"agent":"j1","name":"Unu - j1","envoy":false,"provider":"cc","model":"sonnet","effort":"high","pinned":null,
+  {"agent":"j1","name":"Unu - j1","envoy":false,"provider":"cc","model":"sonnet","effort":"high","pinned":null,"paused":false,"removing":false,"waiting":0,
    "badge":{"solid":"#3da85a","partner":"#65c081","from":"tier","pattern":{"family":"pie","count":3},"effort":4,"picture":null,"picture_kept":null},
    "soul":{"from":"default","sha":null}},
-  {"agent":"j2","name":"Du - j2","envoy":false,"provider":"openrouter","model":"z-ai/glm-5.3-flash","effort":null,"pinned":null,
+  {"agent":"j2","name":"Du - j2","envoy":false,"provider":"openrouter","model":"z-ai/glm-5.3-flash","effort":null,"pinned":null,"paused":false,"removing":false,"waiting":0,
    "badge":{"solid":"#36a0ab","partner":"#00818c","from":"chosen","pattern":{"family":"dots","count":3},"effort":0,"picture":null,"picture_kept":null},
    "soul":{"from":"edited","sha":"9f2a4c8e0b7d16e5a3c2f1b0d9e8c7a6b5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0"}}],
  "providers":[
   {"name":"cc","kind":"claude-code","whose":"install","owner":null,"model":"sonnet","works":true,"held":null,"refused":null},
   {"name":"openrouter","kind":"openai-compatible","whose":"install","owner":null,"model":"z-ai/glm-5.3-flash","works":null,"held":null,"refused":null}],
  "default_provider":"cc",
+ "pictures_from":null,
+ "keys":[],
  "connections":[],
  "pebble":{"available":false,"on":false,"agent":"j1","heard":null,"tested":false},
  "prefs":{"makers":["deepseek","google"],"generations":1,"agent_ready":true,"newest_per_line":true,"sort":"new"},
@@ -720,16 +760,18 @@ An Agent Config card is sent `job` and `standing` too, and ignores them.
 ```json example=facts_seat
 {"v":1,"kind":"agentconfig.facts","live":true,"start":null,"seat":"j1","person":"Yuki",
  "agents":[
-  {"agent":"j1","name":"Unu - j1","envoy":false,"provider":"cc","model":"sonnet","effort":"high","pinned":null,
+  {"agent":"j1","name":"Unu - j1","envoy":false,"provider":"cc","model":"sonnet","effort":"high","pinned":null,"paused":false,"removing":false,"waiting":0,
    "badge":{"solid":"#3da85a","partner":"#65c081","from":"tier","pattern":{"family":"pie","count":3},"effort":4,"picture":null,"picture_kept":null},
    "soul":{"from":"default","sha":null},
    "job":{"title":null,"sha":null},"standing":[{"forWhom":"sam","name":"Sam"}]},
-  {"agent":"j2","name":"Du - j2","envoy":false,"provider":"cc","model":"opus","effort":null,"pinned":null,
+  {"agent":"j2","name":"Du - j2","envoy":false,"provider":"cc","model":"opus","effort":null,"pinned":null,"paused":false,"removing":false,"waiting":0,
    "badge":{"solid":"#d97757","partner":"#f2a778","from":"tier","pattern":{"family":"rings","count":2},"effort":0,"picture":null,"picture_kept":null},
    "soul":{"from":"edited","sha":"9f2a4c8e0b7d16e5a3c2f1b0d9e8c7a6b5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0"},
    "job":{"title":"Delta Chat developer","sha":"704ecf69965148abae3c0e0c043f8b7b1020ce82090f593db30dd07f9be5e48e"},"standing":[]}],
  "providers":[{"name":"cc","kind":"claude-code","whose":"install","owner":null,"model":"sonnet","works":true,"held":null,"refused":null}],
  "default_provider":"cc",
+ "pictures_from":null,
+ "keys":[{"kind":"openai","name":"openai-yuki","added_at":1791640000,"works":true,"calls":"live"}],
  "connections":[{"kind":"bluesky","account":"@yuki.bsky.social","id":"did:plc:yuki1","main":true,"dms":true}],
  "ponto_catalog":[{"id":"linear","name":"Linear","about":"Your Linear issues, projects and comments, through Linear's API.",
    "hosts":["api.linear.app"],"env":["LINEAR_API_KEY"],"placeholder":"vilago-secret:linear",
@@ -1154,6 +1196,75 @@ by, or when making it failed, with why.
 {"v":1,"kind":"agentconfig.created","request":"3f9a0c1d2e4b5a69","ok":false,
  "reason":"another agent of yours is being made; wait for it, then make this one."}
 ```
+
+### Pause, resume or remove an agent
+
+On an agent's page (#2214). The card sends one of three taps for the agent it
+shows, one of its person's own; the harness asks for it and says what it came
+to with `agentconfig.changed`. **Nothing here is done in the card**: a pause
+holds the agent's messages, rows and jobs at once, and the facts that follow
+show `paused: true`; a resume answers what waited, once for each chat; a
+remove carries on in steps on the harness's tick, and the agent is gone from
+the facts when it is done.
+
+```json example=pause
+{"v":1,"kind":"agentconfig.pause","agent":"j2"}
+```
+
+```json example=resume
+{"v":1,"kind":"agentconfig.resume","agent":"j2"}
+```
+
+A remove carries the agent's name as typed: `typed` must be the agent's id
+exactly, or it is refused with "Type its name to confirm." A person's last
+agent is refused with "Make another agent first.".
+
+```json example=remove
+{"v":1,"kind":"agentconfig.remove","agent":"j2","typed":"j2"}
+```
+
+The Remove page asks what removing would end, so it can say it:
+
+```json example=ask_removal
+{"v":1,"kind":"agentconfig.ask_removal","agent":"j2"}
+```
+
+`groups` is the groups the agent is in, `tasks` the rows it has open, `jobs`
+its scheduled jobs, and `last` whether it is its person's last agent, which
+cannot be removed.
+
+```json example=removal
+{"v":1,"kind":"agentconfig.removal","agent":"j2","groups":3,"tasks":2,"jobs":1,"last":false}
+```
+
+What each tap came to. `what` is `"pause"`, `"resume"` or `"remove"`. `ok` is
+that it was asked for, not that a remove has finished.
+
+```json example=changed
+{"v":1,"kind":"agentconfig.changed","agent":"j2","what":"pause","ok":true}
+```
+
+```json example=changed_refused
+{"v":1,"kind":"agentconfig.changed","agent":"j2","what":"remove","ok":false,"reason":"Make another agent first."}
+```
+
+What a pause does: the agent takes no turn and says nothing of its own. A
+message to it is kept, and answered once it is resumed, with one answer for
+each chat. The first message to it in a chat, in each pause, gets "<name> is
+paused" from it (in a group, only when the message names it). Its rows stay
+open and wait. A scheduled job that falls due is skipped: a recurring job
+takes its next slot, a one-time job is recorded as missed. A turn already
+running finishes.
+
+What a remove does, in order: a running turn finishes; its open rows are
+cancelled, and rows it asked others for stay open, noted "asked by <name>,
+which was removed"; its scheduled jobs are deleted and its watches end; each
+group is told it left, and it leaves; its login copies are deleted, and its
+folder and its account's `dc.db` (and its log) are kept in `removed/<person>/<serial>-<date>/`
+(mode 0700) for 30 days, then deleted; its account is removed; it comes off
+every connection's list of agents (a list stays a list: one it was alone on
+names nobody). **Its name is never given to another agent.** Your chat with it
+stays on your phone, and nobody answers in it.
 
 ## What the card never does
 

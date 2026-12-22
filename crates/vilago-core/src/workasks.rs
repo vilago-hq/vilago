@@ -473,6 +473,25 @@ impl Standing {
         })
     }
 
+    /// **Take every standing yes for `agent` away** (#2214), as its person
+    /// removes it: nobody's requests reach an agent that isn't there.
+    pub fn forget_agent(&self, human: &HumanId, agent: &AgentId) -> Result<()> {
+        if !self.store.load().contains_key(&human.0) {
+            return Ok(());
+        }
+        self.store.update(|all| {
+            if let Some(mine) = all.get_mut(&human.0) {
+                for theirs in mine.values_mut() {
+                    theirs.remove(&agent.0);
+                }
+                mine.retain(|_, agents| !agents.is_empty());
+                if mine.is_empty() {
+                    all.remove(&human.0);
+                }
+            }
+        })
+    }
+
     /// `human`'s standing yeses: whose requests reach which of their agents.
     pub fn of(&self, human: &HumanId) -> Vec<(HumanId, AgentId)> {
         self.store

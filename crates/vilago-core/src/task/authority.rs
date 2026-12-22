@@ -254,6 +254,25 @@ pub(super) fn authorize_named(
         return Err(ALREADY_ENDED.to_string());
     }
     match action {
+        // Agent moves keep the row and may revive a decline. A stale For
+        // tap cannot bypass the destination and work-ask checks.
+        "reassign" if row.kind == RowKind::Agent => {
+            Err("Move this task to another agent instead".into())
+        }
+        "move" => {
+            let Party::Agent { instance } = &row.addressee else {
+                return Err("Only an agent's task can move to another agent".into());
+            };
+            if row.state.is_terminal() && row.state != State::Declined {
+                return Err(ALREADY_ENDED.into());
+            }
+            let owner = matches!(who, Party::Human { human } if *human == instance.human);
+            if owner || is_poster || (is_addressee && row.state != State::Declined) {
+                Ok(())
+            } else {
+                Err("Only the asker, the agent holding the task or its person can move it. After a decline only the asker or that person can.".into())
+            }
+        }
         // **A person's item is handed on, or deleted -- never declined**
         // (#1072, LLD §1; issues' PR 5, after PR 1's ruling 1).
         "decline" if row.kind.is_a_persons() => {

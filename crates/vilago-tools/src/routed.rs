@@ -40,14 +40,21 @@ pub(crate) struct Kept {
 /// change to one of these sentences that no longer starts so fails
 /// `every_kept_sentence_and_parameter_is_still_there`, rather than dropping
 /// the rule from every routed turn without a word. One entry per tool.
-pub(crate) const KEPT: [Kept; 6] = [
+pub(crate) const KEPT: [Kept; 7] = [
+    // Routed agents get no plugin. Keep the offer to help with a public
+    // bug report and the name they need to read the skill (#2341).
+    Kept {
+        tool: "read_skill",
+        sentences: &["report-a-bug: "],
+        parameters: &[],
+    },
     // A note's summary first, its 500 characters, a wait's note is the
     // question; the documents a close names. And urgent, stat and not_urgent
     // are your person's word (Yuki, 2026-11-22, j2's point 3 on #1877).
     Kept {
         tool: "task_act",
         sentences: &["Urgent, stat and not_urgent are your person's word"],
-        parameters: &["note", "files"],
+        parameters: &["note", "files", "to"],
     },
     // A soul can't change a built-in rule (#1852, part 3).
     Kept {
@@ -65,12 +72,18 @@ pub(crate) const KEPT: [Kept; 6] = [
     // tag your person names goes in `tags`, not in the title (§5).
     Kept {
         tool: "assign_task",
-        sentences: &["Related tasks share one tag"],
+        sentences: &[
+            "Use `after` when this must wait",
+            "Related tasks share one tag",
+        ],
         parameters: &["urgent", "stat", "call_when_done", "tags"],
     },
     Kept {
         tool: "take_on",
-        sentences: &["Related tasks share one tag"],
+        sentences: &[
+            "Use `after` when this must wait",
+            "Related tasks share one tag",
+        ],
         parameters: &["urgent", "stat", "call_when_done", "tags"],
     },
     // **An icon is a colour and a pattern, never a picture** (#2191, #2197):
@@ -288,7 +301,7 @@ mod tests {
         let r = Registry::standard();
         let task_act = tool(&r, "task_act");
         let sent = routed_def(task_act);
-        for p in ["note", "files"] {
+        for p in ["note", "files", "to"] {
             assert_eq!(
                 sent.schema["properties"][p], task_act.schema["properties"][p],
                 "task_act's {p}"
@@ -305,8 +318,9 @@ mod tests {
             sent.description,
             format!(
                 "{} Urgent, stat and not_urgent are your person's word, said to you here: urgent \
-                 puts it next in its agent's queue in its room, stat pauses what that agent runs \
-                 there and starts it at once, and not_urgent puts it back in turn.",
+                 puts it next in its agent's queue in its room, stat starts it at once, pausing \
+                 one task that agent runs if it has no room for another, and not_urgent puts it \
+                 back in turn.",
                 first_sentence(task_act.description)
             )
         );
@@ -363,15 +377,22 @@ mod tests {
                     "{name}'s {p}"
                 );
             }
-            // **And related tasks share one tag** (#2080, §5a), kept whole.
-            let related = t
-                .description
-                .find("Related tasks share one tag")
-                .map(|at| first_sentence(&t.description[at..]))
-                .expect("the sentence");
+            // **And `after`'s rule** (#2256 PR 4) **and related tasks share
+            // one tag** (#2080, §5a), each kept whole.
+            let sentence = |start: &str| {
+                t.description
+                    .find(start)
+                    .map(|at| first_sentence(&t.description[at..]))
+                    .expect("the sentence")
+            };
             assert_eq!(
                 sent.description,
-                format!("{} {related}", first_sentence(t.description)),
+                format!(
+                    "{} {} {}",
+                    first_sentence(t.description),
+                    sentence("Use `after` when this must wait"),
+                    sentence("Related tasks share one tag")
+                ),
                 "{name}"
             );
         }

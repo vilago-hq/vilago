@@ -1,4 +1,28 @@
 'use strict';
+// **A start-up that fails says so on the card** (#2221): until the board has
+// drawn, an error thrown anywhere -- in this script as it runs, or in what an
+// update sets off -- is said in place of "waiting for the harness…", not only
+// in the console, which nobody in a chat app sees. First in the script, and
+// reading nothing declared after it, so it works even when the line that
+// throws is the next one.
+const STARTUP = { error: "", drawn: false };
+function startupFailed(e) {
+  if (STARTUP.drawn || STARTUP.error) return;
+  const why = e && typeof e === "object" ? String(e.message || e) : String(e || "");
+  STARTUP.error = "This app hit an error while starting: " + (why || "unknown error");
+  const list = document.getElementById("list");
+  if (!list) return;
+  try {
+    leaveView(list);
+  } catch (x) {
+    // No Preact to leave: the line alone.
+  }
+  list.textContent = STARTUP.error;
+}
+if (typeof addEventListener === "function") {
+  addEventListener("error", (ev) => startupFailed(ev && (ev.error || ev.message)));
+  addEventListener("unhandledrejection", (ev) => startupFailed(ev && ev.reason));
+}
 // **The harness's identity key, built in when the card is sent** (#805):
 // the public half of `handoffs/identity`, which signs every handoff bundle.
 // The Setup flows check a bundle against this and nothing else: a key that
@@ -57,6 +81,15 @@ const JOBS = new Map();
 const JOB_TYPED = new Map();
 const JOB_SAVING = new Map();
 const JOB_SAID = new Map();
+// **The Remove page's own state, by agent** (#2214): what it would end
+// (`agentconfig.removal`), what is typed, whether Remove was sent, and what
+// came of it. Forgotten when the page is drawn afresh.
+const REMOVAL = new Map();
+// What removing each agent would end, as the harness last counted it: kept
+// across the page's visits (it is asked again at each), as a Job's text is.
+const REMOVAL_COUNTS = new Map();
+// A Pause or Resume the agent's page said no to, by agent.
+const PAUSE_SAID = new Map();
 // The asks already sent, so a render does not send them again.
 const ASKED = new Set();
 // Whether the update log has been replayed: an ask for the facts is sent only
@@ -111,7 +144,7 @@ function isFrom(r) { return !!r.from && MINE.has(r.from); }
 // old asset still sitting in the chat, being sent facts it cannot render. It
 // says so ONCE, freezes, and shows why; the harness ships a replacement
 // (n-way #817).
-const MY_V = 50;
+const MY_V = 51;
 let OUTDATED = false;
 // **Told it was replaced, not just out of date** (#1797): which freeze it is.
 let REPLACED_TOLD = false;
@@ -272,6 +305,51 @@ function pagedRow(id) {
   }
   return null;
 }
+// **An ended row's notes, fetched when it is opened** (#2221 part F3): a
+// seat card's facts, pages and What's left carry an ended row lean -- what
+// its line shows, and `lean`, a mark of what it left off -- and the page
+// asks for the rest with `rowNotes`. The harness's answers, by row: `{lean,
+// row}`, drawn only on a row with the same mark. `vilago_board::LEAN_KEYS`
+// is the same list.
+const LEAN_KEYS = ["ask", "lines", "linesMore", "offers", "personNotes", "results", "resultsMore", "links", "notes", "outcome"];
+const ROW_NOTES = new Map();
+// What this card has asked, as "id:lean", and when: once each, until the
+// row is opened again.
+const NOTES_ASKED = new Map();
+// **How long the notes are waited for** (j2's nit on #2239): an answer
+// that hasn't come in 10 s -- the row has left the seat, or its post
+// failed -- is said to have failed, and opening the row again asks again.
+const NOTES_WAIT_MS = 10 * 1000;
+// A row with its notes put back, once they have come for its mark; else the
+// row as it is.
+function fullRow(r) {
+  if (!r || !r.lean) return r;
+  const d = ROW_NOTES.get(r.id);
+  if (!d || d.lean !== r.lean) return r;
+  // Only what a lean row leaves off: an answer moves nothing else.
+  const out = { ...r };
+  for (const k of LEAN_KEYS) {
+    delete out[k];
+    if (Object.prototype.hasOwnProperty.call(d.row, k)) out[k] = d.row[k];
+  }
+  delete out.lean;
+  return out;
+}
+// Asked for a lean row whose notes haven't come, once for its mark, on a
+// seat card once its replay is done.
+function askRowNotes(r) {
+  if (!r || !r.lean || !REPLAYED || !STANDING || OUTDATED) return;
+  const key = r.id + ":" + r.lean;
+  if (NOTES_ASKED.has(key)) return;
+  NOTES_ASKED.set(key, Date.now());
+  send({ type: "rowNotes", id: r.id });
+  setTimeout(scheduleRender, NOTES_WAIT_MS + 50);
+}
+// Whether a lean row's notes were asked for and haven't come in time.
+function notesLost(r) {
+  const at = NOTES_ASKED.get(r.id + ":" + r.lean);
+  return at !== undefined && Date.now() - at >= NOTES_WAIT_MS;
+}
 
 // **A change shows at once** (#1095): what this card sent that the facts
 // don't carry yet, each act drawn on its row the moment it is sent. The
@@ -286,7 +364,7 @@ let PENDING_N = 0;
 // an earlier one still pending, and keeps what it was before both.
 const PENDING_FIELDS = {
   close: "state", decide: "state", fail: "state", decline: "state", delete: "state", cancel: "state", reopen: "state",
-  restore: "state", title: "title", later: "later", now: "later", when: "when", hand: "for", offer: "for", reassign: "for",
+  restore: "state", title: "title", later: "later", now: "later", when: "when", hand: "for", offer: "for", reassign: "for", move: "for",
   urgent: "mark", stat: "mark", not_urgent: "mark", tag: "tags", untag: "tags",
 };
 // **A value as text, the same whatever order an object's keys came in**:
@@ -422,11 +500,12 @@ function pendingMoved() {
 // holds, where the facts will put it; and each New task not made yet.
 function restack() {
   ROWS.length = 0;
-  for (const r of FACT_ROWS) ROWS.push(pendingOn(r));
+  // A lean row's notes, once they have come, under its pending acts.
+  for (const r of FACT_ROWS) ROWS.push(pendingOn(fullRow(r)));
   for (const id of new Set(PENDING.map((e) => e.p.id))) {
     if (!id || FACT_ROWS.some((x) => x.id === id)) continue;
     const r = pagedRow(id);
-    if (r) ROWS.push(pendingOn(r));
+    if (r) ROWS.push(pendingOn(fullRow(r)));
   }
   for (const e of PENDING) if (e.p.type === "add") ROWS.push(addedRow(e));
 }
@@ -468,6 +547,7 @@ function legalFor(r) {
     if (level !== "stat") legal.push("stat");
     if (level) legal.push("not_urgent");
   }
+  if (r.kind === "agent" && ["open", "claimed", "declined"].includes(r.state)) legal.push("move");
   legal.push("note");
   return legal;
 }
@@ -576,11 +656,18 @@ function drawAct(r, e) {
     case "untag":
       r.tags = rowTags(r).filter((x) => x !== tagOf(p.tag));
       break;
+    case "move":
+      r.toWhose = me;
+      // The next picker needs the real assignment from the facts.
+      r.moving = true;
+      delete r.waitName;
+      delete r.waitWhat;
+      // fall through
     case "reassign":
       // Handed on, it's live and its new holder's, with no Later.
       r.to = p.to;
       r.toName = e.name || p.to;
-      r.given = !MINE.has(p.to);
+      r.given = p.action !== "move" && !MINE.has(p.to);
       r.state = "open";
       r.deleted = false;
       delete r.outcome;

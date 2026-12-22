@@ -527,6 +527,10 @@ test('a seat card asks for its lists once it has replayed, and a group card does
   assert.deepEqual(opened(group), [], "a group's card is pushed every move");
   const bare = loadCard([], { ...asYuki, resolves: true });
   await Promise.resolve();
+  // With nothing handed over, a quiet moment first: Parla's history comes
+  // after its promise (#2221).
+  assert.deepEqual(opened(bare), [], 'not before a quiet moment');
+  for (const t of bare.timers.filter((x) => x.ms === 1200)) t.f();
   assert.deepEqual(opened(bare), [{ type: 'opened', none: true }]);
 });
 test('a link to a row opens it in its own list', () => {

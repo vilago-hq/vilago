@@ -4,6 +4,10 @@
 //! per request, one per person -- and call these for what they do the same
 //! way. `docs/designs/2026-10-02-one-card-implementation.md` has the plan.
 
+mod delta;
+#[cfg(test)]
+pub(crate) use delta::tests::test_views;
+
 use crate::accounts::AccountMap;
 use crate::dc::Context;
 use crate::dc::MsgId;
@@ -135,8 +139,24 @@ pub(crate) struct Line<'a> {
     pub(crate) href: &'a str,
 }
 
+/// **One update at a time, from its counter to dc-core** (#1065): what
+/// dc-core numbers first carries the lower counter, so a card never takes a
+/// later update and then drops an earlier one as older. Held across the
+/// send, so a tokio lock (deploy, reviewing the plan).
+///
+/// **And across whether a snapshot waits** (#2221 part F2's review): what
+/// [`held_back`] decides and what is sent happen in one order, so a snapshot
+/// held back never goes out after a newer one sent at once.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// **`payload` posted to the card `msg`**, as `{payload}`, with `line` in
 /// the chat when one is given (#681), and **signed** ([`signed`], #1065).
+///
+/// **A snapshot at most once a minute** ([`held_back`], #2221 part F2): a
+/// board's `facts` or a card's `agentconfig.facts` that comes sooner waits,
+/// the newest replacing any older one waiting, and goes out when the minute
+/// is up. A line asked for meanwhile goes out at once, carrying a move. An
+/// answer to something the person just asked for is [`post_now`]'s.
 pub(crate) async fn post(
     home: &Path,
     ctx: &Context,
@@ -144,19 +164,590 @@ pub(crate) async fn post(
     payload: serde_json::Value,
     line: Option<Line<'_>>,
 ) -> Result<()> {
-    // **One update at a time, from its counter to dc-core** (#1065): what
-    // dc-core numbers first carries the lower counter, so a card never takes
-    // a later update and then drops an earlier one as older. Held across the
-    // send, so a tokio lock (deploy, reviewing the plan).
-    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    post_from(home, ctx, msg, payload, line, Cause::Refresh).await
+}
+
+/// **[`post`], at once even for a snapshot** (#2221 part F2's review, MUST
+/// 1): for an answer to the person's own open, ask or tap, which they are
+/// looking at the card for. It is the minute's snapshot, and drops any older
+/// one waiting. These come at the person's pace, so the card's size is
+/// still bounded by its renewal ([`crate::board::RENEW_AT`]).
+pub(crate) async fn post_now(
+    home: &Path,
+    ctx: &Context,
+    msg: MsgId,
+    payload: serde_json::Value,
+    line: Option<Line<'_>>,
+) -> Result<()> {
+    post_from(home, ctx, msg, payload, line, Cause::Answer).await
+}
+
+/// Compare, schedule and send in the same order (#2272). All callers
+/// pass the authorized view for this card. A move keeps its own signed
+/// line even if there is no need to send its snapshot.
+pub(crate) async fn post_from(
+    home: &Path,
+    ctx: &Context,
+    msg: MsgId,
+    payload: serde_json::Value,
+    line: Option<Line<'_>>,
+    cause: Cause,
+) -> Result<()> {
     let _one = ONE_AT_A_TIME.lock().await;
-    let payload = signed(home, ctx.get_id(), msg, payload);
-    let mut update = serde_json::json!({ "payload": payload });
+    let cards = crate::board::cards(home).load();
+    let account = ctx.get_id();
+    let id = cards.id_of(account, msg.to_u32()).unwrap_or_default();
+    let Some(kind) = snapshot_of(&payload) else {
+        return signed_send(home, ctx, msg, &id, payload, line, None).await;
+    };
+    if payload["replaced"] == true {
+        forget_card(home, account, msg.to_u32());
+        return signed_send(home, ctx, msg, &id, payload, line, None).await;
+    }
+    if cards
+        .replaced
+        .iter()
+        .any(|c| c.account == account && c.msg == msg.to_u32())
+    {
+        return Ok(());
+    }
+    let key = (account, msg.to_u32(), kind);
+    let cause = match (cause, line.is_some()) {
+        (Cause::Refresh, true) if kind == SNAPSHOTS[0] => Cause::Move,
+        (Cause::Refresh, true) => Cause::Answer,
+        _ => cause,
+    };
+    if held_back(home, ctx, msg, key, &id, &payload, cause) {
+        if let Some(l) = line {
+            signed_send(
+                home,
+                ctx,
+                msg,
+                &id,
+                serde_json::json!({ "type": "move", "v": 1 }),
+                Some(l),
+                None,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    signed_send(
+        home,
+        ctx,
+        msg,
+        &id,
+        payload,
+        line,
+        Some((key, cause, &cards)),
+    )
+    .await
+}
+
+type Key = (u32, u32, &'static str);
+
+fn sent_path(home: &Path, (account, msg, kind): Key) -> std::path::PathBuf {
+    if kind == SNAPSHOTS[0] {
+        crate::board::facts_path(home, account, msg)
+    } else {
+        crate::agentcard::facts_path(home, account, msg)
+    }
+}
+
+/// Old "posted" files include views that never went out. Trust only
+/// a successful signed send for this exact copy and stream. A missing
+/// receipt (including on upgrade or interrupted send) costs one full view.
+fn last_view(home: &Path, key: Key, id: &str) -> Option<(serde_json::Value, serde_json::Value)> {
+    let store = json::Store::<String>::new(sent_path(home, key));
+    let mut last = serde_json::from_str::<serde_json::Value>(&store.load()).ok()?;
+    let receipt = last.as_object_mut()?.remove("_sent")?;
+    if receipt["card"] != id || !receipt["n"].is_u64() {
+        return None;
+    }
+    Some((last, receipt))
+}
+
+/// The last signed board that reached handoff for this exact copy.
+pub(crate) fn board_revision(home: &Path, card: &crate::board::CardRef) -> Option<u64> {
+    last_view(home, (card.account, card.msg, SNAPSHOTS[0]), &card.id)?.1["n"].as_u64()
+}
+
+fn same_view(home: &Path, key: Key, id: &str, payload: &serde_json::Value) -> bool {
+    let Some((last, _)) = last_view(home, key, id) else {
+        return false;
+    };
+    let compared = if key.2 == SNAPSHOTS[0] {
+        crate::board::compared
+    } else {
+        crate::agentcard::compared
+    };
+    last == *payload || compared(&last) == compared(payload)
+}
+
+/// The one send to dc-core, with ONE_AT_A_TIME held, including trailing
+/// sends. Invalidate before handing off, then atomically record view, card
+/// and revision together. A crash, error or unsigned send leaves no receipt.
+async fn signed_send(
+    home: &Path,
+    ctx: &Context,
+    msg: MsgId,
+    id: &str,
+    payload: serde_json::Value,
+    line: Option<Line<'_>>,
+    snapshot: Option<(Key, Cause, &crate::board::Cards)>,
+) -> Result<()> {
+    let n = next_n(home);
+    let delta = snapshot
+        .and_then(|(key, cause, cards)| delta::candidate(home, cards, key, cause, id, n, &payload));
+    // Keep the whole view for the next comparison. Never send an unsigned
+    // delta, even when the identity key disappears during a chain.
+    let (outgoing, original, depth) = if let Some((patch, depth)) = delta {
+        let patch = signed(home, id, n, patch);
+        if patch.get(vilago_board::SIG).is_some() {
+            (patch, Some(payload), depth)
+        } else {
+            (payload, None, 0)
+        }
+    } else {
+        (signed(home, id, n, payload), None, 0)
+    };
+    let mut update = serde_json::json!({});
+    update["payload"] = outgoing;
+    let with_line = line.is_some();
     if let Some(l) = line {
         update["info"] = l.info.into();
         update["href"] = l.href.into();
     }
-    crate::dc::send_webxdc_update(ctx, msg, &update.to_string()).await
+    let wire = update.to_string();
+    if let Some((key, _, _)) = snapshot {
+        match std::fs::remove_file(sent_path(home, key)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+    }
+    crate::dc::send_webxdc_update(ctx, msg, &wire).await?;
+    if let Some((key, cause, _)) = snapshot {
+        count(
+            home,
+            key.2,
+            cause,
+            Event::Sent {
+                bytes: wire.len(),
+                with_line,
+                delta: depth > 0,
+            },
+        );
+        if let Some(n) = update["payload"][vilago_board::SIG]["n"].as_u64() {
+            let mut view = original.unwrap_or_else(|| update["payload"].take());
+            if let Some(fields) = view.as_object_mut() {
+                fields.remove(vilago_board::SIG);
+            }
+            // Disk only. Keep the view at the top level for existing readers.
+            view["_sent"] = serde_json::json!({ "card": id, "n": n });
+            if depth > 0 {
+                view["_sent"]["deltas"] = depth.into();
+            }
+            json::Store::<String>::new(sent_path(home, key))
+                .update(|last| *last = view.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// **How often a card is sent a whole snapshot** (#2221 part F2): a board's
+/// `facts` is 120-130 KB, and the `agentconfig.facts` a seat card or an
+/// Agent Config card is sent about 110 KB. Every one stays in the card's
+/// history, which Parla hands the page in one message capped at 24 MiB.
+/// MEASURED on base, 19 Dec (#2221): a fresh card took 44 updates, 3.6 MB,
+/// in its first 20 minutes, about 1.5 snapshots a minute.
+///
+/// Tests post one snapshot after another and see each go out, unless they
+/// set their own ([`snapshot_every`]).
+const SNAPSHOT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// **Five times as long once a card is past its hard ceiling** (#2221 part
+/// F1): its renewal waits only on a Setup, sign-in or Agent Config flow, and
+/// it is sent a snapshot a fifth as often meanwhile.
+const OVER_THE_CEILING: u32 = 5;
+
+/// Stable numbers in the cumulative per-install snapshot log (#2272).
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) enum Cause {
+    Seat = 1,
+    Refresh = 2,
+    Answer = 3,
+    Room = 4,
+    Open = 5,
+    Empty = 6,
+    Restore = 7,
+    Move = 8,
+}
+
+impl Cause {
+    fn forced(self) -> bool {
+        matches!(self, Self::Answer | Self::Empty | Self::Restore)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    deltas: u64,
+    delta_bytes: u64,
+    sent: u64,
+    skipped: u64,
+    held: u64,
+    combined: u64,
+    forced: u64,
+    with_line: u64,
+    bytes: u64,
+    logged: Option<std::time::Instant>,
+}
+
+enum Event {
+    Held {
+        combined: bool,
+    },
+    Skipped,
+    Sent {
+        bytes: usize,
+        with_line: bool,
+        delta: bool,
+    },
+}
+
+/// Only numbers, aggregated across all copies. Count each offer at
+/// its source, including when it goes out later. Log the first skip
+/// and sample quiet repeats once a minute per stream and cause.
+fn count(home: &Path, kind: &'static str, cause: Cause, event: Event) {
+    let mut totals = snapshots(home)
+        .counts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let c = totals.entry((kind, cause)).or_default();
+    match event {
+        Event::Held { combined } => {
+            c.held += 1;
+            c.combined += u64::from(combined);
+        }
+        Event::Skipped => c.skipped += 1,
+        Event::Sent {
+            bytes,
+            with_line,
+            delta,
+        } => {
+            if delta {
+                c.deltas += 1;
+                c.delta_bytes += bytes as u64;
+            }
+            c.sent += 1;
+            c.forced += u64::from(cause.forced());
+            c.with_line += u64::from(with_line);
+            c.bytes += bytes as u64;
+        }
+    }
+    if !matches!(event, Event::Sent { .. })
+        && !(matches!(event, Event::Skipped) && c.skipped == 1)
+        && c.logged.is_some_and(|t| t.elapsed() < SNAPSHOT_EVERY)
+    {
+        return;
+    }
+    c.logged = Some(std::time::Instant::now());
+    println!(
+        "vilago: snapshots stream={} cause={} sent={} skipped={} held={} combined={} forced={} with_line={} silent={} bytes={} deltas={} delta_bytes={}",
+        u8::from(kind == SNAPSHOTS[1]),
+        cause as u8,
+        c.sent,
+        c.skipped,
+        c.held,
+        c.combined,
+        c.forced,
+        c.with_line,
+        c.sent - c.with_line,
+        c.bytes,
+        c.deltas,
+        c.delta_bytes
+    );
+}
+
+/// **The snapshots held back, per card and kind** (#2221 part F2).
+#[derive(Default)]
+struct Snapshots {
+    #[cfg(test)]
+    disable_board_deltas: std::sync::atomic::AtomicBool,
+    counts: std::sync::Mutex<std::collections::HashMap<(&'static str, Cause), Counts>>,
+    held: std::sync::Mutex<std::collections::HashMap<Key, Held>>,
+    /// [`snapshot_every`].
+    #[cfg(test)]
+    every: std::sync::Mutex<Option<std::time::Duration>>,
+    /// [`trailing_fails`].
+    #[cfg(test)]
+    trailing_fails: std::sync::atomic::AtomicBool,
+}
+
+/// One card's kind of snapshot: when one last went out, the newest waiting,
+/// and whether a post is due for it.
+#[derive(Default)]
+struct Held {
+    last: Option<std::time::Instant>,
+    id: String,
+    newest: Option<(serde_json::Value, Cause)>,
+    timer: Option<tokio::task::AbortHandle>,
+}
+
+impl Held {
+    fn cancel(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+        self.newest = None;
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// The kinds of snapshot that wait their minute.
+const SNAPSHOTS: [&str; 2] = ["facts", "agentconfig.facts"];
+
+fn snapshots(home: &Path) -> &'static Snapshots {
+    vilago_core::install::Install::of(home).get::<Snapshots>()
+}
+
+/// **A test's own minute** (#2221 part F2): none by default, so the tests
+/// that post one snapshot after another see each go out, as before. Read
+/// when a snapshot is posted, so set it before the card's first.
+#[cfg(test)]
+pub(crate) fn snapshot_every(
+    home: &Path,
+) -> &'static std::sync::Mutex<Option<std::time::Duration>> {
+    &snapshots(home).every
+}
+
+/// **A restart, as far as held snapshots go**: what waits is forgotten, and
+/// its marks are left.
+#[cfg(test)]
+pub(crate) fn forget_held(home: &Path) {
+    snapshots(home)
+        .held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// **A held-back snapshot's send fails, for a test** (#2221 part F2's
+/// review, SHOULD 2), as dc-core's can.
+#[cfg(test)]
+pub(crate) fn trailing_fails(home: &Path) -> &'static std::sync::atomic::AtomicBool {
+    &snapshots(home).trailing_fails
+}
+
+/// The error [`trailing_fails`] stands for, when a test asked for one.
+fn failed_for_a_test(_home: &Path) -> Option<anyhow::Error> {
+    #[cfg(test)]
+    if trailing_fails(_home).load(std::sync::atomic::Ordering::SeqCst) {
+        return Some(anyhow::anyhow!("a test's failed send"));
+    }
+    None
+}
+
+/// The kind of snapshot `payload` is, if it is one.
+fn snapshot_of(payload: &serde_json::Value) -> Option<&'static str> {
+    if payload.get("type").and_then(|t| t.as_str()) == Some(SNAPSHOTS[0]) {
+        Some(SNAPSHOTS[0])
+    } else if payload.get("kind").and_then(|k| k.as_str()) == Some(SNAPSHOTS[1]) {
+        Some(SNAPSHOTS[1])
+    } else {
+        None
+    }
+}
+
+/// How long card `msg` on `account` waits between snapshots.
+fn every_for(home: &Path, account: u32, msg: u32) -> std::time::Duration {
+    #[cfg(test)]
+    let base = match *snapshot_every(home)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        Some(e) => e,
+        None => return std::time::Duration::ZERO,
+    };
+    #[cfg(not(test))]
+    let base = SNAPSHOT_EVERY;
+    if crate::board::over_the_ceiling(home, account, msg) {
+        base * OVER_THE_CEILING
+    } else {
+        base
+    }
+}
+
+/// **Where a snapshot held back is marked as waiting** (#2221 part F2):
+/// from when it is held until it, or a newer one of its kind, goes out. A
+/// restart forgets what waits, and a failed send sends nothing, and the mark
+/// is what is left of it ([`left_waiting`]). In a folder of their own, and
+/// dropped with their card ([`forget_card`]).
+fn held_path(home: &Path, account: u32, msg: u32, kind: &str) -> std::path::PathBuf {
+    home.join("card-held")
+        .join(format!("{account}-{msg}-{kind}"))
+}
+
+/// A crash or failed trailing send can leave a mark without a timer.
+/// The next refresh compares against the actual last send in either case.
+#[cfg(test)]
+pub(crate) fn left_waiting(home: &Path, account: u32, msg: u32, kind: &str) -> bool {
+    let waiting = snapshots(home)
+        .held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|((a, m, k), h)| (*a, *m, *k) == (account, msg, kind) && h.timer.is_some());
+    !waiting && held_path(home, account, msg, kind).exists()
+}
+
+/// Card `key`'s mark that a snapshot waits, set or cleared.
+fn mark_held(home: &Path, key: (u32, u32, &str), waiting: bool) {
+    let path = held_path(home, key.0, key.1, key.2);
+    if !waiting {
+        return remove_file(&path);
+    }
+    let made = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, b""));
+    if let Err(e) = made {
+        eprintln!(
+            "vilago: could not mark {} as waiting: {e:#}",
+            path.display()
+        );
+    }
+}
+
+/// **Card `msg` on `account`, replaced** (#2221 part F2's review, SHOULD 3):
+/// what it has waiting is dropped, and its marks with it. The card that
+/// replaces it is sent its own facts as it is made.
+pub(crate) fn forget_card(home: &Path, account: u32, msg: u32) {
+    snapshots(home)
+        .held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| (k.0, k.1) != (account, msg));
+    for kind in SNAPSHOTS {
+        mark_held(home, (account, msg, kind), false);
+        remove_file(&sent_path(home, (account, msg, kind)));
+    }
+}
+
+/// Skip a duplicate or keep the newest whole view until its minute.
+/// Reverting to what actually went out cancels an older waiting change.
+/// A forced reply always goes. An ordinary open catches up without delay.
+fn held_back(
+    home: &Path,
+    ctx: &Context,
+    msg: MsgId,
+    key: Key,
+    id: &str,
+    payload: &serde_json::Value,
+    cause: Cause,
+) -> bool {
+    let same = !cause.forced() && same_view(home, key, id, payload);
+    let every = if same || cause.forced() || cause == Cause::Open {
+        std::time::Duration::ZERO
+    } else {
+        every_for(home, key.0, key.1)
+    };
+    let now = std::time::Instant::now();
+    let mut all = snapshots(home)
+        .held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = all.entry(key).or_default();
+    if h.id != id {
+        *h = Held::default();
+        h.id = id.to_owned();
+    }
+    let due = h.last.map(|last| last + every).unwrap_or(now);
+    if same || due <= now {
+        h.cancel();
+        mark_held(home, key, false);
+        if same {
+            count(home, key.2, cause, Event::Skipped);
+        } else {
+            h.last = Some(now);
+        }
+        return same;
+    }
+    let combined = h.newest.replace((payload.clone(), cause)).is_some();
+    count(home, key.2, cause, Event::Held { combined });
+    if h.timer.is_none() {
+        mark_held(home, key, true);
+        h.timer = Some(
+            tokio::spawn(trailing(home.to_path_buf(), ctx.clone(), msg, key, due)).abort_handle(),
+        );
+    }
+    true
+}
+
+/// Only the current timer can take its candidate. Every immediate
+/// snapshot cancels that timer under the same lock, so the baseline
+/// cannot advance between the comparison and this send.
+async fn trailing(
+    home: std::path::PathBuf,
+    ctx: Context,
+    msg: MsgId,
+    key: Key,
+    due: std::time::Instant,
+) {
+    tokio::time::sleep_until(due.into()).await;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let cards = crate::board::cards(&home).load();
+    let id = cards.id_of(key.0, key.1).unwrap_or_default();
+    let (payload, cause) = {
+        let mut all = snapshots(&home)
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(h) = all.get_mut(&key) else { return };
+        if h.timer.as_ref().is_none_or(|t| t.id() != tokio::task::id()) {
+            return;
+        }
+        h.timer = None;
+        if h.id != id
+            || cards
+                .replaced
+                .iter()
+                .any(|c| c.account == key.0 && c.msg == key.1)
+        {
+            all.remove(&key);
+            mark_held(&home, key, false);
+            return;
+        }
+        h.last = Some(std::time::Instant::now());
+        h.newest.take().unwrap()
+    };
+    let sent = match failed_for_a_test(&home) {
+        Some(e) => Err(e),
+        None => {
+            signed_send(
+                &home,
+                &ctx,
+                msg,
+                &id,
+                payload,
+                None,
+                Some((key, cause, &cards)),
+            )
+            .await
+        }
+    };
+    match sent {
+        Ok(()) => mark_held(&home, key, false),
+        Err(e) => eprintln!(
+            "vilago: a card's held-back {} didn't go out, and goes with its next refresh: {e:#}",
+            key.2
+        ),
+    }
 }
 
 /// **How every line about an update that went out unsigned starts** (#1065;
@@ -165,7 +756,7 @@ pub(crate) async fn post(
 /// so its board stops moving.
 pub(crate) const UNSIGNED: &str = "vilago: ERROR: a board update went out unsigned";
 
-/// **`payload`, signed for the card `msg` on `account`** (#1065; Yuki,
+/// **`payload`, signed for the card `id`** (#1065; Yuki,
 /// 2026-10-25): with [`vilago_board::SIG`] set to `{"n", "s"}`, `s` the
 /// identity key's signature over [`vilago_board::signed_message`] for the
 /// card's own id (`CardRef::id`; empty for a card that isn't a board card)
@@ -176,12 +767,7 @@ pub(crate) const UNSIGNED: &str = "vilago: ERROR: a board update went out unsign
 /// identity can't be read, or the payload isn't an object or holds a number
 /// the card would read back otherwise. Those last two are bugs in the
 /// payload, and a test that posts one fails here.
-fn signed(
-    home: &Path,
-    account: u32,
-    msg: MsgId,
-    mut payload: serde_json::Value,
-) -> serde_json::Value {
+fn signed(home: &Path, id: &str, n: u64, mut payload: serde_json::Value) -> serde_json::Value {
     let what = || {
         let p = &payload;
         p.get("type")
@@ -200,12 +786,7 @@ fn signed(
         crate::once::say_once(home, line);
         return payload;
     }
-    let id = crate::board::cards(home)
-        .load()
-        .id_of(account, msg.to_u32())
-        .unwrap_or_default();
-    let n = next_n(home);
-    let Some(message) = vilago_board::signed_message(&id, n, &payload) else {
+    let Some(message) = vilago_board::signed_message(id, n, &payload) else {
         let line = format!(
             "{UNSIGNED}: a {} holds a number the card can't read back alike",
             what()
@@ -357,8 +938,7 @@ mod an_apps_updates {
             ("manifest.toml", b"name = \"Chess\"\n".as_slice()),
         ]);
         let mut m = crate::dc::Message::new(crate::dc::Viewtype::Webxdc);
-        m.set_file_from_bytes(&ctx, "chess.xdc", &chess, None)
-            .unwrap();
+        m.set_file_from_bytes(&ctx, "chess.xdc", &chess).unwrap();
         let msg = crate::dc::send(&ctx, chat, &mut m).await.unwrap();
         ctx.sql()
             .execute(
@@ -757,13 +1337,62 @@ mod signing {
         assert_eq!(kept, n);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn counts_follow_each_stream_and_cause() {
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let i = Install::new("snapshot-count", &[("p1", &["vc1"])]).await;
+            let key = i.agent("vc1").0.key();
+            for _ in 0..2 {
+                crate::board::refresh_seat_card(&i.home, &i.accounts, &i.st.registry, &key, &[])
+                    .await
+                    .unwrap();
+            }
+            let card = crate::board::cards(&i.home)
+                .load()
+                .by_conv
+                .into_values()
+                .next()
+                .unwrap();
+            let ctx = &i.accounts[&card.account];
+            let msg = MsgId::new(card.msg);
+            let config = |n: u64| json!({"kind":"agentconfig.facts","v":1,"n":n});
+            *snapshot_every(&i.home).lock().unwrap() = Some(std::time::Duration::from_secs(120));
+            post_now(&i.home, ctx, msg, config(1), None).await.unwrap();
+            for n in 1..=3 {
+                post(&i.home, ctx, msg, config(n), None).await.unwrap();
+            }
+            // Cancel the long timer before the test runtime shuts down.
+            forget_card(&i.home, card.account, card.msg);
+            i.stop_io().await;
+            let totals = snapshots(&i.home).counts.lock().unwrap();
+            let get = |kind, cause| totals.get(&(kind, cause)).copied().unwrap_or_default();
+            let seat = get("facts", Cause::Seat);
+            let asked = get("agentconfig.facts", Cause::Answer);
+            let tick = get("agentconfig.facts", Cause::Refresh);
+            assert_eq!((seat.sent, seat.skipped, seat.with_line), (1, 1, 0));
+            assert_eq!((asked.sent, asked.forced), (1, 1));
+            assert!(seat.bytes > 0 && asked.bytes > 0);
+            assert_eq!(
+                (tick.sent, tick.skipped, tick.held, tick.combined),
+                (0, 1, 2, 1)
+            );
+        })
+        .await
+        .unwrap();
+    }
+
     /// **A payload with a fraction fails the test that posts it** (#1065;
     /// deploy, reviewing the plan): the card would drop it, unsigned.
     #[test]
     #[should_panic(expected = "holds a number the card can't read back alike")]
     fn a_payload_with_a_fraction_fails_a_test_that_posts_it() {
         let home = golden_home("signing-fraction");
-        signed(&home, 1, MsgId::new(1), json!({"type": "facts", "at": 1.5}));
+        signed(
+            &home,
+            "",
+            next_n(&home),
+            json!({"type": "facts", "at": 1.5}),
+        );
     }
 
     /// **So does a payload that isn't an object** (#1065; base, 2026-10-27:
@@ -773,15 +1402,20 @@ mod signing {
     #[should_panic(expected = "a payload is not an object")]
     fn a_payload_that_is_not_an_object_fails_a_test_that_posts_it() {
         let home = golden_home("signing-not-an-object");
-        signed(&home, 1, MsgId::new(1), json!(""));
+        signed(&home, "", next_n(&home), json!(""));
     }
 
-    /// **An update to a message that is no board card is signed with no
+    /// **An update with no board id is signed with an empty
     /// card id**, and with the identity unreadable it goes out unsigned.
     #[test]
     fn an_update_is_signed_when_it_can_be_and_unsigned_when_not() {
         let home = golden_home("signing-no-card");
-        let p = signed(&home, 1, MsgId::new(7), json!({"type": "page", "rows": []}));
+        let p = signed(
+            &home,
+            "",
+            next_n(&home),
+            json!({"type": "page", "rows": []}),
+        );
         let n = p["sig"]["n"].as_u64().unwrap();
         let s = p["sig"]["s"].as_str().unwrap();
         let again = crate::handoff::Handoffs::open(&home)
@@ -790,7 +1424,12 @@ mod signing {
             .unwrap();
         assert_eq!(s, again, "Ed25519 signs alike");
         std::fs::write(home.join("handoffs/identity"), "not a key").unwrap();
-        let p = signed(&home, 1, MsgId::new(7), json!({"type": "page", "rows": []}));
+        let p = signed(
+            &home,
+            "",
+            next_n(&home),
+            json!({"type": "page", "rows": []}),
+        );
         assert!(p.get("sig").is_none(), "{p}");
     }
 

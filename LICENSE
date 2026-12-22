@@ -20,6 +20,7 @@ Vilago is released under two licenses, split by what the code is.
   crates/vilago-calls
   crates/vilago-reviewer
   crates/vilago-voice
+  crates/vilago-vp8
 
 Anything else in this repository — documentation, deploy scripts, spikes — is
 AGPL-3.0-or-later along with the harness.

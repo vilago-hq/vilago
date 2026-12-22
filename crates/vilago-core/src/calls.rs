@@ -20,6 +20,25 @@
 
 use anyhow::Result;
 
+/// The call protocol. A configured backend is authoritative, even for a
+/// gateway whose model names look like another vendor's (#2216).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallBackend {
+    OpenaiRealtime,
+    OpenaiLive,
+}
+
+impl CallBackend {
+    pub fn select(configured: Option<Self>, model: &str) -> Self {
+        configured.unwrap_or(if model.starts_with("gpt-live-") {
+            Self::OpenaiLive
+        } else {
+            Self::OpenaiRealtime
+        })
+    }
+}
+
 /// **The call tool that asks for no reply of its own** (#1882 §1): the voice
 /// agent's `jot`, written down without the model speaking again unless the
 /// response that called it said nothing. Here so the vendor adapter
@@ -64,6 +83,9 @@ pub struct Ringing {
     /// duration, so its persona comes from the definition and not from a
     /// second description written for voice.
     pub instructions: String,
+    /// Byte range of the optional room digest in `instructions`. A backend
+    /// with a smaller budget can omit it without guessing where rules start.
+    pub digest: Option<std::ops::Range<usize>>,
     /// What was already going on, oldest first.
     ///
     /// ADR 0007 §5: the room's digest plus the last few exchanges. Not the
@@ -114,12 +136,47 @@ pub enum Prior {
     Note(String),
 }
 
+/// Only recognized price keys can leave a call (#905).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum CallModel {
+    #[serde(rename = "gpt-live-1.2")]
+    Live,
+    #[serde(rename = "gpt-6-luna")]
+    Luna,
+    #[serde(rename = "gpt-6-sol")]
+    Sol,
+    #[serde(rename = "gpt-realtime-2.1")]
+    Realtime,
+}
+
+/// One call, with no room for speech, account names or event ids.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct CallUsage {
+    pub model: Option<CallModel>,
+    pub backend_model: Option<CallModel>,
+    /// Latest cumulative Live reading. None on token-billed Realtime.
+    pub voice_seconds: Option<f64>,
+    /// Our clock while the negotiated camera was enabled.
+    pub video_seconds: f64,
+    /// Delegated Responses on Live, direct replies on Realtime.
+    pub responses: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    /// No final billed duration, even if we have an interim snapshot.
+    pub unconfirmed: bool,
+    /// Some delegated response had no usable id or counts.
+    pub incomplete: bool,
+}
+
 /// Something a call produced, as it happened.
 ///
 /// Not a transcript: a transcript is what these become once the call has ended
 /// and somebody writes them down. ADR 0007 §4 says where that goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Utterance {
+    /// For install accounting only. Never part of a conversation.
+    Usage(CallUsage),
     /// The agent spoke. May be cut off mid-sentence — the caller can interrupt,
     /// and an interrupted reply is what the caller actually heard.
     Agent(String),
@@ -138,10 +195,21 @@ pub enum Utterance {
 /// Opaque on purpose. The harness's job is to keep a call alive for as long as
 /// it should live and then stop, and everything about *how* — peer connections,
 /// sockets, codec state — belongs to the implementation.
-pub trait Hold: Send + Sync {}
+pub trait Hold: Send + Sync {
+    /// Some protocols need a bounded exchange before hangup. Keep the
+    /// legs alive for it and drain any last utterances before dropping.
+    fn finish(&self) -> Option<Finishing<'_>> {
+        None
+    }
+}
+
+/// The final exchange on a call, when the backend has one.
+pub type Finishing<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 
 /// A call that has been answered.
 pub struct Taken {
+    /// Live was unavailable and this call opened on the voice-only model.
+    pub voice_fallback: bool,
     /// The SDP answer, to hand to dc-core's `accept_incoming_call`. Empty for
     /// a call this side placed ([`Dialled`]), which sent an offer instead.
     pub answer: String,
@@ -231,6 +299,22 @@ pub trait Calls: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_dispatch_honours_the_backend_before_the_model() {
+        use super::CallBackend::{self, OpenaiLive, OpenaiRealtime};
+        assert_eq!(CallBackend::select(Some(OpenaiLive), "gateway"), OpenaiLive);
+        assert_eq!(
+            CallBackend::select(Some(OpenaiRealtime), "gpt-live-1.2"),
+            OpenaiRealtime
+        );
+        assert_eq!(CallBackend::select(None, "gpt-live-1.2"), OpenaiLive);
+        assert_eq!(
+            CallBackend::select(None, "gpt-realtime-2.1"),
+            OpenaiRealtime
+        );
+        assert_eq!(CallBackend::select(None, "other"), OpenaiRealtime);
+    }
+
     use super::*;
 
     /// The trait is object-safe, because the harness picks an implementation at

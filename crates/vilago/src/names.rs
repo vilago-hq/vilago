@@ -84,6 +84,53 @@ pub(crate) async fn name_account(
     Ok(())
 }
 
+/// **The line each renamed agent owes its person, sent** (#2222), in its own
+/// voice: "I'm Nisse now, not Du. Write to me as Nisse or j2." The old name
+/// is said here once, and forgotten when the line is sent (#2299).
+/// A notice, not a question, in the agent's own one-to-one with its person
+/// and nowhere else.
+/// **Once**: it is cleared when it is sent and the state saved, and one that
+/// couldn't be sent (no account open, the chat refused it) is owed at the
+/// next start.
+pub(crate) async fn tell_of_the_renames(
+    home: &std::path::Path,
+    accounts: &crate::dc::Accounts,
+    st: &mut crate::state::State,
+) {
+    let mut told = false;
+    for (key, was) in st.registry.notices_due() {
+        let Some(account) = st
+            .registry
+            .instances
+            .iter()
+            .find(|i| i.key() == key)
+            .map(|i| i.account)
+        else {
+            continue;
+        };
+        let Some(ctx) = accounts.get_account(account) else {
+            continue;
+        };
+        let now = st.registry.name_of(&key.agent);
+        let line = format!(
+            "I'm {now} now, not {was}. Write to me as {now} or {}.",
+            key.agent.0
+        );
+        match crate::questions::post_question(&ctx, &st.registry, &key, &line).await {
+            Ok(_) => {
+                st.registry.notice_told(&key);
+                told = true;
+            }
+            Err(e) => eprintln!("vilago: {key}'s new name could not be told: {e:#}"),
+        }
+    }
+    if told {
+        if let Err(e) = crate::state::save_state(home, st) {
+            eprintln!("vilago: could not persist who was told of a new name: {e:#}");
+        }
+    }
+}
+
 /// **Every agent's profile note follows its person's name** (#983): on the
 /// housekeeping tick, "Sam's agent" is set again wherever the agent's own
 /// address book now names Sam otherwise. Local, like `name_account`; it
@@ -476,5 +523,56 @@ mod tests {
         )
         .await;
         assert_eq!(prepared.caller_name, "Samuel");
+    }
+
+    /// **A renamed agent tells its person, once** (#2222): one plain line in
+    /// its own one-to-one with them, and in no other; sent, it is cleared and
+    /// saved, so a second start says nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_renamed_agent_tells_its_person_once_in_its_own_chat() {
+        let mut i = Install::new("names-told", &[("yuki", &["j1", "j2"]), ("sam", &["s1"])]).await;
+        // An install from before the list: no name stored anywhere.
+        for inst in i.st.registry.instances.iter_mut() {
+            inst.name = None;
+        }
+        // Only j1 and j2 are renamed; Sam's s1 was named by Sam.
+        assert!(i
+            .st
+            .registry
+            .rename(&vilago_core::AgentId("s1".into()), Some("Scout".into())));
+        assert_eq!(i.st.registry.rename_defaults(1).len(), 2);
+        let home = i.home.clone();
+        {
+            let (agents, st) = i.agents_and_state();
+            tell_of_the_renames(&home, agents, st).await;
+            tell_of_the_renames(&home, agents, st).await;
+        }
+        i.deliver().await;
+        let j2 = i.one_to_one("yuki", "j2").await;
+        let j1 = i.one_to_one("yuki", "j1").await;
+        let s1 = i.one_to_one("sam", "s1").await;
+        assert_eq!(
+            i.texts("yuki", j2).await,
+            ["I'm Nisse now, not Du. Write to me as Nisse or j2."]
+        );
+        assert_eq!(
+            i.texts("yuki", j1).await,
+            ["I'm Ariel now, not Unu. Write to me as Ariel or j1."]
+        );
+        assert!(i.texts("sam", s1).await.is_empty(), "named by its person");
+        assert!(i.st.registry.notices_due().is_empty());
+        assert!(
+            i.st.registry
+                .instances
+                .iter()
+                .all(|i| i.former_name.is_none()),
+            "and the old names are forgotten with them"
+        );
+        let saved = crate::state::load_state(&home).unwrap();
+        assert!(saved.registry.notices_due().is_empty(), "and saved");
+        assert_eq!(
+            saved.registry.shown(&vilago_core::AgentId("j2".into())),
+            "Nisse - j2"
+        );
     }
 }

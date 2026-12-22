@@ -676,7 +676,7 @@ function keyEnding(s, key, said) {
   if (key === "added" && w.bluesky) return ok("Bluesky is connected", String(said.note || "") + (said.note ? ". " : "") + P.added.next);
   if (key === "refused" && w.bluesky) return no("Bluesky isn't connected", String(said.reason || "It didn't log in."), "Nothing was kept.");
   // Begun from a task row, which the harness has closed (Gmail6t.png).
-  const next = (f.row ? "Its task is done. " : "") + P.added.next;
+  const next = (f.row ? "Its task is done. " : "") + (said.calls === "voice" ? VOICE_ONLY : P.added.next);
   if (key === "added" && w.icloud) {
     return offered(typeof said.account === "string" && said.account ? said.account + " is linked" : P.name + " is set up", next);
   }

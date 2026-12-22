@@ -106,10 +106,31 @@ fn the_check_says_whether_pictures_work_and_with_which_key() {
     let out = check(&home);
     let after = said(&out);
     assert!(out.status.success(), "{after}");
-    let on = "  pictures: on -- google/gemini-3.1-flash-image at https://openrouter.ai/api/v1, \
+    let on = "  pictures: on -- google/gemini-3-pro-image at https://openrouter.ai/api/v1, \
               with provider openrouter's key";
     assert!(after.lines().any(|l| l == on), "wanted {on:?}\n{after}");
     assert!(!after.contains(KEY), "the key was printed:\n{after}");
+}
+
+/// **An `[images]` at OpenAI's address speaks its Images API, and the check
+/// says so** (#2219): with no model named, OpenAI's picture model, and the
+/// key's file, never the key.
+#[test]
+fn the_check_names_openais_images_api_for_an_images_block_at_its_address() {
+    let home = scratch("pictures-openai");
+    good(&home);
+    std::fs::create_dir_all(home.join("secrets")).unwrap();
+    std::fs::write(home.join("secrets/openai"), format!("{KEY}\n")).unwrap();
+    let with = std::fs::read_to_string(home.join("config.toml")).unwrap()
+        + "\n[images]\nbase_url = \"https://api.openai.com/v1\"\napi_key_file = \"secrets/openai\"\n";
+    write(&home, &with);
+    let out = check(&home);
+    let said = said(&out);
+    assert!(out.status.success(), "{said}");
+    let on = "  pictures: on -- gpt-image-2.6-sunburst at https://api.openai.com/v1 (OpenAI's \
+              Images API), with the key in secrets/openai";
+    assert!(said.lines().any(|l| l == on), "wanted {on:?}\n{said}");
+    assert!(!said.contains(KEY), "the key was printed:\n{said}");
 }
 
 /// **A borrowed key for another address is refused, and the check says so**

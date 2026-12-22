@@ -166,6 +166,9 @@ pub(crate) struct Live {
     /// names is per process.
     pub(crate) mcp_cfg: PathBuf,
     pub(crate) last: std::time::Instant,
+    /// **The session it says it's on**, from the `session_id` its lines
+    /// carry (#2256 PR 3): a fork's new id, which only the CLI knows.
+    pub(crate) session_seen: Option<String>,
     /// Registers this process's group in [`SPAWNED`] for the life of the
     /// `Live`, so a stop can reach it even mid-turn (#434).
     _group: vilago_core::held::Hold<i32>,
@@ -347,6 +350,7 @@ impl Live {
     /// On a stop, the process is ended -- `stop_group`'s SIGTERM, its grace,
     /// SIGKILL and the reap -- and `Superseded` is returned, which
     /// `asks_again` never retries.
+    #[cfg(test)]
     pub(crate) fn say(
         &mut self,
         text: &str,
@@ -354,6 +358,21 @@ impl Live {
         sock: &vilago_mcp::Endpoint,
         within: std::time::Duration,
         stop: Option<&vilago_core::stop::Stop>,
+    ) -> Result<String> {
+        self.say_seeing(text, images, sock, within, stop, &mut Vec::new())
+    }
+
+    /// [`Live::say`], and **every `rate_limit_event` of the turn pushed on
+    /// `seen`** (#2256 D9), whether the turn answers or fails: status, type
+    /// and reset only, read from the fields (`holds::Rate::of`).
+    pub(crate) fn say_seeing(
+        &mut self,
+        text: &str,
+        images: &[vilago_core::Seen],
+        sock: &vilago_mcp::Endpoint,
+        within: std::time::Duration,
+        stop: Option<&vilago_core::stop::Stop>,
+        seen: &mut Vec<crate::holds::Rate>,
     ) -> Result<String> {
         use std::io::Write;
         if let Some(why) = stop.and_then(vilago_core::stop::Stop::acted_on) {
@@ -475,8 +494,17 @@ impl Live {
             if v.get("error").and_then(|e| e.as_str()) == Some("authentication_failed") {
                 auth_failed = true;
             }
+            if let Some(id) = v.get("session_id").and_then(|i| i.as_str()) {
+                self.session_seen = Some(id.to_string());
+            }
             if v.get("type").and_then(|t| t.as_str()) == Some("rate_limit_event") {
                 rate = v.get("rate_limit_info").cloned();
+                if let (Some(r), true) = (
+                    rate.as_ref().and_then(crate::holds::Rate::of),
+                    seen.len() < 16,
+                ) {
+                    seen.push(r);
+                }
                 continue;
             }
             if v.get("type").and_then(|t| t.as_str()) != Some("result") {
@@ -749,6 +777,17 @@ fn asks_again(e: &anyhow::Error, inherited: bool) -> bool {
     inherited && e.downcast_ref::<Gone>().is_some()
 }
 
+/// **A fork that wasn't made** (#2256 PR 3): its process couldn't start, or
+/// ended without a word, or said its parent can't be resumed. Not a turn
+/// that ran and failed, which is the turn's.
+fn fork_failed(e: &anyhow::Error) -> bool {
+    match (e.downcast_ref::<Gone>(), e.downcast_ref::<Unresumed>()) {
+        (Some(g), _) => g.silent,
+        (_, Some(_)) => true,
+        _ => e.downcast_ref::<std::io::Error>().is_some() || e.to_string().starts_with("spawning "),
+    }
+}
+
 /// **Stop a process and every process in its group** (#331).
 ///
 /// SIGTERM to the group; then up to `END_GRACE` for the leader to exit; then
@@ -905,6 +944,7 @@ impl ClaudeCode {
         claude_argv(
             session,
             resume,
+            self.cli.fork,
             sys_file,
             mcp_cfg,
             plugin.as_deref(),
@@ -1016,6 +1056,7 @@ pub(crate) const SETTINGS: &str = "{\"disableAllHooks\":true,\"autoCompactEnable
 pub(crate) fn claude_argv(
     session: &str,
     resume: bool,
+    fork: bool,
     sys_file: &Path,
     mcp_cfg: &Path,
     plugin: Option<&Path>,
@@ -1049,6 +1090,13 @@ pub(crate) fn claude_argv(
         // this struct.
         mcp_cfg.to_string_lossy().into_owned(),
     ];
+    // **A fork of the session resumed** (#2256 PR 3, D4), right after its
+    // id: a new id and its own transcript, with the parent's copied in.
+    // MEASURED on claude 2.1.352 (D1): the parent's file stayed as it was,
+    // and two forks started together got two ids.
+    if resume && fork {
+        a.insert(8, "--fork-session".into());
+    }
     // **Load none of the settings a turn can write** (#405). The config
     // dir and the workspace are both granted the turn read-write, and the
     // user, project and local settings sources live in them. MEASURED
@@ -1125,6 +1173,11 @@ impl vilago_core::Runtime for ClaudeCode {
     }
 
     fn ask(&self, ask: vilago_core::Ask<'_>) -> Result<vilago_core::Answer> {
+        // **A fork of the trunk** (#2256 PR 3, D4): its own process, never
+        // the trunk's held one, which is the trunk's turn's.
+        if let (true, Some(parent)) = (self.cli.fork, ask.handle) {
+            return self.fork(parent, &ask);
+        }
         // A session id we have is resumed; otherwise one is minted and handed
         // back to be stored. `--session-id` REFUSES an id that already has a
         // session, permanently, and reports it as a generic stream error -- so
@@ -1172,7 +1225,20 @@ impl vilago_core::Runtime for ClaudeCode {
         let within = self.cli.deadline();
         let began = std::time::Instant::now();
         let stop = self.cli.stop.as_ref();
-        let said = match live.say(&text, ask.images, &self.sock, within, stop) {
+        // **What the plan said this turn** (#2256 D9), handed up on every way
+        // out of the ask.
+        let mut noting = crate::holds::Noting {
+            cell: self.cli.rate.as_ref(),
+            rates: Vec::new(),
+        };
+        let said = match live.say_seeing(
+            &text,
+            ask.images,
+            &self.sock,
+            within,
+            stop,
+            &mut noting.rates,
+        ) {
             Ok(s) => s,
             // **Not one that ran out of time** (#585): that process was
             // working, and a fresh one would spend the ceiling again.
@@ -1195,7 +1261,8 @@ impl vilago_core::Runtime for ClaudeCode {
                 // so the CLI has already written its transcript, and minting
                 // the same id twice is the permanent refusal named above.
                 let mut fresh = self.hold(&session, true, ask.system)?;
-                match fresh.say(&text, ask.images, &self.sock, left, stop) {
+                match fresh.say_seeing(&text, ask.images, &self.sock, left, stop, &mut noting.rates)
+                {
                     Ok(s) => {
                         live = fresh;
                         s
@@ -1249,6 +1316,99 @@ impl vilago_core::Runtime for ClaudeCode {
 }
 
 impl ClaudeCode {
+    /// **A turn on a fork of `parent`** (#2256 PR 3, D4): `--resume <parent>
+    /// --fork-session`, sent the message alone, since the fork holds the
+    /// trunk's conversation. Its new id is the one the CLI says, and is
+    /// handed back as the row's branch.
+    ///
+    /// **When the fork can't be made**, a process that ends before saying
+    /// anything, the turn starts a new session seeded from the chat, as any
+    /// first turn is (the fallback in D4). A refusal, a stop or the ceiling
+    /// isn't a fork that failed, and is the turn's.
+    fn fork(&self, parent: &str, ask: &vilago_core::Ask<'_>) -> Result<vilago_core::Answer> {
+        reap_idle_agents();
+        let within = self.cli.deadline();
+        let began = std::time::Instant::now();
+        let stop = self.cli.stop.as_ref();
+        // As in `ask`: what the plan said, handed up however this ends.
+        let mut noting = crate::holds::Noting {
+            cell: self.cli.rate.as_ref(),
+            rates: Vec::new(),
+        };
+        let seen = &mut noting.rates;
+        let forked = self.hold(parent, true, ask.system).and_then(|mut live| {
+            match live.say_seeing(ask.message, ask.images, &self.sock, within, stop, seen) {
+                Ok(said) => Ok((live, said)),
+                Err(e) => {
+                    live.end();
+                    Err(e)
+                }
+            }
+        });
+        let (mut live, said, session) = match forked {
+            Ok((live, said)) => {
+                let id = live.session_seen.clone().filter(|id| id != parent);
+                if id.is_none() {
+                    println!(
+                        "vilago: a forked work session didn't say its own id, so it isn't kept, \
+                         and its row's next turn forks again (#2256)"
+                    );
+                }
+                (live, said, id)
+            }
+            Err(e)
+                if fork_failed(&e)
+                    && stop.and_then(vilago_core::stop::Stop::acted_on).is_none() =>
+            {
+                let left = within.saturating_sub(began.elapsed());
+                if left.is_zero() {
+                    return Err(e);
+                }
+                println!(
+                    "vilago: a work session couldn't be forked, so the turn starts a new one, \
+                     seeded from the chat (#2256): {}",
+                    vilago_core::text::one_line(&format!("{e:#}"), 200)
+                );
+                let session = new_uuid();
+                let mut text = room_so_far(ask.history);
+                text.push_str(ask.message);
+                let mut live = self.hold(&session, false, ask.system)?;
+                let said = match live.say_seeing(
+                    &text,
+                    ask.images,
+                    &self.sock,
+                    left,
+                    stop,
+                    &mut noting.rates,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        live.end();
+                        return Err(e);
+                    }
+                };
+                (live, said, Some(session))
+            }
+            Err(e) => return Err(e),
+        };
+        match &session {
+            Some(id) if self.cli.throwaway.is_none() => {
+                held_agents()
+                    .lock()
+                    .expect("the held agents")
+                    .insert(id.clone(), live);
+            }
+            _ => live.end(),
+        }
+        Ok(vilago_core::Answer {
+            added: Vec::new(),
+            text: said.trim().to_string(),
+            handle: session,
+            usage: None,
+            tool_calls: 0,
+        })
+    }
+
     /// Everything the command line is built from, as one string to compare.
     ///
     /// A held process cannot be rebuilt, so this is what says whether the one
@@ -1340,7 +1500,13 @@ impl ClaudeCode {
         let sys_file = crate::turn_spawned::write_in(
             &tmp_dir,
             &self.cli.tmp,
-            &format!("system-{session}.txt"),
+            // **A fork's own** (#2256 PR 3): the parent's name is its held
+            // process's, removed when that process is.
+            &if resume && self.cli.fork {
+                format!("system-{session}-fork-{}.txt", short_nonce())
+            } else {
+                format!("system-{session}.txt")
+            },
             system.as_bytes(),
         )
         .with_context(|| format!("write the system prompt for {session}"))?;
@@ -1507,6 +1673,7 @@ impl Live {
             folder: None,
             mcp_cfg,
             last: std::time::Instant::now(),
+            session_seen: None,
             _group: SPAWNED.hold(group),
         })
     }
@@ -2341,6 +2508,54 @@ mod held_agents {
             e.downcast_ref::<super::LoginRefused>().is_none(),
             "a 500 is not a refused login: {e:#}"
         );
+    }
+
+    /// **A turn's plan events are carried out whether it answers or fails**
+    /// (#2256 D9): each one's status, type and reset, in order, and nothing
+    /// else of the event. Today only a failed turn's refusal read it.
+    #[test]
+    fn a_plan_event_is_carried_out_of_an_answer_and_of_a_failure() {
+        use crate::holds::{Level, Rate};
+        let mut a = stand_in(
+            r#"while read -r _; do
+                 echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1791684000,"rateLimitType":"five_hour","overageStatus":"allowed","note":"words"}}'
+                 echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day"}}'
+                 echo '{"type":"result","is_error":false,"result":"ok"}'
+               done"#,
+        );
+        let mut seen = Vec::new();
+        let said = a
+            .say_seeing("anything", &[], &sock(), LONG, None, &mut seen)
+            .unwrap();
+        assert_eq!(said, "ok");
+        assert_eq!(
+            seen,
+            vec![
+                Rate {
+                    level: Level::Warning,
+                    kind: "five_hour".into(),
+                    resets_at: Some(1_791_684_000)
+                },
+                Rate {
+                    level: Level::Allowed,
+                    kind: "seven_day".into(),
+                    resets_at: None
+                },
+            ]
+        );
+        let mut failing = stand_in(
+            r#"while read -r _; do
+                 echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour"}}'
+                 echo '{"type":"result","is_error":true,"api_error_status":500,"result":"boom"}'
+               done"#,
+        );
+        let mut seen = Vec::new();
+        let e = failing
+            .say_seeing("anything", &[], &sock(), LONG, None, &mut seen)
+            .unwrap_err();
+        assert!(e.downcast_ref::<vilago_core::Refused>().is_none(), "{e:#}");
+        assert_eq!(seen.len(), 1, "a failed turn's warning counts too");
+        assert_eq!(seen[0].level, Level::Warning);
     }
 
     /// **A usage limit is typed, with its reset** (#957). The event's shape

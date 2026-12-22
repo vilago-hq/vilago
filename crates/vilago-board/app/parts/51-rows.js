@@ -8,11 +8,43 @@
 // harness sends one info message per row move now, so the second one landing
 // on an open card is the ordinary case rather than the exotic one.
 if (typeof addEventListener === "function") {
-  addEventListener("hashchange", () => {
-    // Anywhere but a row, the finished flow is behind the person.
-    if (typeof location !== "undefined" && !/^#row-/.test(location.hash || "")) FINISHED_FLOW = false;
-    if (typeof render === "function") render();
-  });
+  addEventListener("hashchange", () => render());
+}
+
+// **One visit to a link** (#2254). A hash can arrive before the first
+// facts, between replay slices, or on a card already showing another task.
+// Read it at paint time too: go() paints before hashchange fires. Back
+// consumes a visit, not every future visit to this same row.
+let LINK_HASH = "";
+let LINK_WAIT = 0;
+function fragment() {
+  return typeof location === "undefined" ? "" : (location.hash || "").slice(1);
+}
+function followLink() {
+  const hash = fragment();
+  if (hash !== LINK_HASH) {
+    if (!hash.startsWith("row-") || LINK_HASH.startsWith("row-")) FINISHED_FLOW = false;
+    LINK_HASH = hash;
+    HASH_PAGED = HASH_PLACED = "";
+    LINK_WAIT = 0;
+    PAGES.delete("linked");
+    if (PAGE || /^(row|approve)-/.test(hash)) leaveWork();
+  }
+  // A move can precede the snapshot that names its task by a minute.
+  // A seat can also open a task beyond its first twenty. Ask for just
+  // that row once, after replay, when a live page answer can be read.
+  const m = /^(?:row|approve)-(t[0-9]{1,19})$/.exec(hash);
+  if (!m || !ownChat() || FINISHED_FLOW || rowById(m[1])) return false;
+  // An open page may drop out of the first twenty during replay.
+  // After Back, though, leave the person where they are.
+  if (HASH_PAGED === hash && PAGE !== m[1]) return false;
+  if (REPLAYED && !LINK_WAIT) {
+    LINK_WAIT = Date.now();
+    setTimeout(scheduleRender, NOTES_WAIT_MS + 50);
+    try { send({ type: "more", list: "linked", id: m[1] }); }
+    catch { LINK_WAIT = -1; }
+  }
+  return true;
 }
 
 function focusHashRow() {
@@ -21,14 +53,12 @@ function focusHashRow() {
   // `location` at all, so an unguarded read throws inside render() and takes
   // the whole board down — rows and all — to place a scroll nobody asked for.
   // A deep link is a nicety; rendering the board is the feature.
-  if (typeof location === "undefined") return;
-  const id = (location.hash || "").replace(/^#/, "");
+  const id = fragment();
   // Only a row's hash: `#agents` and the like are screens (#802), and an
   // element that happened to have that id is not what they name.
   if (!id.startsWith("row-")) return;
-  // ONCE PER HASH. location.hash is never consumed -- an #899 info
-  // message's href leaves #row-<id> in the URL for the life of the card --
-  // and this function runs at the end of EVERY render, so without this the
+  // ONCE PER HASH. This function runs at the end of every render. On
+  // clients that leave the fragment in place after Back, without this the
   // scroll and the `focused` outline re-fire on every facts update, yanking
   // the view back to one row while somebody is reading another.
   //
@@ -40,7 +70,8 @@ function focusHashRow() {
   const el = document.getElementById(id);
   if (!el) return;
   HASH_PLACED = id;
-  if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+  // After the new screen's top (#2338), by render().
+  placeInView(el, "center");
   if (el.classList) el.classList.add("focused");
 }
 
@@ -210,6 +241,8 @@ function actorMayAct(r, act) {
     case "cancel":
       return isFrom(r) || !!r.given || owners;
     // **The holder hands it on** (#1072).
+    case "move":
+      return owners || (r.kind === "agent" && isFrom(r));
     case "reassign":
       return isFrom(r) || !!r.given || (isTo(r) && r.kind !== "agent" && !r.deleted && (r.state === "open" || r.state === "claimed"));
     // **A note** (#1071): on a person's item, its holder and its giver; on an

@@ -51,6 +51,7 @@ pub struct Tasks {
     /// else's. Each write holds its lock from before the append until its seq
     /// is recorded. `None` for every other handle.
     own: Option<crate::stop::OwnMoves>,
+    working: Option<(TaskId, u64)>,
 }
 
 /// **Rows whose mark couldn't be written**, by store, held as marked until
@@ -140,6 +141,8 @@ pub struct NewRow {
     /// **The message it was raised from** (#1937), from the turn and never
     /// from an argument.
     pub raised_from: Option<String>,
+    /// Set only by the assigning turn, never from tool arguments.
+    pub from_their_words: bool,
     /// **The tags it's given** (#2080, §2), `#` optional, beside those
     /// lifted from its title and those it copies (§3). A word that isn't a
     /// tag is left out: the tool says so first.
@@ -176,6 +179,7 @@ impl Default for NewRow {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         }
     }
@@ -273,6 +277,7 @@ impl NewRow {
             parent,
             titled_by,
             raised_from,
+            from_their_words,
             tags: given,
         } = self;
         let (title, lifted) = match title {
@@ -313,6 +318,7 @@ impl NewRow {
                 parent,
                 titled_by,
                 raised_from,
+                from_their_words,
                 tags,
             },
         }
@@ -390,6 +396,15 @@ impl std::fmt::Display for StopRefused {
 
 impl std::error::Error for StopRefused {}
 
+/// What the harness established before moving a task to an agent.
+#[derive(Default)]
+pub struct MoveOptions {
+    /// Whether the receiving agent needs its person's permission.
+    pub asked: bool,
+    /// Whether the moving agent's person prompted this turn directly.
+    pub from_their_words: bool,
+}
+
 /// One transition, with where and by whom it was made.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transition {
@@ -413,6 +428,7 @@ impl Tasks {
             reduced: crate::jsonl::Appender::new(root.join("tasks-reduced.jsonl")),
             touched: Default::default(),
             own: None,
+            working: None,
         })
     }
 
@@ -420,6 +436,96 @@ impl Tasks {
     pub fn with_own_moves(mut self, own: crate::stop::OwnMoves) -> Self {
         self.own = Some(own);
         self
+    }
+
+    /// Pin this work turn to the assignment it started on. In particular
+    /// the old holder might still be the poster, or already have it back.
+    pub fn working_on(mut self, id: TaskId, handed_seq: u64) -> Self {
+        self.working = Some((id, handed_seq));
+        self
+    }
+
+    /// Does this row still have the assignment this work turn started on?
+    pub fn current(&self, r: &Row) -> bool {
+        self.working
+            .as_ref()
+            .is_none_or(|(id, seq)| id != &r.id || *seq == r.handed_seq)
+    }
+
+    /// Move one existing agent row. The caller resolves the destination as
+    /// for assignment. Check the holder, state and destination's available
+    /// priority slots together, immediately before writing the one line.
+    pub fn move_to(
+        &self,
+        read: &Row,
+        by: &Party,
+        to: Party,
+        note: &str,
+        options: MoveOptions,
+        names: &crate::Humans,
+    ) -> anyhow::Result<Transition> {
+        use super::model::{AgentMove, Urgency};
+        // The person's confirmation is enough. An agent must say why.
+        anyhow::ensure!(
+            matches!(by, Party::Human { .. }) || !note.trim().is_empty(),
+            "A move needs a note saying why"
+        );
+        super::check_note(Some(note)).map_err(anyhow::Error::msg)?;
+        let _writing = self.own.as_ref().map(|o| o.writing());
+        let wrote = self.entries.update(|all, seq| {
+            let rows = fold_rows(all);
+            let row = rows.iter().find(|r| r.id == read.id)
+                .ok_or_else(|| anyhow::anyhow!("No such task"))?;
+            anyhow::ensure!(
+                self.current(row) && read.handed_seq == row.handed_seq && read.addressee == row.addressee,
+                "This task has moved already. Check the board first."
+            );
+            authorize_named(row, by, "move", Some(names), None).map_err(anyhow::Error::msg)?;
+            super::may_go_to(row, &to).map_err(anyhow::Error::msg)?;
+            let Party::Agent { instance } = &to else {
+                anyhow::bail!("Give the name of another agent");
+            };
+            anyhow::ensure!(row.addressee != to, "That agent already has this task");
+            if row.parent.is_some() {
+                let same_person = matches!(&row.addressee, Party::Agent { instance: old } if old.human == instance.human);
+                anyhow::ensure!(same_person, "This task works on a person's item. Keep it with their agents.");
+            }
+
+            let mut moved = row.clone();
+            moved.addressee = to.clone();
+            let fits = |action| marks_allow(&rows, &moved, action).is_ok();
+            let level = match &row.mark {
+                None => None,
+                // A mark is the agent's own person's word.
+                Some(m) if m.word != instance.human => None,
+                Some(m) if m.level == Urgency::Stat && fits(Action::Stat) => Some(Urgency::Stat),
+                Some(_) if fits(Action::Urgent) => Some(Urgency::Urgent),
+                _ => None,
+            };
+            let mut line = format!("➡️ from {} to {}.",
+                names.party_name(&row.addressee), names.party_name(&to));
+            if !note.trim().is_empty() {
+                line.push(' ');
+                line.push_str(note.trim());
+            }
+            if let Some(old) = row.mark.as_ref().filter(|old| Some(old.level) != level) {
+                line.push_str(&format!(" Priority lowered from {} to {}.",
+                    old.level.as_str(), level.map_or("normal", Urgency::as_str)));
+            }
+            Ok(Transition {
+                id: row.id.clone(),
+                conv: row.origin.clone(),
+                by: Some(by.clone()),
+                at: crate::now(),
+                seq,
+                act: TaskAct::Reassigned {
+                    to,
+                    reason: Some(AgentMove { line, asked: options.asked, level }),
+                    from_their_words: options.from_their_words,
+                },
+            })
+        });
+        self.noted(wrote)
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -493,7 +599,7 @@ impl Tasks {
         let _writing = self.own.as_ref().map(|o| o.writing());
         let wrote = self.entries.update(|all, seq| {
             match fold_rows(all).into_iter().find(|r| &r.id == id) {
-                Some(r) if keep(&r) => Ok(Transition {
+                Some(r) if self.current(&r) && keep(&r) => Ok(Transition {
                     id: id.clone(),
                     seq,
                     at,
@@ -540,6 +646,10 @@ impl Tasks {
             let Some(r) = rows.iter().find(|r| &r.id == id) else {
                 return Err(Finished.into());
             };
+            if !self.current(r) {
+                why = Some("This task has moved. Your turn on it has ended.".into());
+                return Err(Finished.into());
+            }
             // **And the limits on marks** (#1649), against every row.
             let ruled = authorize_named(r, by, action.as_str(), names, standing)
                 .and_then(|()| state_allows(r, by, action))
@@ -615,7 +725,7 @@ impl Tasks {
                 &row.for_whom,
                 Some(ForWhom::Person { human, .. }) if human == s.person
             );
-            if row.addressee != me || !theirs {
+            if !self.current(row) || row.addressee != me || !theirs {
                 return Err(StopRefused::NotTheirs.into());
             }
             if row.state != State::Claimed {
@@ -759,6 +869,11 @@ impl Tasks {
         act: TaskAct,
     ) -> anyhow::Result<Transition> {
         let at = crate::now();
+        if self.working.as_ref().is_some_and(|(task, _)| task == id) {
+            return self
+                .append_if(id, conv, by, act, |_| true)?
+                .ok_or_else(|| anyhow::anyhow!("This task has moved"));
+        }
         let _writing = self.own.as_ref().map(|o| o.writing());
         self.noted(self.entries.append(|seq| Transition {
             id: id.clone(),

@@ -7,18 +7,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { onScreen } from './harness.mjs';
 import { choicesOf } from './harness.mjs';
-import { readFileSync, here, path } from './harness.mjs';
+import { BEX } from './harness.mjs';
 import { loadCard, facts, row, payloads, tap, asYuki, asMia, seat, agentsFacts, m3 } from './harness.mjs';
 import { utcSeat, WED, withResults, openButtons, openPage, ownSeat, LIVE_PERSONS } from './harness.mjs';
 import { reporting, zoneSent, settle, newDraft, typeNew, addNew, addsSent } from './harness.mjs';
 import { forOpen, pickOpen, yukisAgents, handable, mineAt, dueOn, yukisSeat, EX, sets, press } from './harness.mjs';
-import { sectionOf } from './harness.mjs';
+import { pageOf, sectionOf } from './harness.mjs';
 
-// Every ```json example=<name> block in the board's wire format.
-const BEX = Object.fromEntries(
-  [...readFileSync(path.join(here, '../../../docs/board-wire-format.md'), 'utf8')
-    .matchAll(/```json example=(\S+)\n([\s\S]*?)```/g)].map(([, name, body]) => [name, JSON.parse(body)]),
-);
 const sentOf = (run, type) => payloads(run.sent).filter((p) => p.type === type);
 
 // ---- From the card to the harness.
@@ -57,6 +52,14 @@ const twentyDone = async () => {
 };
 test('Show 20 more sends the more the doc has', async () => {
   assert.deepEqual(sentOf(await twentyDone(), 'more'), [BEX.more]);
+});
+test("a link asks for and opens the doc's single row", async () => {
+  const run = loadCard([facts([], ownSeat)], { ...asYuki, hash: '#row-t21', resolves: true });
+  await Promise.resolve();
+  run.text();
+  assert.deepEqual(sentOf(run, 'more'), [BEX['more-linked']]);
+  run.arrive(BEX['page-linked']);
+  assert.match(pageOf(run), /done 21/);
 });
 // **No card sends `standing` since v1.57** (#2038): an agent's page has no
 // Ask me each time now. The harness still takes one from an older card.
@@ -108,7 +111,8 @@ test("the doc's facts are drawn", () => {
 });
 test("the doc's replaced facts stop the card, which sends nothing", () => {
   const run = loadCard([facts([row('t1')]), BEX['facts-replaced']]);
-  assert.ok(run.text().includes('replaced by a newer one'), run.text());
+  run.text();
+  assert.equal(run.el('list').textContent, BEX['facts-replaced'].warn);
   assert.equal(run.sent.length, 0);
 });
 test("the doc's refused puts the row back and says why", () => {
@@ -124,6 +128,25 @@ test("the doc's page adds its rows to the list that asked", async () => {
   const run = await twentyDone();
   run.arrive(BEX.page);
   assert.ok(run.text().includes('id="row-t21"'), run.text());
+});
+// The doc's lean row, on a page of the done list, opened (#2221 part F3).
+const leanOpened = async () => {
+  const run = await twentyDone();
+  run.arrive(BEX['page-lean']);
+  openPage(run, 't30');
+  return run;
+};
+test("an opened lean row sends the rowNotes-ask the doc has", async () => {
+  assert.deepEqual(sentOf(await leanOpened(), 'rowNotes'), [BEX['rowNotes-ask']]);
+});
+test("the doc's rowNotes draws the opened row's notes", async () => {
+  const run = await leanOpened();
+  assert.ok(run.text().includes('Getting the notes'), run.text());
+  run.arrive(BEX.rowNotes);
+  const t = run.text();
+  assert.ok(t.includes('They open at nine') && t.includes('Ready on Thursday, and paid for.'), t);
+  assert.ok(t.includes('example.com/pharmacy'), t);
+  assert.ok(!t.includes('Getting the notes') && !t.includes('2 earlier'), t);
 });
 test("the doc's giving answers For with its people", () => {
   const run = handing();

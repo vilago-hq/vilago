@@ -141,7 +141,7 @@ async fn post(at: Here<'_>, s: &Shot) -> anyhow::Result<()> {
     match &s.picture {
         Some(jpeg) => {
             let mut msg = crate::dc::Message::new(crate::dc::Viewtype::Image);
-            msg.set_file_from_bytes(ctx, "login.jpg", jpeg, Some("image/jpeg"))?;
+            msg.set_file_from_bytes(ctx, "login.jpg", jpeg)?;
             msg.set_text(s.words.clone());
             crate::dc::send(ctx, chat, &mut msg).await?;
         }

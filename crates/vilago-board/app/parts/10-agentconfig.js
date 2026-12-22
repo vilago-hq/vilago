@@ -22,6 +22,7 @@ self.AgentConfig = (function () {
       case 'agentconfig.facts':
         if (Array.isArray(payload.agents) && Array.isArray(payload.providers)) {
           state.facts = { ...payload, serial };
+          state.pictureSaving = false;
           // The person's icon colours as the harness keeps them (#636).
           state.colors = {};
           if (payload.colors && typeof payload.colors === 'object') {
@@ -97,6 +98,7 @@ self.AgentConfig = (function () {
         }
         break;
       case 'agentconfig.prefs':
+        if (payload.pictures_from) state.pictureSaving = true;
         if (payload.prefs && typeof payload.prefs === 'object') state.myPrefs = { ...payload.prefs, serial };
         break;
       case 'agentconfig.ask_models':

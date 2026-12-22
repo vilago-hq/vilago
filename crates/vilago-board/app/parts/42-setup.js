@@ -9,7 +9,7 @@
 // localStorage, not in a variable once it is sent.
 const SETUP_ROWS = [
   ["openrouter", "OR", "agents and pictures, on your key"],
-  ["openai", "OA", "live calls with your agents"],
+  ["openai", "OA", "live calls and pictures"],
   ["ollama-cloud", "OC", "Ollama's hosted models"],
   ["ollama", "OL", "one you run yourself"],
 ];
@@ -34,6 +34,7 @@ const BUNDLES = new Map();
 // Every handoff.* and keycard.* payload, in replay order: what
 // KeyCard.derive and KeyCard.deriveModels read.
 const HANDOFF_UPDATES = [];
+const VOICE_ONLY = "Calls are voice only (older model).";
 // This page's own sends still in flight, and what failed: only for its
 // lifetime, as the key card's `optimistic` and `listFrom` are.
 const SETUP_LIVE = { asked: new Set(), sending: false, sendFailed: false, listFrom: null, listFailed: false, pick: 0 };
@@ -107,11 +108,31 @@ function onHandoff(p) {
   HANDOFF_UPDATES.push(p);
 }
 
+// The harness offers a choice only with both keys. It sends the effective
+// choice back in signed facts, including after a key is removed (#2219).
+function PicturesFrom() {
+  const from = ACS.facts && ACS.facts.pictures_from;
+  if (from !== "openrouter" && from !== "openai") return null;
+  return html`<${Section} title="Pictures from">
+    <${Choice} attr="data-pictures-from" value="openrouter" on=${from === "openrouter"}
+      label="OpenRouter (Nano Banana Pro)" sub="Billed to your OpenRouter account."/>
+    <${Choice} attr="data-pictures-from" value="openai" on=${from === "openai"}
+      label="OpenAI (GPT Image 2.6)" sub="Billed to your OpenAI account."/>
+    ${ACS.pictureSaving ? html`<p class="hint" role="status">Saving your choice…</p>` : null}
+  <//>`;
+}
+
 // **Setup's front page** (#805; #1869 PR 1, drawn by Preact): the AI
 // providers, then Connections, Everyone on this vilago and Tools, in that
 // order, each a row as before. Every word and `data-…` hook is the string
 // page's, so `wireSetup` wires it as it did.
 function SetupView() {
+  // No settings yet tells us nothing about what the person has set up.
+  if (!ACS.facts) {
+    return html`<div class="empty" role="status">${FACTS_LATE
+      ? html`${missingUpdates(true)} <button class="lnk" data-facts-again="1">Try again</button>`
+      : "Getting your settings…"}</div>`;
+  }
   const founders = (p) => p && p.whose === "founder" && (p.kind === "claude-code" || p.kind === "codex");
   // Claude first (#807): Add, or the person's own with Sign in again.
   // Whether it works (#819): its credential was last accepted, or refused.
@@ -123,9 +144,10 @@ function SetupView() {
   const add = (flow, words, primary) =>
     html`<${Button} cls=${primary ? "small primary" : "small"} hook=${{ "data-setup-open": flow }}>${words}<//>`;
   const tools = toolsCount();
+  const keys = savedKeys();
   // **No AI yet** (#2123): a first run with none, whose person chooses one
   // here. Only once the facts say so: none known yet is not none.
-  const noAI = !!(ACS.facts && Array.isArray(ACS.facts.providers) && !ACS.facts.providers.length);
+  const noAI = Array.isArray(ACS.facts.providers) && !ACS.facts.providers.length;
   return html`<${Section} title=${noAI ? "Choose your AI" : "AI providers"}>
     ${noAI ? html`<p class="hint">Your agents need an AI to think with. Sign in with your Claude or ChatGPT subscription, or add a key.</p>` : null}
     ${providersOf().filter(founders).map((p) => {
@@ -146,9 +168,20 @@ function SetupView() {
       const service = (p.held && p.held.service) || (p.refused && p.refused.service) || p.kind;
       return html`<${Row} disc=${String(service).slice(0, 2).toUpperCase()} name=${p.name + " · " + service} line=${holdWords(p)}/>`;
     })}
-    ${SETUP_ROWS.map(([flow, initials, line]) => html`<${Row} disc=${initials} discCls=${flow === "openrouter" ? "sm-violet" : null}
-      name=${KeyCard.provider(flow).name} line=${line} act=${add(flow, "Add")}/>`)}
+    ${SETUP_ROWS.map(([flow, initials, line]) => {
+      // **A saved key says so, and Replace is its flow again** (#2250): its
+      // card's own words, or that it doesn't work. Facts that don't say
+      // claim neither, and its button only opens the flow.
+      const p = KeyCard.provider(flow);
+      const k = keys && keys.get(flow);
+      return html`<${Row} disc=${initials} discCls=${flow === "openrouter" ? "sm-violet" : null}
+        name=${p.name} line=${k ? (k.works === false ? "Not working: replace the key" :
+          k.calls === "live" ? "Working. Calls on GPT-Live, with your camera." :
+          k.calls === "voice" ? "Working. " + VOICE_ONLY : p.added.row) : line}
+        act=${add(flow, !keys ? "Open" : k ? "Replace" : "Add", !!k && k.works === false)}/>`;
+    })}
   <//>
+  <${PicturesFrom}/>
   <${Section} title="Connections">
     <${MailCard}/><${SitesCard}/><${ServicesRows}/><${PebbleRow}/><${ConnectionGroup} kind="bluesky"/>
   <//>
@@ -156,6 +189,18 @@ function SetupView() {
   <${SigningSection}/>
   ${tools ? html`<${Section} title="Tools"><${ToolsRow} n=${tools}/><//>` : null}
   <${Section} title="Help"><${ReportRow} from="setup"/><//>`;
+}
+// **The keys the person saved, by kind** (#2250): the facts' `keys`, or null
+// when they don't say -- a harness from before them. (No facts at all is
+// Setup's own wait, #2249.) A card renewed or replaced since a key was added
+// has none of the handoff history a flow reads, so the front page reads only
+// this.
+function savedKeys() {
+  const k = ACS.facts && ACS.facts.keys;
+  if (!Array.isArray(k)) return null;
+  const by = new Map();
+  for (const e of k) if (e && typeof e === "object" && typeof e.kind === "string") by.set(e.kind, e);
+  return by;
 }
 // A provider's state after its name: held or refused, in its words; else
 // working, or not signed in; nothing when nothing is known.

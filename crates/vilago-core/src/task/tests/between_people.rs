@@ -286,7 +286,11 @@ fn an_ended_row_is_not_ended_again_or_brought_back() {
     for act in ["claim", "close", "decide", "decline", "fail"] {
         assert!(authorize(&live, &j1, act).is_ok(), "{act} while live");
     }
-    for act in ["cancel", "reassign"] {
+    assert!(
+        authorize(&live, &yuki, "reassign").is_err(),
+        "a stale For tap"
+    );
+    for act in ["cancel", "move"] {
         assert!(authorize(&live, &yuki, act).is_ok(), "{act} while live");
     }
     for end in ["close", "decide", "fail", "decline", "cancel"] {
@@ -748,7 +752,7 @@ fn a_personal_item_handed_to_a_person_is_seen_as_a_pairs_is() {
         &r.id,
         &r.origin,
         Some(person("yuki")),
-        TaskAct::Reassigned { to: person("mia") },
+        TaskAct::reassigned(person("mia")),
     )
     .unwrap();
     let r = t.row_raw(&r.id).unwrap().unwrap();

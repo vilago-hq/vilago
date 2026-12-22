@@ -1,0 +1,27 @@
+THIRD-PARTY LICENCES
+
+vilago links the Rust crates listed here, each under the licence shown with it.
+vilago's own licences are LICENSE, LICENSE-AGPL-3.0.txt and LICENSE-MPL-2.0.txt,
+beside this file. Notices for bundled native code follow the crate licences.
+The crate list is made from Cargo.lock when the image is built
+(deploy/licenses.sh), and the build fails for a crate under a licence that
+isn't on deploy/about.toml's list.
+
+Crates by licence:
+{{#each overview}}
+  {{count}}  {{{name}}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+--------------------------------------------------------------------------------
+{{{text}}}
+
+{{/each}}

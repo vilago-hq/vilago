@@ -186,7 +186,7 @@ pub(crate) async fn post_the_note(
     // **What was written, not what the name holds by now** (#1000): the note
     // is in `docs/calls/`, which every member can write, so its name could be
     // a link to a file only the harness can read by the time it is posted.
-    if let Err(e) = m.set_file_from_bytes(ctx, &name, note.body.as_bytes(), None) {
+    if let Err(e) = m.set_file_from_bytes(ctx, &name, note.body.as_bytes()) {
         eprintln!("vilago: could not attach {key}'s note: {e:#}");
         return;
     }
@@ -353,7 +353,12 @@ pub(crate) fn transcript_of(
     spoken: &[vilago_core::Utterance],
 ) -> Vec<vilago_core::history::Entry> {
     use vilago_core::history::Entry;
-    if spoken.is_empty() {
+    if !spoken.iter().any(|u| {
+        matches!(
+            u,
+            vilago_core::Utterance::Agent(_) | vilago_core::Utterance::Caller(_)
+        )
+    }) {
         // Nothing was said, so there is nothing to remember. A framing line on
         // its own would be a record of a conversation that did not happen.
         return Vec::new();
@@ -368,7 +373,7 @@ pub(crate) fn transcript_of(
                 out.push(Entry::user(format!("{caller_name}: {t}")))
             }
             // The transport's parting words are not part of the conversation.
-            vilago_core::Utterance::Ended(_) => {}
+            vilago_core::Utterance::Ended(_) | vilago_core::Utterance::Usage(_) => {}
         }
     }
     out
@@ -1261,16 +1266,7 @@ pub(crate) fn ice_from_dc(json: &str) -> Vec<vilago_core::IceServer> {
     out
 }
 
-/// Where the record of "this person has been told where the audio goes" lives.
-///
-/// One file per instance, listing people rather than calls. ADR 0007 §8 says
-/// the agent says it **on the first call with any person** -- not on every
-/// call, which would be a recording warning nobody listens to by the third
-/// time, and not once ever, which would leave the second person on the account
-/// never told.
-///
-/// Keyed by fingerprint where there is one, for the reason `learn_keys` gives:
-/// The voice vendor for a call: `(base_url, api_key, model)`, or why not.
+/// The voice vendor for a call, or why it cannot be used.
 ///
 /// **Not the agent's chat provider.** The first version asked whether the
 /// agent's own provider was OpenAI's and refused otherwise, which made calls
@@ -1288,26 +1284,65 @@ pub(crate) fn can_take_a_call(
     cfg: &config::Config,
     home: &Path,
     person: &vilago_core::HumanId,
-) -> std::result::Result<(String, String, String), String> {
+) -> std::result::Result<Vendor, String> {
     // `{:#}` for the whole chain: the useful sentence is usually the innermost
     // one, and this is said out loud to whoever rang.
-    let own = crate::providers::realtime_from_chat(home, person);
-    if let Ok(Some(vendor)) = own {
-        return Ok(vendor);
-    }
-    if cfg.realtime.is_some() {
-        return cfg.realtime_vendor(home).map_err(|e| format!("{e:#}"));
-    }
-    match own {
-        Ok(Some(vendor)) => Ok(vendor),
-        Ok(None) => Err(
+    use vilago_core::calls::CallBackend;
+    // An unreadable chat key may fall back to the install, as before.
+    // A misspelled backend must never choose another protocol that way.
+    let own = match crate::providers::realtime_from_chat(home, person) {
+        Ok(Some((added, kind))) => {
+            let backend = added.call_backend().map_err(|e| format!("{e:#}"))?;
+            crate::providers::media_key(home, person, kind)
+                .map(|key| Some((added.base_url, key, added.model, backend)))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    match (own, &cfg.realtime) {
+        (Ok(Some(vendor)), _) => Ok(vendor),
+        (_, Some(realtime)) => {
+            let (url, key, model) = cfg.realtime_vendor(home).map_err(|e| format!("{e:#}"))?;
+            let backend = CallBackend::select(realtime.backend, &model);
+            Ok((url, key.into(), model, backend))
+        }
+        (Ok(None), None) => Err(
             "there is no [realtime] section in config.toml, and no OpenAI key has been added \
              from chat for calls, so nothing can answer a call. Ask your agent for OpenAI's \
              card, and paste a key into it"
                 .to_string(),
         ),
-        Err(e) => Err(format!("{e:#}")),
+        (Err(e), None) => Err(format!("{e:#}")),
     }
+}
+
+/// Address, key, model and resolved protocol for either direction of call.
+pub(crate) type Vendor = (
+    String,
+    vilago_core::openai_key::Key,
+    String,
+    vilago_core::calls::CallBackend,
+);
+
+/// Both directions use the same delegation model, even if the caller
+/// supplied the key. Selecting it never changes the voice or the endpoint.
+pub(crate) fn call_vendor(
+    cfg: &config::Config,
+    home: &Path,
+    person: &vilago_core::HumanId,
+) -> std::result::Result<vilago_calls::Realtime, String> {
+    let (url, key, model, backend) = can_take_a_call(cfg, home, person)?;
+    let backend_model = cfg
+        .realtime
+        .as_ref()
+        .and_then(|r| r.backend_model.as_deref());
+    Ok(vilago_calls::Realtime::with_backend_model(
+        url,
+        key,
+        model,
+        backend,
+        backend_model,
+    ))
 }
 
 /// Why this agent will not take the call, or `None` if it will.
@@ -1414,11 +1449,13 @@ pub(crate) async fn prepare_call(
         })
         .map(|d| d.summary())
         .unwrap_or_default();
-    let instructions = if standing.is_empty() {
-        system_prompt(&who)
-    } else {
-        format!("{}\n\nWhere things stand:\n{standing}", system_prompt(&who))
-    };
+    let mut instructions = system_prompt(&who);
+    let digest = (!standing.is_empty()).then(|| {
+        let start = instructions.len();
+        instructions.push_str("\n\nWhere things stand:\n");
+        instructions.push_str(&standing);
+        start..instructions.len()
+    });
     let instructions =
         format!("{instructions}\n\n{MAIL_ON_A_CALL_RULES}\n\n{MAIL_IS_NOT_THE_CALLER}");
     // Fresher calendar for this call's questions (#853), started now and
@@ -1496,6 +1533,7 @@ pub(crate) async fn prepare_call(
         // which must answer as the same agent or it is a stranger on the
         // line giving a second opinion.
         instructions: instructions.clone(),
+        digest,
         seed,
         opening: Some(opening),
         outgoing,
@@ -1517,7 +1555,7 @@ pub(crate) async fn prepare_call(
     )));
     // **The call's turn**, by which its tools' reads of others' words are
     // marked (`held::read_untrusted`), for the rows after it (j2 on #1895).
-    let call_turn = vilago_core::TurnId::generated("call");
+    let call_turn = vilago_core::TurnId::call();
     let (toolctx, observe) = tool_wiring(Wiring {
         routed: true,
         follows: &[],
@@ -1690,9 +1728,17 @@ pub(crate) async fn take_or_decline_call(
     msg_id: MsgId,
     chat_id: ChatId,
     place_call_info: &str,
+    has_video: bool,
     live: &LiveCalls,
 ) -> Result<()> {
+    let arrived = tokio::time::Instant::now();
     let key = inst.key();
+    // **Nothing from an agent being removed** (#2214): not even a decline.
+    // The call rings out.
+    if crate::paused::is_being_removed(home, &key) {
+        println!("vilago: {key} is being removed: its call is not answered or declined");
+        return Ok(());
+    }
     let msg = Message::load_from_db(ctx, msg_id).await?;
     let chat = crate::dc::chat(ctx, chat_id).await?;
 
@@ -1752,7 +1798,7 @@ pub(crate) async fn take_or_decline_call(
     // harness restarted, and nothing would say so.
     let cfg = crate::providers::load_config(home);
     let vendor = match &cfg {
-        Ok(c) => can_take_a_call(c, home, &key.human),
+        Ok(c) => call_vendor(c, home, &key.human),
         // A config that will not parse is not a reason to leave a phone
         // ringing. Declined with the reason, which names the file.
         Err(e) => Err(format!("its configuration could not be read: {e:#}")),
@@ -1761,6 +1807,10 @@ pub(crate) async fn take_or_decline_call(
     // grant.
     let cannot = if st.registry.is_envoy(&key) {
         Some("it is an envoy, and an envoy takes no calls".to_string())
+    } else if crate::paused::is_paused_in(home, &st.registry, &key) {
+        // **Not while its person has paused it** (#2214): declined, with the
+        // reason, as any call that can't be taken is.
+        Some("it is paused".to_string())
     } else {
         vendor.as_ref().err().cloned()
     };
@@ -1772,7 +1822,7 @@ pub(crate) async fn take_or_decline_call(
         // a call is a session and not a turn.
         // Established just above: `why_not_now` returned `None` only because
         // this resolved.
-        let Ok((vendor_url, vendor_key, vendor_model)) = vendor else {
+        let Ok(vendor) = vendor else {
             return Ok(());
         };
         let conv_name = chat.get_name().to_string();
@@ -1788,6 +1838,7 @@ pub(crate) async fn take_or_decline_call(
         // The caller hanging up arrives on the event loop as `CallEnded`, not
         // here, so the way to hear about it is a channel the loop can fire.
         let (hung, hangup) = tokio::sync::oneshot::channel();
+        let pause = crate::call_video::pause(home);
         live.lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((ctx.get_id(), msg_id.to_u32()), hung);
@@ -1819,7 +1870,14 @@ pub(crate) async fn take_or_decline_call(
                     .await;
                     let mut ringing = prepared.ringing;
                     ringing.offer = offer;
+                    let vendor = match &cfg {
+                        Ok(cfg) => {
+                            crate::call_video::for_call(&home2, cfg, &st2, &key2, vendor, has_video)
+                        }
+                        Err(_) => vendor,
+                    };
                     hold_the_call(
+                        pause,
                         &home2,
                         &key2,
                         &conv2,
@@ -1828,12 +1886,13 @@ pub(crate) async fn take_or_decline_call(
                         &ctx2,
                         msg_id,
                         chat_id,
-                        (vendor_url, vendor_key, vendor_model),
+                        vendor,
                         ringing,
                         prepared.surface,
                         &sender2,
                         sender_key2.as_deref(),
                         &prepared.caller_name,
+                        arrived,
                         hangup,
                         prepared.jots,
                         prepared.turn,
@@ -2217,8 +2276,7 @@ async fn ring(
         .cloned()
         .context("I am not an agent here any more")?;
     let cfg = crate::providers::load_config(home).context("my configuration could not be read")?;
-    let (vendor_url, vendor_key, vendor_model) =
-        can_take_a_call(&cfg, home, &key.human).map_err(|e| anyhow::anyhow!(e))?;
+    let vendor = call_vendor(&cfg, home, &key.human).map_err(|e| anyhow::anyhow!(e))?;
     let (ctx, chat_id, conv) =
         crate::reviews::reach_room(accounts, st, &r.conv, &key.agent).await?;
     anyhow::ensure!(conv == r.conv, "our one-to-one is not on my account");
@@ -2234,6 +2292,8 @@ async fn ring(
     let sender_key = contact.fingerprint().map(|f| f.hex());
     let timeline = Timeline::open(home, &conv)?;
     let conv_name = crate::dc::chat(&ctx, chat_id).await?.get_name().to_string();
+    // Pause before preparation and move the same guard into the call task.
+    let pause = crate::call_video::pause(home);
     let prepared = prepare_call(
         home,
         st,
@@ -2251,8 +2311,8 @@ async fn ring(
         },
     )
     .await;
-    let vendor = vilago_calls::Realtime::new(vendor_url, vendor_key, vendor_model);
     let model = vendor.name().to_string();
+    let vendor = crate::call_video::for_call(home, &cfg, st, key, vendor, false);
     let dialled = vendor
         .dial(prepared.ringing, prepared.surface)
         .await
@@ -2275,6 +2335,7 @@ async fn ring(
             },
         );
     let call = PlacedCall {
+        pause,
         home: home.to_path_buf(),
         accts: accounts.clone(),
         st: st.clone(),
@@ -2310,6 +2371,7 @@ async fn ring(
 
 /// A placed call, handed to the task that waits for it to be answered.
 struct PlacedCall {
+    pause: crate::call_video::Pause,
     home: PathBuf,
     accts: AccountMap,
     st: State,
@@ -2336,6 +2398,7 @@ struct PlacedCall {
 /// them as a message, and the record says which.
 async fn hold_a_placed_call(c: PlacedCall) {
     let PlacedCall {
+        pause: _pause,
         home,
         accts,
         st,
@@ -2472,6 +2535,69 @@ async fn hold_a_placed_call(c: PlacedCall) {
     }
 }
 
+// Delta Chat Android and ArcaneChat start ringback on a 1,500 ms timer.
+// An earlier answer can stop the tone before it starts (#2265). Keep the
+// margin for older clients even after the timer is fixed upstream.
+const MIN_INCOMING_RING: std::time::Duration = std::time::Duration::from_millis(2_000);
+
+enum IncomingAnswer {
+    Accepted(vilago_core::Taken, std::time::Duration),
+    HungUp(&'static str),
+}
+
+impl IncomingAnswer {
+    // Match the answer to its call (#1322) without logging the caller's address.
+    fn log_line(&self, key: &InstanceKey, id: u32, model: &str) -> String {
+        match self {
+            Self::Accepted(_, held) => format!(
+                "vilago: {key} accepting call {id} on {model}, answer held {} ms",
+                held.as_millis()
+            ),
+            Self::HungUp(phase) => {
+                format!("vilago: {key}'s caller hung up during {phase}, call {id} unanswered")
+            }
+        }
+    }
+}
+
+/// Return the live session and just the time its answer was held, or an early hang-up.
+async fn answer_incoming(
+    arrived: tokio::time::Instant,
+    take: vilago_core::Taking<'_>,
+    hangup: &mut tokio::sync::oneshot::Receiver<()>,
+    accept: impl std::ops::AsyncFnOnce(String) -> Result<()>,
+    end: impl std::future::Future<Output = Result<()>>,
+) -> Result<IncomingAnswer> {
+    // Setup can outlast the ring deadline. Only a ready session can be waiting.
+    let mut phase = "setup";
+    let ready = async {
+        let taken = take.await.context("answering the call")?;
+        let start = tokio::time::Instant::now();
+        let deadline = arrived + MIN_INCOMING_RING;
+        if start < deadline {
+            phase = "the answer wait";
+            tokio::time::sleep_until(deadline).await;
+        }
+        anyhow::Ok((taken, start.elapsed()))
+    };
+
+    // A hang-up wins even if the timer is ready on the same poll. Dropping
+    // the losing future cancels setup (#1528) or closes both connected legs
+    // before we tell core to end the call.
+    let (taken, held) = tokio::select! {
+        biased;
+        _ = hangup => {
+            let _ = end.await;
+            return Ok(IncomingAnswer::HungUp(phase));
+        }
+        result = ready => result?,
+    };
+    accept(taken.answer.clone())
+        .await
+        .context("accept_incoming_call")?;
+    Ok(IncomingAnswer::Accepted(taken, held))
+}
+
 /// **Tell the room a turn broke**, once per run of failures.
 ///
 /// Recording it is not telling anyone: from the room's side a broken agent and
@@ -2504,6 +2630,7 @@ async fn hold_a_placed_call(c: PlacedCall) {
 /// leave a voice session running, talking to nobody, billed by the minute.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hold_the_call(
+    _pause: crate::call_video::Pause,
     home: &Path,
     key: &vilago_core::InstanceKey,
     conv: &ConvId,
@@ -2516,8 +2643,7 @@ pub(crate) async fn hold_the_call(
     msg_id: MsgId,
     // Where the note is posted when the call ends.
     chat_id: ChatId,
-    // base_url, api_key, model for the voice vendor.
-    vendor_cfg: (String, String, String),
+    vendor: vilago_calls::Realtime,
     ringing: vilago_core::Ringing,
     tools: std::sync::Arc<dyn vilago_core::ToolSurface>,
     // True when this call's greeting carries ADR 0007 §8's vendor line. The
@@ -2530,6 +2656,7 @@ pub(crate) async fn hold_the_call(
     // introduced them, their address otherwise. Resolved by the harness, which
     // is the only side that knows who people are.
     caller_name: &str,
+    arrived: tokio::time::Instant,
     hangup: tokio::sync::oneshot::Receiver<()>,
     // What `jot` keeps on this call (#1882).
     jots: std::sync::Arc<vilago_tools::CallJots>,
@@ -2538,32 +2665,21 @@ pub(crate) async fn hold_the_call(
 ) -> Result<()> {
     use vilago_core::Calls as _;
 
-    let (vendor_url, vendor_key, vendor_model) = vendor_cfg;
-    let vendor = vilago_calls::Realtime::new(vendor_url, vendor_key, vendor_model);
     let model = vendor.name().to_string();
 
-    // **A hang-up while the vendor is still answering ends it** (#1528 C5):
-    // nothing listened for one until the vendor had answered, and a vendor
-    // that stalled kept the call waiting on it.
     let mut hangup = hangup;
-    let taken = tokio::select! {
-        t = vendor.take(ringing, tools) => t.context("answering the call")?,
-        _ = &mut hangup => {
-            println!(
-                "vilago: {key}'s caller hung up before the voice session was ready, so call \
-                 {msg_id} isn't answered"
-            );
-            let _ = ctx.end_call(msg_id).await;
-            return Ok(());
-        }
+    let answer = answer_incoming(
+        arrived,
+        vendor.take(ringing, tools),
+        &mut hangup,
+        |answer| ctx.accept_incoming_call(msg_id, answer),
+        ctx.end_call(msg_id),
+    )
+    .await?;
+    println!("{}", answer.log_line(key, msg_id.to_u32(), &model));
+    let IncomingAnswer::Accepted(taken, _) = answer else {
+        return Ok(());
     };
-
-    ctx.accept_incoming_call(msg_id, taken.answer.clone())
-        .await
-        .context("accept_incoming_call")?;
-    // **The accept, with the call it answers** (#1322), so a call that rang
-    // on and on at the caller's end can be matched to it in the log.
-    println!("vilago: {key} answered a call from {sender} on {model}, accepting call {msg_id}");
     // A ceiling, because a session nobody is on still costs money. Generous
     // rather than tight: a real call ran 110s and a person mid-problem will go
     // longer.
@@ -2813,6 +2929,22 @@ pub(crate) fn answer_what_was_jotted(
     }
 }
 
+/// One append per call, shared by the whole install. Never serialize
+/// anything from the conversation or the vendor event itself (#905).
+fn append_call_usage(home: &Path, usage: &vilago_core::calls::CallUsage) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut line = serde_json::to_vec(usage)?;
+    line.push(b'\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join("calls-usage.jsonl"))?
+        .write_all(&line)
+}
+
 /// Stay on a connected call until it ends, then keep what was said and
 /// derive its note: the record ADR 0007 §4 and ADR 0008 ask of every call.
 pub(crate) async fn on_the_line(l: OnTheLine<'_>) -> Result<()> {
@@ -2839,6 +2971,11 @@ pub(crate) async fn on_the_line(l: OnTheLine<'_>) -> Result<()> {
         notice_after,
     } = l;
 
+    let model = if taken.voice_fallback {
+        "gpt-realtime-2.1"
+    } else {
+        model
+    };
     // **Which model answered, in the record.** ADR 0007 §3: persona survives a
     // model swap and capability does not, so "why was it worse on the phone"
     // needs an answer that is not a guess.
@@ -2883,109 +3020,115 @@ pub(crate) async fn on_the_line(l: OnTheLine<'_>) -> Result<()> {
     let mut caller_lines: Vec<(u64, String)> = Vec::new();
     // **How it ended, for the note** (#1882 §2), as the room's log says it.
     // Set on every way out of the loop below.
-    let ended: Option<String>;
+    let mut ended: Option<String> = None;
+    let mut usage = None;
     loop {
-        tokio::select! {
-            u = taken.said.recv() => match u {
-                // **Nothing said into a phone leg that isn't up is kept**
-                // (#1322): nobody heard it.
-                Some(Utterance::Agent(_)) if taken.heard.borrow().is_none() => {
-                    println!("  {key} spoke into a phone leg that isn't up, so it isn't kept");
+        let u = if ended.is_some() {
+            // Finalization has finished. Keep any last transcript lines
+            // without waiting on the channel or replacing the original cause.
+            let Ok(u) = taken.said.try_recv() else { break };
+            u
+        } else {
+            tokio::select! {
+                u = taken.said.recv() => u.unwrap_or_else(|| {
+                    Utterance::Ended("the voice service closed its side".into())
+                }),
+                _ = &mut hangup => Utterance::Ended("the caller hung up".into()),
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(started + ceiling)) => {
+                    println!("  {key}: call hit the {}-minute ceiling", ceiling.as_secs() / 60);
+                    Utterance::Ended("the call reached its time limit".into())
                 }
-                Some(Utterance::Agent(t)) => {
-                    // **Never the words** (#905): who and how long, traced.
-                    vilago_calls::call_trace!("{}", vilago_calls::spoke_line(&key.to_string(), &t));
-                    // **Recorded when the words were said, not when the call
-                    // connected.** ADR 0007 §8 is once per person and never
-                    // repeated, so a write here is permanent: marking somebody
-                    // told because `accept_incoming_call` returned would leave
-                    // them never told if they hung up inside the first second,
-                    // or if the session failed after it was answered.
-                    //
-                    // **Both halves, and no "recorded".** `greeting` is an
-                    // INSTRUCTION to a model, which may paraphrase it away, so
-                    // the utterance is checked before anybody is written down
-                    // as told. Two traps in that check:
-                    //
-                    // Matching on "recorded" would accept the very claim this
-                    // wording exists to remove -- the greeting says "no audio
-                    // is kept" and contains no "recorded" at all, so the only
-                    // way that word arrives is a paraphrase, and the likeliest
-                    // one carrying it is "nothing is recorded". The harness
-                    // would read the false sentence as proof the disclosure was
-                    // given, and §8 never says it again.
-                    //
-                    // Matching on "vendor" alone would accept a line with no
-                    // contrast, which `greeting`'s own tests say is not a
-                    // disclosure: without "unlike a normal Delta Chat call" a
-                    // caller learns nothing they would not assume of any voice
-                    // assistant.
-                    //
-                    // **And it keeps looking.** Clearing the flag here rather
-                    // than on a match would spend the check on a filler first
-                    // line -- "One moment." -- and that person would then hear
-                    // the disclosure on every call for ever.
-                    said_on_the_call(
-                        &timeline,
-                        Actor::Agent {
-                            instance: key.clone(),
-                        },
-                        &t,
-                    );
-                    spoken.push(Utterance::Agent(t));
-                }
-                Some(Utterance::Caller(t)) => {
-                    heard += 1;
-                    vilago_calls::call_trace!("{}", vilago_calls::spoke_line("caller", &t));
-                    said_on_the_call(
-                        &timeline,
-                        Actor::Person {
-                            address: sender.to_string(),
-                            key: sender_key.map(String::from),
-                        },
-                        &t,
-                    );
-                    caller_lines.push((vilago_core::now(), t.clone()));
-                    spoken.push(Utterance::Caller(t));
-                }
-                Some(Utterance::Ended(why)) => {
-                    println!("  call ended: {why}");
-                    // **How a call ended is part of its record.** ADR 0008 §5
-                    // derives a note from a partial transcript on purpose,
-                    // because the calls that end badly are the ones worth a
-                    // record -- and "the agent said goodbye" and "the line
-                    // dropped" produce identical transcripts. Without this the
-                    // note cannot tell them apart and neither can a person
-                    // reading the log a week later.
-                    record_the_ending(&timeline, key, sender, &why);
-                    ended = Some(why);
-                    break;
-                }
-                // The vendor's side closed.
-                None => {
-                    record_the_ending(&timeline, key, sender, "the voice service closed its side");
-                ended = Some("the voice service closed its side".into());
-                    break;
-                }
-            },
-            _ = &mut hangup => {
-                println!("  {key}: the caller hung up");
-                record_the_ending(&timeline, key, sender, "the caller hung up");
-                ended = Some("the caller hung up".into());
-                break;
             }
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(started + ceiling)) => {
-                println!("  {key}: call hit the {}-minute ceiling", ceiling.as_secs() / 60);
-                record_the_ending(&timeline, key, sender, "the call reached its time limit");
-                ended = Some("the call reached its time limit".into());
-                break;
+        };
+        match u {
+            // **Nothing said into a phone leg that isn't up is kept**
+            // (#1322): nobody heard it.
+            Utterance::Agent(_) if taken.heard.borrow().is_none() => {
+                println!("  {key} spoke into a phone leg that isn't up, so it isn't kept");
+            }
+            Utterance::Agent(t) => {
+                // **Never the words** (#905): who and how long, traced.
+                vilago_calls::call_trace!("{}", vilago_calls::spoke_line(&key.to_string(), &t));
+                // **Recorded when the words were said, not when the call
+                // connected.** ADR 0007 §8 is once per person and never
+                // repeated, so a write here is permanent: marking somebody
+                // told because `accept_incoming_call` returned would leave
+                // them never told if they hung up inside the first second,
+                // or if the session failed after it was answered.
+                //
+                // **Both halves, and no "recorded".** `greeting` is an
+                // INSTRUCTION to a model, which may paraphrase it away, so
+                // the utterance is checked before anybody is written down
+                // as told. Two traps in that check:
+                //
+                // Matching on "recorded" would accept the very claim this
+                // wording exists to remove -- the greeting says "no audio
+                // is kept" and contains no "recorded" at all, so the only
+                // way that word arrives is a paraphrase, and the likeliest
+                // one carrying it is "nothing is recorded". The harness
+                // would read the false sentence as proof the disclosure was
+                // given, and §8 never says it again.
+                //
+                // Matching on "vendor" alone would accept a line with no
+                // contrast, which `greeting`'s own tests say is not a
+                // disclosure: without "unlike a normal Delta Chat call" a
+                // caller learns nothing they would not assume of any voice
+                // assistant.
+                //
+                // **And it keeps looking.** Clearing the flag here rather
+                // than on a match would spend the check on a filler first
+                // line -- "One moment." -- and that person would then hear
+                // the disclosure on every call for ever.
+                said_on_the_call(
+                    &timeline,
+                    Actor::Agent {
+                        instance: key.clone(),
+                    },
+                    &t,
+                );
+                spoken.push(Utterance::Agent(t));
+            }
+            Utterance::Caller(t) => {
+                heard += 1;
+                vilago_calls::call_trace!("{}", vilago_calls::spoke_line("caller", &t));
+                said_on_the_call(
+                    &timeline,
+                    Actor::Person {
+                        address: sender.to_string(),
+                        key: sender_key.map(String::from),
+                    },
+                    &t,
+                );
+                caller_lines.push((vilago_core::now(), t.clone()));
+                spoken.push(Utterance::Caller(t));
+            }
+            Utterance::Usage(totals) => usage = Some(totals),
+            Utterance::Ended(_) if ended.is_some() => continue,
+            Utterance::Ended(why) => {
+                println!("  call ended: {why}");
+                ended = Some(why);
+                let Some(finish) = taken.hold.finish() else {
+                    break;
+                };
+                finish.await;
             }
         }
+    }
+    // **How a call ended is part of its record.** ADR 0008 §5
+    // derives a note from a partial transcript on purpose,
+    // because the calls that end badly are the ones worth a
+    // record -- and "the agent said goodbye" and "the line
+    // dropped" produce identical transcripts. Without this the
+    // note cannot tell them apart and neither can a person
+    // reading the log a week later.
+    if let Some(why) = &ended {
+        record_the_ending(&timeline, key, sender, why);
     }
 
     // **Whether the caller ever heard the agent** (#1322): read before the
     // legs go.
     let was_heard = taken.heard.borrow().is_some();
+    let voice_fallback = taken.voice_fallback;
     // **Whether the call read what others wrote** (j2 on #1895): mail, the
     // calendar or Bluesky answered one of its tools.
     let read_others = crate::held::has_read_untrusted(&turn);
@@ -2993,6 +3136,20 @@ pub(crate) async fn on_the_line(l: OnTheLine<'_>) -> Result<()> {
     // call: there is no hang-up to forget.
     drop(taken);
     let _ = ctx.end_call(msg_id).await;
+    if was_heard && voice_fallback {
+        let notice = "OpenAI didn't allow GPT-Live for this call, so it ran on the older model with voice only.";
+        if crate::dc::send_text(ctx, chat_id, notice.into())
+            .await
+            .is_err()
+        {
+            eprintln!("vilago: could not send the voice-only call notice");
+        }
+    }
+    if let Some(usage) = usage {
+        if let Err(e) = append_call_usage(home, &usage) {
+            eprintln!("vilago: could not append call usage ({:?})", e.kind());
+        }
+    }
 
     // **Into the agent's own history, where a chat turn will read it.**
     // ADR 0007 §4: without this the agent contradicts in chat, confidently,
@@ -4118,6 +4275,8 @@ mod a_transcript {
     #[test]
     fn a_silent_call_leaves_no_transcript() {
         assert!(crate::calls::transcript_of("Yuki", "j1", &[]).is_empty());
+        let usage = vilago_core::Utterance::Usage(Default::default());
+        assert!(crate::calls::transcript_of("Yuki", "j1", &[usage]).is_empty());
     }
 
     /// A partial transcript is still written. ADR 0008 §5 derives from one on
@@ -4321,7 +4480,7 @@ mod a_transcript {
             kind: EventKind::Delivery {
                 to: "yuki@x".into(),
                 rung: Rung::Read,
-                summary: "answered a call on gpt-realtime-2.1".into(),
+                summary: "answered a call on gpt-live-1.2".into(),
             },
         };
         assert!(crate::calls::transcript_with_times(
@@ -4943,7 +5102,9 @@ mod a_placed_call_hung_up_early {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let _ = hang.send(());
         });
+        let home = i.home.clone();
         let call = PlacedCall {
+            pause: crate::call_video::pause(&i.home),
             home: i.home.clone(),
             accts: i.accounts.clone(),
             st: i.st.clone(),
@@ -4955,7 +5116,10 @@ mod a_placed_call_hung_up_early {
             msg: MsgId::new(9999),
             model: "m".into(),
             // A vendor that never answers our offer.
-            finish: Box::new(|_| Box::pin(std::future::pending())),
+            finish: Box::new(move |_| {
+                assert!(crate::call_video::paused(&home));
+                Box::pin(std::future::pending())
+            }),
             answer,
             hangup,
             sender: address("yuki"),
@@ -4968,11 +5132,13 @@ mod a_placed_call_hung_up_early {
                 brief: "It went out at three.".into(),
                 in_person: false,
                 written: false,
+                row: None,
             },
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), hold_a_placed_call(call))
             .await
             .expect("the call waited on the vendor after Yuki hung up");
+        assert!(!crate::call_video::paused(&i.home));
         let recorded = Timeline::open(&i.home, &conv)
             .unwrap()
             .read_all()
@@ -5188,7 +5354,34 @@ mod every_ending_is_recorded {
     struct NoLegs;
     impl vilago_core::Hold for NoLegs {}
 
+    struct FinalLines(tokio::sync::mpsc::UnboundedSender<Utterance>);
+
+    impl vilago_core::Hold for FinalLines {
+        fn finish(&self) -> Option<vilago_core::calls::Finishing<'_>> {
+            Some(Box::pin(async {
+                self.0.send(Utterance::Caller("last line".into())).unwrap();
+                self.0
+                    .send(Utterance::Usage(vilago_core::calls::CallUsage {
+                        model: Some(vilago_core::calls::CallModel::Live),
+                        backend_model: Some(vilago_core::calls::CallModel::Luna),
+                        voice_seconds: Some(8.25),
+                        video_seconds: 2.5,
+                        input_tokens: 37,
+                        cached_tokens: 11,
+                        output_tokens: 6,
+                        responses: 1,
+                        ..Default::default()
+                    }))
+                    .unwrap();
+                self.0
+                    .send(Utterance::Ended("close_requested".into()))
+                    .unwrap();
+            }))
+        }
+    }
+
     enum Ends {
+        Final,
         Said,
         Vendor,
         Hangup,
@@ -5210,6 +5403,11 @@ mod every_ending_is_recorded {
         let mut ceiling = std::time::Duration::from_secs(60);
         // Each kept until the call is over, unless it is how the call ends.
         let (mut tx, mut hang) = (Some(tx), Some(hang));
+        let hold: Box<dyn vilago_core::Hold> = if matches!(how, Ends::Final) {
+            Box::new(FinalLines(tx.as_ref().unwrap().clone()))
+        } else {
+            Box::new(NoLegs)
+        };
         match how {
             Ends::Said => tx
                 .as_ref()
@@ -5217,7 +5415,7 @@ mod every_ending_is_recorded {
                 .send(Utterance::Ended("the agent said goodbye".into()))
                 .unwrap(),
             Ends::Vendor => drop(tx.take()),
-            Ends::Hangup => hang.take().unwrap().send(()).unwrap(),
+            Ends::Final | Ends::Hangup => hang.take().unwrap().send(()).unwrap(),
             Ends::Ceiling => ceiling = std::time::Duration::from_millis(200),
         }
         let (_up, heard) = tokio::sync::watch::channel(None);
@@ -5234,9 +5432,10 @@ mod every_ending_is_recorded {
                 chat_id: chat,
                 model: "a test",
                 taken: vilago_core::Taken {
+                    voice_fallback: false,
                     answer: String::new(),
                     said: rx,
-                    hold: Box::new(NoLegs),
+                    hold,
                     heard,
                 },
                 sender: &address("yuki"),
@@ -5254,6 +5453,19 @@ mod every_ending_is_recorded {
         .expect("the call ended")
         .expect("the call held");
         drop((tx, hang));
+        if matches!(how, Ends::Final) {
+            let file = std::fs::read_to_string(i.home.join("calls-usage.jsonl")).unwrap();
+            assert!(file.ends_with('\n'));
+            assert_eq!(file.lines().count(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&file).unwrap(),
+                serde_json::json!({
+                    "model":"gpt-live-1.2", "backend_model":"gpt-6-luna",
+                    "voice_seconds":8.25,"video_seconds":2.5, "unconfirmed":false,
+                    "responses":1,"input_tokens":37,"output_tokens":6,"cached_tokens":11,"incomplete":false
+                })
+            );
+        }
         let what = format!("the call with {} ended", address("yuki"));
         Timeline::open(&i.home, &conv)
             .unwrap()
@@ -5261,10 +5473,23 @@ mod every_ending_is_recorded {
             .unwrap()
             .into_iter()
             .filter_map(|e| match e.kind {
+                EventKind::Said { parts, .. }
+                    if parts == vec![vilago_core::Part::text("last line")] =>
+                {
+                    Some("last line".to_string())
+                }
                 EventKind::Decision { what: w, reason } if w == what => Some(reason),
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_hangup_keeps_the_last_line_before_the_original_reason() {
+        assert_eq!(
+            ended("ends-final", Ends::Final).await,
+            ["last line", "the caller hung up"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5318,7 +5543,35 @@ mod a_call_never_heard {
         said: &[&str],
         notice_after: std::time::Duration,
     ) {
-        a_call_jotting(i, heard, said, notice_after, Default::default()).await
+        a_call_jotting(i, heard, said, notice_after, Default::default(), false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connected_voice_fallback_posts_one_line() {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let i = Install::new("voice-notice", &[("test", &["j1"])]).await;
+            a_call_jotting(
+                &i,
+                Some(std::time::Instant::now()),
+                &[],
+                std::time::Duration::ZERO,
+                Default::default(),
+                true,
+            )
+            .await;
+            i.deliver().await;
+            let texts = i.texts("test", i.one_to_one("test", "j1").await).await;
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|t| t.contains("GPT-Live") && t.contains("voice only"))
+                    .count(),
+                1,
+                "{texts:?}"
+            );
+        })
+        .await
+        .expect("local call test finished");
     }
 
     /// [`a_call`], with what `jot` kept on it.
@@ -5328,6 +5581,7 @@ mod a_call_never_heard {
         said: &[&str],
         notice_after: std::time::Duration,
         jots: std::sync::Arc<vilago_tools::CallJots>,
+        voice_fallback: bool,
     ) {
         let (inst, ctx) = i.agent("j1");
         let key = inst.key();
@@ -5355,6 +5609,7 @@ mod a_call_never_heard {
             chat_id: chat,
             model: "a test",
             taken: vilago_core::Taken {
+                voice_fallback,
                 answer: String::new(),
                 said: rx,
                 hold: Box::new(NoLegs),
@@ -5393,6 +5648,7 @@ mod a_call_never_heard {
                 &["Hi Yuki, j1 here."],
                 std::time::Duration::from_secs(60),
                 jots,
+                false,
             )
             .await;
             let r = super::jotted_answers::row(&i.home, &id);
@@ -5480,6 +5736,156 @@ mod a_call_never_heard {
     }
 }
 
+#[cfg(test)]
+mod incoming_ringback {
+    use super::{answer_incoming, IncomingAnswer, InstanceKey};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::{advance, timeout, Instant};
+
+    struct Session(Arc<AtomicBool>);
+    impl vilago_core::Hold for Session {}
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn take(setup_ms: u64, open: Arc<AtomicBool>) -> vilago_core::Taking<'static> {
+        Box::pin(async move {
+            advance(Duration::from_millis(setup_ms)).await;
+            open.store(true, Ordering::SeqCst);
+            Ok(vilago_core::Taken {
+                voice_fallback: false,
+                answer: String::new(),
+                said: tokio::sync::mpsc::unbounded_channel().1,
+                heard: tokio::sync::watch::channel(None).1,
+                hold: Box::new(Session(open)),
+            })
+        })
+    }
+
+    fn line(answer: &IncomingAnswer) -> String {
+        answer.log_line(&InstanceKey::new("h1", "j2"), 42, "test-model")
+    }
+
+    async fn accepted_after(setup_ms: u64) -> Duration {
+        let (_hang, mut hangup) = oneshot::channel();
+        let arrived = Instant::now();
+        let accepted = Cell::new(None);
+        let open = Arc::new(AtomicBool::new(false));
+        let call = answer_incoming(
+            arrived,
+            take(setup_ms, open.clone()),
+            &mut hangup,
+            |_| async {
+                accepted.set(Some(arrived.elapsed()));
+                Ok(())
+            },
+            async { panic!("ended instead of accepting") },
+        );
+        let answer = timeout(Duration::from_secs(6), call)
+            .await
+            .expect("answer timed out")
+            .unwrap();
+        let IncomingAnswer::Accepted(_, held) = &answer else {
+            panic!("missing session");
+        };
+        assert!(open.load(Ordering::SeqCst));
+        assert_eq!(
+            *held,
+            Duration::from_millis(2000_u64.saturating_sub(setup_ms))
+        );
+        assert_eq!(
+            line(&answer),
+            format!(
+                "vilago: h1/j2 accepting call 42 on test-model, answer held {} ms",
+                held.as_millis()
+            )
+        );
+        accepted.get().expect("missing accept")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_setup_waits_until_two_seconds_from_arrival() {
+        for ms in [320, 1999] {
+            let elapsed = accepted_after(ms).await;
+            assert_eq!(elapsed, Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_setup_accepts_immediately() {
+        for ms in [2000, 2500] {
+            assert_eq!(accepted_after(ms).await, Duration::from_millis(ms));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hangup_while_setup_is_stalled_logs_setup_even_past_the_deadline() {
+        let (hang, mut hangup) = oneshot::channel();
+        let call = answer_incoming(
+            Instant::now(),
+            Box::pin(async move {
+                advance(Duration::from_secs(3)).await;
+                hang.send(()).unwrap();
+                std::future::pending().await
+            }),
+            &mut hangup,
+            |_| async { panic!("accepted during setup") },
+            async { Ok(()) },
+        );
+        let answer = timeout(Duration::from_secs(4), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            line(&answer),
+            "vilago: h1/j2's caller hung up during setup, call 42 unanswered"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hangup_during_the_wait_closes_the_vendor_without_accepting() {
+        let (hang, mut hangup) = oneshot::channel();
+        let open = Arc::new(AtomicBool::new(false));
+        let ended = Cell::new(false);
+        let call = answer_incoming(
+            Instant::now(),
+            take(320, open.clone()),
+            &mut hangup,
+            |_| async { panic!("accepted before the caller hung up") },
+            async {
+                assert!(
+                    !open.load(Ordering::SeqCst),
+                    "vendor still open at end_call"
+                );
+                ended.set(true);
+                Ok(())
+            },
+        );
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("answered before hangup"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        assert!(open.load(Ordering::SeqCst));
+        hang.send(()).unwrap();
+        let answer = timeout(Duration::from_millis(1), call)
+            .await
+            .expect("wait kept going after hangup")
+            .unwrap();
+        assert!(ended.get(), "missing end_call");
+        assert_eq!(
+            line(&answer),
+            "vilago: h1/j2's caller hung up during the answer wait, call 42 unanswered"
+        );
+    }
+}
+
 /// **A caller who hangs up while the vendor stalls ends the call** (#1528
 /// C5): answering waited on the vendor's answer to our offer, and nothing
 /// listened for the hang-up until it came.
@@ -5516,6 +5922,7 @@ mod a_caller_gone_before_the_answer {
             offer: String::new(),
             ice: vec![],
             instructions: String::new(),
+            digest: None,
             seed: vec![],
             opening: None,
             outgoing: false,
@@ -5526,9 +5933,11 @@ mod a_caller_gone_before_the_answer {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let _ = hang.send(());
         });
-        let held = tokio::time::timeout(
+        let sender = address("yuki");
+        let mut call = Box::pin(tokio::time::timeout(
             std::time::Duration::from_secs(10),
             hold_the_call(
+                crate::call_video::pause(&i.home),
                 &i.home,
                 &key,
                 &conv,
@@ -5537,19 +5946,24 @@ mod a_caller_gone_before_the_answer {
                 &ctx,
                 MsgId::new(9999),
                 chat,
-                (stalled().await, "k".into(), "m".into()),
+                vilago_calls::Realtime::new(stalled().await, "k", "m"),
                 ringing,
                 std::sync::Arc::new(vilago_core::NoTools),
-                &address("yuki"),
+                &sender,
                 None,
                 "Yuki",
+                tokio::time::Instant::now(),
                 hangup,
                 Default::default(),
                 vilago_core::TurnId::generated("call"),
             ),
-        )
-        .await
-        .expect("the call waited on the vendor after the caller hung up");
+        ));
+        assert!(futures::poll!(&mut call).is_pending());
+        assert!(crate::call_video::paused(&i.home));
+        let held = call
+            .await
+            .expect("the call waited on the vendor after the caller hung up");
         held.expect("a hang-up isn't a failure");
+        assert!(!crate::call_video::paused(&i.home));
     }
 }

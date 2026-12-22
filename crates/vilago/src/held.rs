@@ -56,6 +56,7 @@ pub(crate) const PASTE_PURPOSE: &str = "ponto-paste";
 /// tools don't pass through the harness, and aren't seen.
 pub(crate) const UNTRUSTED: &[&str] = &[
     "read_mail",
+    "save_attachment",
     "search_mail",
     "mail_json",
     "read_calendar",
@@ -413,6 +414,8 @@ struct HeldRow {
 /// and is gone in a day ([`lasts`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Yes {
+    #[serde(default)]
+    paste_policy: u32,
     human: String,
     agent: String,
     at: u64,
@@ -503,6 +506,7 @@ fn raise_card(home: &Path, l: &LogLine) -> Result<()> {
     // **A key to paste** (#1981), as the proxy found it: its handoff is
     // made below, once the same request isn't already waiting on a card.
     let paste = held.paste.as_ref().map(|p| vilago_core::actions::PasteOf {
+        policy: vilago_proxy::PASTE_POLICY,
         name: vilago_core::text::one_line(&p.name, 100),
         places: p
             .places
@@ -633,6 +637,7 @@ pub(crate) fn not_waiting_on_a_yes(home: &Path, ids: Vec<TaskId>) -> Vec<TaskId>
 /// the chat is told.
 pub(crate) fn allow(home: &Path, request: u64, c: &ConnectionChange) -> Result<String> {
     let yes = Yes {
+        paste_policy: c.paste.as_ref().map_or(0, |p| p.policy),
         human: c.by.human.0.clone(),
         agent: c.by.agent.0.clone(),
         at: vilago_core::now(),
@@ -670,6 +675,7 @@ pub(crate) fn allow(home: &Path, request: u64, c: &ConnectionChange) -> Result<S
         .as_ref()
         .and_then(|p| p.handoff.as_ref())
         .map(|h| h.handoff.as_str());
+    current_paste(c)?;
     if c.paste.is_some() && !handoff.is_some_and(|h| bind_sealed(home, h, &yes.allowed.id)) {
         anyhow::bail!(
             "this asks you to paste a key, which only the card in your Tasks app can carry, \
@@ -692,9 +698,8 @@ pub(crate) fn allow(home: &Path, request: u64, c: &ConnectionChange) -> Result<S
     if let Some(p) = &c.paste {
         let (_, connection, _) = names(home, c);
         return Ok(format!(
-            "Allowed once: the key you pasted goes into {connection}, as {}, in the one request, \
-             when the agent sends it again. It's opened only then, used once and forgotten, and \
-             your agents never see it.{back}",
+            "Approved for one send to {connection} as {}. Vilago uses your paste once and \
+             forgets it. The service may keep it and your agents may be able to read it back.{back}",
             if p.listed && !p.names.is_empty() {
                 p.names.join(", ")
             } else {
@@ -721,6 +726,7 @@ pub(crate) fn allow(home: &Path, request: u64, c: &ConnectionChange) -> Result<S
 /// Whether a yes still stands at `now`: a day.
 fn lasts(y: &Yes, now: u64) -> bool {
     y.at + YES_FOR > now
+        && (y.allowed.paste.is_none() || y.paste_policy == vilago_proxy::PASTE_POLICY)
 }
 
 /// **A connection disconnected takes its yeses with it** (part C).
@@ -838,6 +844,16 @@ fn pasted_keys(
         .unwrap_or_else(|e| e.into_inner())
 }
 
+fn current_paste(c: &ConnectionChange) -> Result<()> {
+    if c.paste
+        .as_ref()
+        .is_some_and(|p| p.policy != vilago_proxy::PASTE_POLICY)
+    {
+        anyhow::bail!("This paste card has expired. Decline it and ask your agent for a new one.")
+    }
+    Ok(())
+}
+
 /// **The card's sealed key, kept for the yes it comes with** (#1981),
 /// before that yes is recorded: sealed as it came, never opened here. Only
 /// for a card whose request asks for a paste, sealed to that card's own
@@ -847,6 +863,7 @@ pub(crate) fn keep_sealed(
     c: &ConnectionChange,
     sub: crate::handoff::Submission,
 ) -> Result<()> {
+    current_paste(c)?;
     let Some(h) = c.paste.as_ref().and_then(|p| p.handoff.as_ref()) else {
         anyhow::bail!("this request doesn't ask for a key to paste");
     };
@@ -1679,6 +1696,7 @@ mod tests {
     fn a_yes_older_than_a_day_isnt_granted() {
         let home = vilago_core::test_support::scratch("held-old");
         let old = Yes {
+            paste_policy: 0,
             human: "yuki".into(),
             agent: "j1".into(),
             at: vilago_core::now() - YES_FOR - 1,
@@ -1937,6 +1955,7 @@ mod tests {
             d.contains("can't tell whether") && d.contains("read it back"),
             "{d}"
         );
+        assert!(!d.contains("never see") && d.contains("once"), "{d}");
         assert_eq!(a.do_line(), "Store it");
         raise(&home, &line("/apps/x/secrets/SENTRY_DSN", true));
         let listed = Action::ConnectionChange(card("/apps/x/secrets/SENTRY_DSN"));
@@ -1945,6 +1964,7 @@ mod tests {
             "{}",
             listed.summary()
         );
+        assert!(!listed.details().unwrap().contains("never see"));
         assert!(listed.details().unwrap().contains("secret store (app x)"));
         // **No yes without the key**, nor with one sealed to another card.
         assert!(allow(&home, 41, &c).is_err());
@@ -1963,11 +1983,25 @@ mod tests {
         };
         let other_h = other.paste.as_ref().unwrap().handoff.clone().unwrap();
         assert!(keep_sealed(&home, &c, sealed(KEY, &other_h)).is_err());
+        let mut stale = c.clone();
+        stale.paste.as_mut().unwrap().policy = 0;
+        assert!(keep_sealed(&home, &stale, sealed(KEY, &h)).is_err());
         keep_sealed(&home, &c, sealed(KEY, &h)).unwrap();
-        allow(&home, 41, &c).unwrap();
+        assert!(allow(&home, 41, &stale).is_err());
+        let reply = allow(&home, 41, &c).unwrap();
+        assert!(
+            !reply.contains("never see") && reply.contains("once"),
+            "{reply}"
+        );
         let y = yeses_for(&home, &j1(), &["github"]);
         assert_eq!(y.len(), 1);
         assert_eq!(y[0].paste.as_deref(), Some("SENTRY"));
+        let mut old = read::<Yes>(&home, YESES).remove(0);
+        old.paste_policy = 0;
+        assert!(
+            !lasts(&old, vilago_core::now()),
+            "never open a stale approval"
+        );
         // **Sealed until the grant**: its handoff key is still there.
         let key_file = home.join("handoffs/keys").join(&h.handoff);
         assert!(key_file.exists());
@@ -2123,6 +2157,7 @@ mod tests {
         // **A yes for both is never written.**
         let mut c = the_change(&waiting(&home)[0].proposal);
         c.paste = Some(vilago_core::actions::PasteOf {
+            policy: vilago_proxy::PASTE_POLICY,
             name: "K".into(),
             places: vec!["value".into()],
             listed: false,

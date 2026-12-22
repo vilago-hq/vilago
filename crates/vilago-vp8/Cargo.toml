@@ -1,0 +1,18 @@
+[package]
+name = "vilago-vp8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The offline VP8 encoder for call icons."
+
+[features]
+decode-tests = []
+
+[dependencies]
+anyhow.workspace = true
+
+[build-dependencies]
+cc = "1"
+# libvpx 1.15.2. Keep deploy/native-notices.txt in step with this pin.
+hwcodec-libvpx-src = "=0.1.0"

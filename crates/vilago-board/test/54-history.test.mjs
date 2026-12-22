@@ -148,7 +148,19 @@ test('a replaced card opens frozen from its copy', () => {
   const storage = new Map();
   reopen([facts([mineAt('t1')], utcSeat), REPLACED], storage, noEcho).text();
   const again = reopen([], storage, noEcho);
-  assert.ok(again.text().includes('replaced by a newer one'), again.text());
+  assert.ok(again.text().includes('This copy stopped updating.'), again.text());
+});
+// #2272. The mismatch schedules a save. The signed replacement arrives
+// before that frame, so the saved facts must match the new replay guard.
+test('a replacement before the next paint supersedes “on its way” even after reopening', () => {
+  const opts = { page: KEYED_GROUP, storage: new Map(), crypto: true, echo: false };
+  const newer = facts([], { v: 99 });
+  const run = loadCard([newer], opts);
+  run.arrive(REPLACED);
+  assert.ok(run.text().includes('This copy stopped updating.'), run.text());
+  const again = loadCard([newer, REPLACED], opts);
+  assert.ok(again.text().includes('This copy stopped updating.'), again.text());
+  assert.equal(again.listenedFrom(), 2, 'the notice itself is kept');
 });
 // **No typed secret reaches the copy** (#806; #2009). The copy keeps what
 // arrived, the sealed submission among it, and some of that is random: the

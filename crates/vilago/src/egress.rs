@@ -136,7 +136,10 @@ async fn serve(
     }
     let (Ok(listener), Ok(exited)) = (
         tokio::net::TcpListener::from_std(listener),
-        tokio::io::unix::AsyncFd::new(exited),
+        // SAFETY: `exited` is an owned descriptor, open for as long as the
+        // `AsyncFd` that takes it lives. (tokio 1.54 deprecates `AsyncFd::new`,
+        // which did the same without saying so.)
+        unsafe { tokio::io::unix::AsyncFd::register(exited) },
     ) else {
         return;
     };

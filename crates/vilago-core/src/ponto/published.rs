@@ -58,7 +58,7 @@ pub const SCHEMA: u32 = 3;
 /// **This build's own list's serial.** A fetched list must be at least this
 /// and the cached one's. Raised above the last published serial by any
 /// release whose catalog changed.
-pub const SERIAL: u64 = 12;
+pub const SERIAL: u64 = 13;
 
 /// **How a pinned key's signature on a list is made** (#2112 PR A; the
 /// general signing plan's rule 1 and decision 9). **Each key is taken in its
@@ -2543,7 +2543,8 @@ mod tests {
         });
         assert_eq!(
             (SERIAL, format!("{fnv:016x}")),
-            (12, "0afa75df73120ae9".to_string()),
+            // Serial 13 was never signed with Gmail on the list (#2330).
+            (13, "70fac5142e73f6e8".to_string()),
             "the catalog changed: raise published::SERIAL past the last published serial, \
              and pin this hash beside it"
         );

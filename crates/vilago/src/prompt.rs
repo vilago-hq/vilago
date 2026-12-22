@@ -188,14 +188,21 @@ pub(crate) fn working_note(
             }
         })
         .collect();
-    let (this, that) = match working.len() {
-        1 => ("this", "that work"),
-        _ => ("these", "one of them"),
+    // **Which one, when several run** (#2256 PR 5, D6): at "slots" an agent
+    // runs up to three rows at once, and "stop" alone fits each of them.
+    let (this, that, which) = match working.len() {
+        1 => ("this", "that work", ""),
+        _ => (
+            "these",
+            "one of them",
+            " If their words fit more than one of these, ask them which before \
+             stopping any; if they say to stop everything, stop each one.",
+        ),
     };
     Some(format!(
         "{}You're also working on {this} for them right now:\n{}\nIf what they just wrote \
          replaces {that}, stop it with `task_act` act `stop`, giving what they want now as \
-         `then`. If it adds to the work, or is about something else, leave it running.",
+         `then`. If it adds to the work, or is about something else, leave it running.{which}",
         if foreign {
             vilago_core::THEIR_WORDS
         } else {
@@ -1080,9 +1087,9 @@ pub(crate) const TRIAGE_TAIL: &str = "    \n\
 /// **Ringing the person is answering** (#1118, Yuki 2026-10-19: "Since there
 /// is other evidence that calling happened or didn't, we don't need calls to
 /// go on the board"). `calls.jsonl`, the call in the chat and the tool's own
-/// answer each say whether it rang, and a row for it can't ring: its work
-/// turn isn't the person asking (`call_person`). The rows step is told what
-/// the reply asked for, as it is told what it sent.
+/// answer each say whether it rang. The rows step knows to skip a call
+/// already requested in the reply. A hand-off to a different agent can
+/// carry a request for that agent to call (#2308).
 ///
 /// **"A command run" stays in "Done means"**, and the calendar is carved out
 /// of it by name instead (#836 review): reading the calendar is `sync_calendar`
@@ -1774,6 +1781,15 @@ pub(crate) fn work_text(
         _ => String::new(),
     };
     let their = if foreign { THEIR_WORDS } else { "" };
+    // **Its scratch** (#2256 PR 4, D10): said always, not only when
+    // another turn of its agent runs, so the habit doesn't hang on timing.
+    let scratch = match &row.addressee {
+        vilago_core::Party::Agent { instance } => format!(
+            "\nYour scratch for this row is `{}`.\n",
+            crate::work::siblings::scratch(&instance.agent.0, &row.id)
+        ),
+        vilago_core::Party::Human { .. } => String::new(),
+    };
     format!(
         "You are working on one thing now, from the board. Nothing you say in \
          this turn is sent to the chat -- the row is how you report.\n\n\
@@ -1785,11 +1801,14 @@ pub(crate) fn work_text(
          to keep going;\n\
          {wait}\
          - `decline` with a note, if it turns out not to be yours.\n\
-         If it needs somebody else, `assign_task` it to them and close this row \
-         with a note saying where it went.\n\
+         If someone else should do this whole task, `move` it with `to` and a `note` \
+         saying why and where to pick up. Include the branch or PR for code. Leave it open for them. \
+         If they should do only part, `assign_task` that part and carry on. \
+         Cancel unwanted work. Cancel and raise anew if the result or pointer changed or old notes would mislead. \
+         For wording alone add a note.\n\
          If a command it needs is not installed, ask for it with `install_tool` \
          and stop, without `task_act`: this row comes back to you when the \
-         install finishes, and is failed for you if it does not.\n{room}{confined}{ceiling}",
+         install finishes, and is failed for you if it does not.\n{room}{confined}{scratch}{ceiling}",
         id = row.id.0,
     )
 }
@@ -2123,10 +2142,13 @@ pub(crate) fn who_for(
             // colleagues are in a shared room.
             all.iter()
                 .map(|i| {
+                    // **No name it had before its rename** (#2299): nothing finds
+                    // an agent by one, so a name the prompt does not list is
+                    // "no such agent".
                     format!(
                         "{} ({}'s)",
                         account_name(registry, i),
-                        crate::reviews::owner_of(registry, &i.human)
+                        crate::reviews::owner_of(registry, &i.human),
                     )
                 })
                 .collect()
@@ -3837,6 +3859,12 @@ mod souls {
             style.contains("or you don't have `send_for_review`"),
             "{style}"
         );
+        // **People can't open a folder** (#1958, P1): not the room's, not the
+        // workspace, not a machine reached by ssh, so a path shows them nothing.
+        assert!(
+            style.contains("People can't open any folder -- not the room's, not your workspace, not a machine you reach by ssh -- so a path in a message shows them nothing"),
+            "{style}"
+        );
         // **A wait's note is only the question** (#1852; Yuki, 21 Nov), as
         // `task_act` holds it.
         assert!(
@@ -4519,6 +4547,7 @@ mod what_the_room_did {
                     parent: None,
                     titled_by: None,
                     raised_from: None,
+                    from_their_words: false,
                     tags: Vec::new(),
                 },
             },
@@ -4612,10 +4641,7 @@ mod what_the_room_did {
         );
         assert_eq!(
             room_did(&w, &[claimed]),
-            [format!(
-                "{} Unu - j1 started: build the market (#t88)",
-                vilago_board::tool_for("t88")
-            )]
+            ["▶️ Unu - j1 started: build the market (#t88)".to_string()]
         );
     }
 
@@ -6688,7 +6714,47 @@ mod eval_prompts {
                         .map(text)
                         .collect();
                     let in_room = r["in_room"].as_bool().unwrap_or(true);
-                    work_text(&row, None, &who.humans, in_room, &staged, false, "", None)
+                    // **Its agent's other running rows** (#2256 PR 4's evals),
+                    // as `run_work_turn` adds them: one in this chat is named,
+                    // one in a chat this one may not read only counted.
+                    let sibling_rows: Vec<(vilago_core::Row, ConvId)> = r["siblings"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|s| {
+                            let mut row = crate::general_tests::fixtures::a_row(
+                                s["id"].as_str().expect("a sibling has an id"),
+                                s["pointer"].as_str().expect("a sibling has a pointer"),
+                                vilago_core::State::Claimed,
+                            );
+                            row.title = s["title"].as_str().map(Into::into);
+                            let room = match s["chat"].as_str() {
+                                Some("other") => "elsewhere",
+                                _ => "room",
+                            };
+                            (row, ConvId(room.into()))
+                        })
+                        .collect();
+                    let siblings: Vec<crate::work::siblings::Sibling<'_>> = sibling_rows
+                        .iter()
+                        .map(|(row, room)| crate::work::siblings::Sibling {
+                            id: &row.id,
+                            room,
+                            row: Some(row),
+                        })
+                        .collect();
+                    let listed = crate::work::siblings::listed(
+                        &who.key.agent.0,
+                        &ConvId("room".into()),
+                        &siblings,
+                        &[],
+                    )
+                    .map(|n| format!("\n{n}"))
+                    .unwrap_or_default();
+                    format!(
+                        "{}{listed}",
+                        work_text(&row, None, &who.humans, in_room, &staged, false, "", None)
+                    )
                 }
                 _ => {
                     let memory = vilago_core::Memory::open(&home, &who.key).unwrap();
@@ -6802,6 +6868,29 @@ mod eval_prompts {
                     if group.is_null() {
                         if let Some(n) = watches_note(&home, &who.key, &requester, &who.human) {
                             composed.text.push_str(&format!("\n{n}\n"));
+                        }
+                        // **What runs for her now** (#1296; #2256 PR 4's
+                        // evals), as `prepare` tells her own answer turn.
+                        let working: Vec<crate::stops::Working> = c["working"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|w| crate::stops::Working {
+                                task: vilago_core::TaskId(text(&w["id"])),
+                                conv: conv.clone(),
+                                about: std::sync::Arc::new(crate::stops::WorkAbout {
+                                    for_whom: None,
+                                    title: text(&w["title"]),
+                                    titler: None,
+                                    room: who.human.clone(),
+                                }),
+                                for_secs: w["min"].as_u64().unwrap_or(5) * 60,
+                            })
+                            .collect();
+                        if matches!(requester, Requester::Owner) {
+                            if let Some(n) = working_note(&working, &conv, &[], &who.key.human) {
+                                composed.text.push_str(&format!("\n{n}\n"));
+                            }
                         }
                     }
                     composed.text
@@ -7539,10 +7628,97 @@ mod names_in_the_prompt {
             prompt.contains("invisible to everybody"),
             "and that keeping a file to itself is how work disappears: {prompt}"
         );
+        // **A person is asked to send it in the chat** (#1958, P3), never to
+        // put it in a folder they can't open.
+        assert!(
+            prompt.contains(
+                "ask the person to send it in the chat -- never to put it in your workspace"
+            ),
+            "{prompt}"
+        );
         assert!(
             prompt.contains("`j1`"),
             "the serial is what a tool takes for an addressee, and the prompt \
              must say so: {prompt}"
+        );
+    }
+
+    /// **A renamed agent's prompt names no old name** (#2299), not its own and
+    /// not its colleagues', whether the notice is owed or told: nothing finds
+    /// an agent by a name it had, so the prompt says there is no such agent.
+    #[test]
+    fn the_prompt_names_no_old_name_for_an_agent_or_its_peers() {
+        let mut reg = vilago_core::Humans::default();
+        let h = reg.add_human("yuki", "Yuki", "yuki@x");
+        reg.add_instance(&h, "j1", 3, "j1@x");
+        reg.add_instance(&h, "j2", 4, "j2@x");
+        let done = reg.rename_defaults(1);
+        assert_eq!(done.len(), 2, "both default names are renamed: {done:?}");
+        let render = |serial: &str| {
+            let inst = reg
+                .instances_of(&h)
+                .into_iter()
+                .find(|i| i.agent.0 == serial)
+                .unwrap()
+                .clone();
+            system_prompt(&who_for(
+                std::path::Path::new("/nonexistent"),
+                &inst,
+                &reg,
+                &Default::default(),
+                None,
+                None,
+            ))
+        };
+        // The notice is still owed, so both old names are still in the registry.
+        let (was_j1, was_j2) = (reg.instances[0].former_name.clone().unwrap(), {
+            reg.instances[1].former_name.clone().unwrap()
+        });
+        assert_eq!((was_j1.as_str(), was_j2.as_str()), ("Unu", "Du"));
+        let p = render("j2");
+        let own = format!("You are {} - j2.", reg.name_of(&reg.instances[1].agent));
+        assert!(
+            p.starts_with(&own)
+                || p.contains(&format!(
+                    "You are {} - j2. ",
+                    reg.name_of(&reg.instances[1].agent)
+                )),
+            "its own line, with no old name: {p}"
+        );
+        let peer = format!("{} (Yuki's)", reg.shown(&reg.instances[0].agent));
+        assert!(p.contains(&peer), "and the colleague, the same: {p}");
+        for gone in [
+            "before it was renamed",
+            ", was ",
+            "so is one given as",
+            "The name you were called before",
+        ] {
+            assert!(!p.contains(gone), "{gone:?} is in the prompt: {p}");
+        }
+        for old in ["Du", "Unu"] {
+            let as_word = p.split(|c: char| !c.is_alphanumeric()).any(|w| w == old);
+            assert!(!as_word, "{old:?} is in the prompt: {p}");
+        }
+        assert!(
+            p.contains("say plainly that there is no such agent here"),
+            "and the no-such-agent rule stays: {p}"
+        );
+        // Nothing is said of a name the agent never had.
+        let mut plain = vilago_core::Humans::default();
+        let h2 = plain.add_human("yuki", "Yuki", "yuki@x");
+        plain.add_instance(&h2, "j1", 3, "j1@x");
+        let inst = plain.instances_of(&h2)[0].clone();
+        let p = system_prompt(&who_for(
+            std::path::Path::new("/nonexistent"),
+            &inst,
+            &plain,
+            &Default::default(),
+            None,
+            None,
+        ));
+        assert!(
+            !p.contains("before it was renamed") && !p.contains(", was "),
+            "{p}"
         );
     }
 
@@ -7928,8 +8104,7 @@ mod the_turn_text {
 
     /// **Asking to be rung is answering, not work** (#1118, Yuki 2026-10-19:
     /// "we don't need calls to go on the board"). The call leaves its own
-    /// record, and only the reply can ask for it: a row's work turn rings
-    /// nobody.
+    /// record, so the rows step must not duplicate it.
     #[test]
     fn asking_to_be_rung_is_answering() {
         let rule = crate::prompt::ANSWER_RULE;
@@ -8994,6 +9169,13 @@ mod what_runs_for_them {
             note.contains("working on these") && note.contains("replaces one of them"),
             "{note}"
         );
+        assert!(
+            note.ends_with(
+                "leave it running. If their words fit more than one of these, ask them which \
+                 before stopping any; if they say to stop everything, stop each one."
+            ),
+            "{note}"
+        );
     }
 }
 
@@ -9039,6 +9221,7 @@ mod what_a_round_is_told {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
         };
@@ -9427,6 +9610,7 @@ mod another_persons_words {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
         };
@@ -10146,6 +10330,22 @@ mod waiting_for_their_reply {
             .filter_map(|l| l.strip_prefix("- `"))
             .filter_map(|l| l.split('`').next())
             .collect()
+    }
+
+    /// **Every work turn is told its scratch** (#2256 PR 4, D10): its own,
+    /// `tmp/<agent>/<row>/`, in the room's folder or working from its inbox,
+    /// whether or not another turn of its agent runs.
+    #[test]
+    fn a_work_turn_is_told_its_scratch_always() {
+        let (t, id) = working("prompt-scratch", None, j1());
+        let row = t.row(&id).unwrap().unwrap();
+        for in_room in [true, false] {
+            let text = work_text(&row, None, &names(), in_room, &[], false, "", None);
+            assert!(
+                text.contains(&format!("Your scratch for this row is `tmp/j1/{}/`.", id.0)),
+                "{text}"
+            );
+        }
     }
 
     /// **The work turn on a row for a person may wait for them** -- named,

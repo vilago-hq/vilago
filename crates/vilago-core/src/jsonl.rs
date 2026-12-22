@@ -362,7 +362,7 @@ impl<T: Serialize + DeserializeOwned + Seq> Appender<T> {
 /// with no newline. Appended straight after, the next record joined it, and
 /// the two read as one line that parses as neither: a record whose writer
 /// was told it was written, skipped. Ended first, only the torn line is lost.
-fn line_after<T: Serialize>(f: &mut File, len: u64, rec: &T) -> Result<Vec<u8>> {
+pub fn line_after<T: Serialize>(f: &mut File, len: u64, rec: &T) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     if len > 0 {
         let mut last = [0u8; 1];

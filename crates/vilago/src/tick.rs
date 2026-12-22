@@ -113,6 +113,13 @@ async fn carry_out_the_decisions(
     // Before the snapshot below, so an account added or removed
     // here is in it.
     carry_out_decisions(home, accounts, st, accts, lanes).await;
+    // **Pauses and resumes asked on a card, saved; and an agent being
+    // removed, taken a step further** (#2214).
+    if crate::paused::something_asked(home) {
+        let st = std::sync::Arc::make_mut(st);
+        crate::paused::carry_out(home, st);
+        crate::removing::carry_out(home, accounts, st).await;
+    }
     if let Err(e) = crate::inviting::end_invites(home, accounts, std::sync::Arc::make_mut(st)).await
     {
         eprintln!("vilago: could not end invites: {e:#}");
@@ -196,6 +203,8 @@ async fn queue_what_is_due(
     }
     // What came while an update waited, once it is over (#1637).
     crate::walk::queue_what_was_held(home, accts, st, queues, lanes).await;
+    // And what came for an agent its person paused, now it answers (#2214).
+    crate::walk::queue_what_was_held_while_paused(home, accts, st, queues, lanes).await;
 }
 
 /// **The seat cards' people, the Agent Config cards, and replaced board
@@ -239,6 +248,13 @@ async fn tell_what_code_has_to_say(home: &Path, accts: &AccountMap, st: &Arc<Sta
     // **A person's mail copied again from the start, and caught up again**
     // (#2012): each said once, by the reader's record of it.
     if crate::mail_read::mail_is_linked(home) {
+        // **Mail's reader started again when it stops** (#2167): one stopped
+        // from outside -- deploy's pause stops it as the harness does -- isn't
+        // otherwise started until something asks for mail. And mail down an
+        // hour said once, and that it's back.
+        for (person, text) in crate::mail_read::keep_reading(home) {
+            crate::questions::tell_person_later(&person, text);
+        }
         for (person, text) in crate::mail_read::copying_news(home) {
             crate::questions::tell_person_later(&person, text);
         }
@@ -256,6 +272,8 @@ fn expire_what_has_run_out(home: &Path) {
         eprintln!("vilago: could not sweep expired handoffs: {e:#}");
     }
     expire_owed(home);
+    // **A removed agent's files are deleted 30 days on** (#2214).
+    crate::removing::delete_old(home, vilago_core::now());
     // **Idle CLI processes end on this clock** (#330), not only
     // when another Claude Code turn happens to start. On the
     // blocking pool and not awaited: ending one can wait up to

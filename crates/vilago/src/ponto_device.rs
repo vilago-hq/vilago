@@ -340,14 +340,29 @@ pub(crate) fn app_secret(home: &Path, name: &str) -> PathBuf {
 /// entry's operator's app's, where it's signed in through the browser on
 /// one; `None` for every other.
 pub(crate) fn refresh_secret(home: &Path, c: &ponto::Connection) -> Option<Secret> {
+    refresh_secret_in(home, c, catalog::find)
+}
+
+// Exercise the operator's app without adding Gmail to the service list.
+#[cfg(test)]
+pub(crate) fn refresh_secret_with_google(home: &Path, c: &ponto::Connection) -> Option<Secret> {
+    refresh_secret_in(home, c, |id| match id {
+        "gmail" => Some(catalog::google_gmail_mcp()),
+        _ => catalog::find(id),
+    })
+}
+
+fn refresh_secret_in(
+    home: &Path,
+    c: &ponto::Connection,
+    find: impl FnOnce(&str) -> Option<Entry>,
+) -> Option<Secret> {
     if c.description.origin != ponto::Origin::Catalog
         || c.description.engine != ponto::Engine::CodeWithPkce
     {
         return None;
     }
-    let app = catalog::find(c.description.id.as_str())?
-        .code?
-        .operators_app?;
+    let app = find(c.description.id.as_str())?.code?.operators_app?;
     operators_app(home, &app.name).map(|(_, s)| s)
 }
 

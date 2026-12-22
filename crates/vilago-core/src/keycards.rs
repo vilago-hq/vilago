@@ -112,16 +112,18 @@ pub const PROVIDER_KINDS: &[ProviderKind] = &[
         takes: Takes::Key,
     },
     // **For live calls** (#416, Yuki 2026-09-27: "a card for live calling and
-    // an openai key"). Not offered to agents to run on, and not for pictures
-    // yet. The model is `[realtime]`'s default, which a test in the harness
-    // holds equal.
+    // an openai key"), **and pictures** (#2219, Yuki 2026-12-19: "pictures
+    // should work with an OpenAI key too"), through OpenAI's Images API,
+    // which `imagegen` speaks at this address. Not offered to agents to run
+    // on. The model is `[realtime]`'s default, which a test in the harness
+    // holds equal; pictures use `imagegen`'s own.
     ProviderKind {
         kind: "openai",
         display: "OpenAI",
         base_url: "https://api.openai.com/v1",
-        model: "gpt-realtime-2.1",
+        model: "gpt-live-1.2",
         runs_agents: false,
-        makes_images: false,
+        makes_images: true,
         answers_calls: true,
         check: KeyCheck::SeesTheModel,
         takes: Takes::Key,
@@ -160,6 +162,19 @@ pub const PROVIDER_KINDS: &[ProviderKind] = &[
         takes: Takes::Address,
     },
 ];
+
+/// **Whose key draws, for a person with more than one that makes pictures**
+/// (#2219). Setup's choice comes first when available. This is the default
+/// order for everyone else and the fallback when the chosen key is removed.
+pub const PICTURES_FROM: &[&str] = &["openrouter", "openai"];
+
+/// The kinds whose keys make pictures, in [`PICTURES_FROM`]'s order.
+pub fn picture_kinds() -> impl Iterator<Item = &'static ProviderKind> {
+    PICTURES_FROM
+        .iter()
+        .filter_map(|k| provider_kind(k))
+        .filter(|k| k.makes_images)
+}
 
 /// **The flow of a Ponto connection's key** (Ponto step 5): one for every
 /// connection, since which one it's for is sealed with the key.
@@ -635,6 +650,25 @@ mod tests {
         let k = super::capability_kind("site").expect("a site kind");
         assert_eq!(k.secret_type, "site-login");
         assert!(!k.agents);
+    }
+
+    /// **Every kind whose key makes pictures is in the order, once, and
+    /// OpenRouter's draws first** (#2219): a kind left out would never draw,
+    /// and changing the default would affect everyone who hasn't chosen.
+    #[test]
+    fn every_key_that_makes_pictures_is_ordered_and_openrouter_draws_first() {
+        let mut makes: Vec<&str> = PROVIDER_KINDS
+            .iter()
+            .filter(|k| k.makes_images)
+            .map(|k| k.kind)
+            .collect();
+        let mut ordered: Vec<&str> = picture_kinds().map(|k| k.kind).collect();
+        assert_eq!(ordered.first(), Some(&"openrouter"));
+        assert_eq!(ordered.len(), PICTURES_FROM.len(), "{PICTURES_FROM:?}");
+        makes.sort_unstable();
+        ordered.sort_unstable();
+        assert_eq!(makes, ordered);
+        assert!(provider_kind("openai").unwrap().makes_images);
     }
 
     use super::*;

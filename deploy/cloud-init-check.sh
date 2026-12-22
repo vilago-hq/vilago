@@ -89,14 +89,20 @@ user_data() {
   # **runcmd is the file's last section** (j2, #2150): this swaps everything
   # from it to the end, so a section after it would quietly be missing from
   # the run. One is refused instead.
+  # **But runcmd's swap-file line stays, ahead of the pre-launch steps**
+  # (#2291): it's what makes the swap file on a first boot whose bootcmd had
+  # no room, and the run checks for that. It comes first in runcmd, so the
+  # pre-launch steps go in at the first step that isn't it, in place of that
+  # step and all the rest; runcmd's comments are dropped with them.
   awk -v image="$TEST_IMAGE" '
     swapped && /^[^#[:space:]][^:]*:/ {
       print "cloud-init-check: " $1 " comes after runcmd:, and the run would drop it; keep runcmd last" > "/dev/stderr"
       exit 1
     }
     swapped { next }
-    /^runcmd:$/ {
-      print
+    inrun && /^[[:space:]]*#/ { next }
+    inrun && /^  - .*\/swapfile/ { print; kept++; next }
+    inrun && /^  - / {
       print "  # Pre-launch (#1795): the install script and the image, both from the"
       print "  # build machine (cloud-init-check.sh feed); Docker installed by the"
       print "  # script, which then stops with no image; then the install."
@@ -107,10 +113,15 @@ user_data() {
       swapped = 1
       next
     }
+    /^runcmd:$/ { inrun = 1 }
     { print }
     END {
       if (!swapped) {
-        print "cloud-init-check: cloud-init.yaml has no runcmd:" > "/dev/stderr"
+        print "cloud-init-check: cloud-init.yaml has no runcmd: with a step after its swap line" > "/dev/stderr"
+        exit 1
+      }
+      if (kept != 1) {
+        print "cloud-init-check: runcmd in cloud-init.yaml has " kept + 0 " swap-file lines before its other steps, not 1" > "/dev/stderr"
         exit 1
       }
     }
@@ -171,6 +182,8 @@ running() {
   # header (MEASURED 2026-12-05: 1073737728 of 1073741824).
   expect "the 1 GB swap file is on" on "$ip" 'swapon --show=NAME,SIZE --noheadings --bytes | awk '"'"'$1 == "/swapfile" && $2 > 1000000000 { f = 1 } END { exit !f }'"'"''
   expect "  in /etc/fstab once" on "$ip" '[ "$(grep -c "^/swapfile[[:space:]]" /etc/fstab)" = 1 ]'
+  # The first boot's bootcmd, before the disk grew, left one on Hetzner (#2291).
+  expect "  and no half-made /swapfile.part" on "$ip" '[ ! -e /swapfile.part ]'
   expect "one first run in all" on "$ip" '[ "$(grep -c "Setting up the first agent" /var/log/cloud-init-output.log)" = 1 ]'
   expect "  and its state" on "$ip" 'docker exec vilago test -f /home/vilago/.vilago/state.json'
 }

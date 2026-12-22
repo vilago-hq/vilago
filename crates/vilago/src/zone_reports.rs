@@ -399,7 +399,6 @@ mod on_real_accounts {
             i.person("yuki"),
             "tasks.xdc",
             &vilago_board::card("", true, false, "").unwrap(),
-            None,
         )
         .unwrap();
         deltachat::chat::send_msg(i.person("yuki"), group, &mut app)

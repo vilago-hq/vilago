@@ -653,38 +653,24 @@ mod who_the_ring_offers_to {
     /// **The ring's membership comes from dc-core, and the acting agent is in
     /// it even when its own account cannot say what its address is.**
     ///
-    /// dc-core fills SELF's `addr` from `Config::ConfiguredAddr` with
-    /// `unwrap_or_default()`, so an unconfigured account reports the empty
-    /// string, and an instance whose key is not recorded yet matches no key
-    /// (#655, D7). Resolving SELF by a lookup would therefore drop the agent
-    /// taking the turn out of its own ring, silently, on exactly the accounts
-    /// least likely to be noticed. The account here is deliberately left unconfigured so that
-    /// this is the case under test.
+    /// An instance whose key is not recorded yet matches no key (#655, D7), and
+    /// its address may not be recorded either. Resolving SELF by a lookup would
+    /// therefore drop the agent taking the turn out of its own ring, silently,
+    /// on exactly the accounts least likely to be noticed. The registry here
+    /// holds no address for the instance, so that this is the case under test.
+    /// (Before dc-core 2.66 the account here was left unconfigured, so SELF's
+    /// address was empty; an account with key-contacts needs an address now.)
     #[tokio::test(flavor = "multi_thread")]
     async fn the_agent_taking_the_turn_is_in_its_own_ring() {
         let (_accounts, ctx) = an_account().await;
-        let chat_id = chat::create_group_unencrypted(&ctx, "a room")
+        crate::dc::give_test_address(&ctx, "j1@example.org")
             .await
-            .expect("group");
-        let sam = deltachat::contact::Contact::create(&ctx, "s1", "s1@example.org")
-            .await
-            .expect("contact");
+            .expect("an address");
+        let chat_id = chat::create_group(&ctx, "a room").await.expect("group");
+        let sam = crate::a_real_dc_core_account::key_contact(&ctx, "s1", "s1@example.org").await;
         chat::add_contact_to_chat(&ctx, chat_id, sam)
             .await
             .expect("add");
-
-        // The positive control: this account really cannot name itself, which
-        // is the condition the mapping exists for.
-        let me_addr = deltachat::contact::Contact::get_by_id(&ctx, ContactId::SELF)
-            .await
-            .expect("self")
-            .get_addr()
-            .to_string();
-        assert!(
-            me_addr.is_empty(),
-            "an unconfigured account reports no address; if this stops being \
-             true the test no longer exercises the SELF mapping"
-        );
 
         let mut reg = vilago_core::Humans::default();
         let yuki = reg.add_human("yuki", "Yuki", "yuki@example.org");
@@ -692,6 +678,21 @@ mod who_the_ring_offers_to {
         let sam_h = reg.add_human("sam", "Sam", "sam@example.org");
         reg.add_instance(&sam_h, "s1", 2, "s1@example.org");
         let me = reg.instances_of(&yuki)[0].clone();
+
+        // The positive control: the registry cannot name this account by its
+        // address, which is the condition the mapping exists for.
+        let me_addr = deltachat::contact::Contact::get_by_id(&ctx, ContactId::SELF)
+            .await
+            .expect("self")
+            .get_addr()
+            .to_string();
+        assert_eq!(me_addr, "j1@example.org", "SELF has the account's address");
+        assert!(
+            reg.instance_by_recorded_address(&me_addr).is_none(),
+            "the registry holds no record of the account's address; if it did, \
+             a lookup would find the agent and the test would no longer exercise \
+             the SELF mapping"
+        );
 
         let members = members_of_chat(&ctx, chat_id).await.expect("members");
         let mut got: Vec<String> = members
@@ -869,6 +870,7 @@ mod naming_the_room_a_row_belongs_to {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
         }

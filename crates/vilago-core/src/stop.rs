@@ -47,6 +47,12 @@ pub enum How {
     /// **Paused for a stat task** (#1649): its title. The row stays its
     /// agent's, and goes first after the stat.
     PausedFor(String),
+    /// **Its agent paused by its person** (#2256 PR 6; D6), named: the row
+    /// stays the agent's, `Claimed`, and goes first when it is resumed.
+    Held(String),
+    /// **Its agent removed by its person** (#2256 PR 6; D6), named: the row
+    /// is cancelled next.
+    Removed(String),
     /// **Its phase's ceiling** (#1816): the turn ran its whole time, and its
     /// runtime is told to end its process before the next turn starts.
     Ceiling,
@@ -75,6 +81,8 @@ impl std::fmt::Display for Cause {
             How::HandedTo(to) => write!(f, "stopped: {} gave it to {to}", self.by),
             How::StoppedFor(them) => write!(f, "stopped: {} stopped it for {them}", self.by),
             How::Ceiling => write!(f, "stopped: {} ended it at its time limit", self.by),
+            How::Held(agent) => write!(f, "stopped: {} paused {agent}", self.by),
+            How::Removed(agent) => write!(f, "stopped: {} removed {agent}", self.by),
             How::PausedFor(stat) => write!(
                 f,
                 "stopped: {} paused it for the stat task \"{stat}\"",
@@ -206,11 +214,31 @@ pub struct OwnMoves(Arc<OwnInner>);
 
 #[derive(Default)]
 struct OwnInner {
+    replies: AtomicU64,
     writing: Mutex<()>,
     seqs: Mutex<Vec<u64>>,
 }
 
+/// Keep a self-handoff running through the tool response, including the
+/// socket flush for a spawned CLI. Dropped on errors as well.
+pub struct MoveReply(Arc<OwnInner>);
+
+impl Drop for MoveReply {
+    fn drop(&mut self) {
+        self.0.replies.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl OwnMoves {
+    pub fn replying(&self) -> MoveReply {
+        self.0.replies.fetch_add(1, Ordering::SeqCst);
+        MoveReply(self.0.clone())
+    }
+
+    pub fn reply_pending(&self) -> bool {
+        self.0.replies.load(Ordering::SeqCst) != 0
+    }
+
     /// Held by a write, across the append and [`OwnMoves::record`].
     pub fn writing(&self) -> MutexGuard<'_, ()> {
         self.0.writing.lock().unwrap_or_else(|e| e.into_inner())

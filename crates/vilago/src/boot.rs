@@ -61,12 +61,15 @@ pub(crate) const STEPS: &[&str] = &[
     "start_clean",
     "hold_the_boundary",
     "sweep_what_the_last_run_left",
+    "move_old_call_keys",
     "open_the_way_out",
     "put_back_lost_tools",
+    "rename_the_default_names",
     "open_the_accounts",
     "announce_the_invites_waiting",
     "accept_what_owners_sent",
     "learn_the_agents_keys",
+    "tell_of_the_renames",
     "clear_the_visits_folders",
     "ready_the_mail_and_calendar_tools",
     "learn_the_peoples_keys",
@@ -145,17 +148,20 @@ pub(crate) async fn boot(home: &Path, announce_pending: bool) -> Result<Booted> 
     // **Refused as `Misconfigured`**, so `main` exits with `EX_CONFIG` and the
     // unit stops rather than restarting every five seconds (#256).
     let cfg = check_configuration(home, &st).map_err(|e| e.context(Misconfigured))?;
+    move_old_call_keys(home)?;
     open_the_way_out(home, &cfg).await;
     // **The timelines' database, brought up to every file before anything
     // reads it, and held for the run** (#1043, spec §2): `Db::for_home` keeps a
     // database only while someone holds it, or a while after.
     let _timelines = catch_up_the_timelines(home);
     put_back_lost_tools(home);
+    rename_the_default_names(home, &mut st);
 
     let (mut accounts, emitter) = open_the_accounts(home, &st).await?;
     announce_the_invites_waiting(home, &accounts, &st, announce_pending).await;
     accept_what_owners_sent(&accounts, &st).await;
     learn_the_agents_keys(home, &accounts, &mut st).await;
+    tell_of_the_renames(home, &accounts, &mut st).await;
     clear_the_visits_folders(home, &st);
     ready_the_mail_and_calendar_tools(home);
     learn_the_peoples_keys(home, &accounts, &mut st).await;
@@ -362,6 +368,11 @@ fn sweep_what_the_last_run_left(home: &Path) {
     crate::ponto_calls::trim_at_boot(home);
 }
 
+/// Run before handling new keys or publishing any card facts.
+fn move_old_call_keys(home: &Path) -> Result<()> {
+    crate::providers::ChatProviders::open(home).move_call_keys_once()
+}
+
 /// **The way out, and the wall round agents' commands**, before any turn.
 async fn open_the_way_out(home: &Path, cfg: &config::Config) {
     // **The way out** (Ponto step 3): started before any turn, when
@@ -385,6 +396,28 @@ fn put_back_lost_tools(home: &Path) {
     // The nightly tool update waits for the process to have been up a while
     // (#808), so it reads the start from here.
     crate::toolupdate::started();
+}
+
+/// **Agents still called by their number are given a list name, once**
+/// (#2222; the owner, 20 Dec 2026): before the accounts open, so each one's
+/// profile name is set to the new name at this very boot. Behind a marker in
+/// the registry, so a restart or a rollback renames nobody again.
+fn rename_the_default_names(home: &Path, st: &mut State) {
+    let first_time = st.registry.renamed_defaults_at.is_none();
+    for (key, was, now) in st.registry.rename_defaults(vilago_core::now()) {
+        println!("vilago: {key} was called {was} and is now called {now}");
+    }
+    if first_time {
+        if let Err(e) = save_state(home, st) {
+            eprintln!("vilago: could not persist the agents' new names: {e:#}");
+        }
+    }
+}
+
+/// **Each renamed agent says so to its person, once** (#2222): one line in
+/// their one-to-one, as [`crate::names::tell_of_the_renames`] words it.
+async fn tell_of_the_renames(home: &Path, accounts: &Accounts, st: &mut State) {
+    crate::names::tell_of_the_renames(home, accounts, st).await;
 }
 
 /// **Every agent's account opened and reconciled**: its calls, its name,
@@ -633,6 +666,12 @@ async fn carry_out_what_was_said_yes_to(
     if let Err(e) = crate::inviting::end_invites(home, accounts, st).await {
         eprintln!("vilago: could not end invites at startup: {e:#}");
     }
+    // And an agent being removed when it stopped is taken on from where it
+    // was (#2214).
+    if crate::paused::something_asked(home) {
+        crate::paused::carry_out(home, st);
+        crate::removing::carry_out(home, accounts, st).await;
+    }
     // Same reason: an install someone said yes to just before a restart would
     // otherwise wait for the next tick, and one that FINISHED just before it
     // would never be announced.
@@ -798,4 +837,39 @@ async fn open_the_pebble_door(
     drop(knocks_tx);
     crate::pebble::walk_pending(home, accts, st, lanes).await;
     (knocks, pebble_on)
+}
+
+/// **Agents still called by their number are renamed once** (#2222).
+#[cfg(test)]
+mod renaming_the_defaults {
+    use super::*;
+
+    /// **At boot, once, and kept**: the oldest agent first, each stored as if
+    /// its person had given it; what is saved is what a second boot reads,
+    /// and that renames nobody -- a new default-named agent, or a longer
+    /// list, included.
+    #[test]
+    fn the_default_names_are_renamed_at_the_first_boot_only() {
+        let home = vilago_core::test_support::scratch("boot-rename-defaults");
+        let mut st = State::default();
+        let yuki = st.registry.add_human("yuki", "Yuki", "yuki@x");
+        for (n, serial) in ["j2", "j1", "j3"].iter().enumerate() {
+            st.registry.add_instance(&yuki, serial, n as u32 + 1, "a@x");
+        }
+        rename_the_default_names(&home, &mut st);
+        let shown = |s: &State, a: &str| s.registry.shown(&vilago_core::AgentId(a.into()));
+        assert_eq!(shown(&st, "j1"), "Ariel - j1");
+        assert_eq!(shown(&st, "j2"), "Nisse - j2");
+        assert_eq!(shown(&st, "j3"), "Brownie - j3");
+        // What was saved is what the next boot reads.
+        let mut again = load_state(&home).unwrap();
+        assert_eq!(shown(&again, "j2"), "Nisse - j2");
+        assert!(again.registry.renamed_defaults_at.is_some());
+        again.registry.add_instance(&yuki, "j4", 9, "a@x");
+        rename_the_default_names(&home, &mut again);
+        assert_eq!(shown(&again, "j4"), "Kvar - j4", "no second rename");
+        assert_eq!(shown(&again, "j1"), "Ariel - j1");
+        assert_eq!(again.registry.notices_due().len(), 3, "told once each");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

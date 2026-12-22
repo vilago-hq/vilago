@@ -197,6 +197,26 @@ macro_rules! related_tasks {
     };
 }
 
+/// **Rows run at once unless `after` says otherwise** (#2256 PR 4, D10):
+/// the sentence `assign_task` and `take_on` both carry. It changes their
+/// text's digest, on purpose.
+macro_rules! after_text {
+    () => {
+        "Use `after` when this must wait for another row, even one from the same message. "
+    };
+}
+
+/// Record the source of this hand alone (#2308). A work turn can
+/// carry the person's authority and even the original message id.
+fn from_their_words(ctx: &ToolCtx) -> bool {
+    ctx.turn.is_their_words()
+        && matches!(ctx.requester, Requester::Owner)
+        && !ctx.unattended
+        && !ctx.envoy()
+        && ctx.asked_by.is_none()
+        && ctx.humans.is_own_one_to_one(&ctx.conv, &ctx.instance)
+}
+
 pub(crate) fn assign_task_tool() -> Tool {
     Tool {
         name: "assign_task",
@@ -208,6 +228,7 @@ pub(crate) fn assign_task_tool() -> Tool {
              pointer is what it is about: an issue, a URL or a path, or a short \
              name for the thing when it has none yet -- never a paragraph. Call \
              who_can_take_work first if you are not sure who exists. ",
+            after_text!(),
             related_tasks!()
         ),
         // Anyone in the room may ask for work. The addressee is
@@ -260,6 +281,7 @@ pub(crate) fn take_on_tool() -> Tool {
              person's to do or decide rather than yours -- a choice only they can \
              make -- name them in `for`: the row goes on their card instead, and \
              nothing of yours runs it. ",
+            after_text!(),
             related_tasks!()
         ),
         // The caller's own row, raised by the caller, or its own
@@ -1323,7 +1345,7 @@ fn line_of(in_use: Option<String>) -> String {
 
 /// The acts `task_act` takes, as its schema lists them (#1597), and
 /// `comment`, a note's old name.
-const KNOWN_ACTS: [vilago_core::Action; 16] = {
+const KNOWN_ACTS: [vilago_core::Action; 17] = {
     use vilago_core::Action as A;
     [
         A::Claim,
@@ -1342,6 +1364,7 @@ const KNOWN_ACTS: [vilago_core::Action; 16] = {
         A::NotUrgent,
         A::Tag,
         A::Untag,
+        A::Move,
     ]
 };
 
@@ -1362,7 +1385,7 @@ fn known_act_names() -> Vec<&'static str> {
 pub(crate) fn task_act_tool() -> Tool {
     Tool {
         name: "task_act",
-        description: "Move a task: claim it, close it when done, decline it if it is not \
+        description: "Act on a task: move it to another agent with `to` and `note`, claim it, close it when done, decline it if it is not \
              yours, or fail it if you tried and could not. Declining is a routing \
              answer, not a failure. A close names what the work produced: documents \
              in `files`, which a person opens from their board, and web links in \
@@ -1372,13 +1395,17 @@ pub(crate) fn task_act_tool() -> Tool {
              restart a task: to carry on one of yours whose work stopped, claim it \
              again rather than raising another. Stop is for your \
              person's message here replacing work you are running for them: it ends \
-             that work, and `then` raises what they want now in its place. Wait is \
+             that work, and `then` raises what they want now in its place. When \
+             their words fit more than one task you are running, ask which before \
+             stopping any; \"stop everything\" stops each of yours in this chat. Wait is \
              for work only the person it is for can unblock -- the new wording, a \
              choice, a date: `note` says what you need, they are asked, and the task \
              stays yours and comes back to you with their next message in its chat. \
+             If the question is about a document, `send_for_review` it first, then ask. \
              Urgent, stat and not_urgent are your person's word, said to you here: urgent \
-             puts it next in its agent's queue in its room, stat pauses what that agent runs \
-             there and starts it at once, and not_urgent puts it back in turn. Tag and \
+             puts it next in its agent's queue in its room, stat starts it at once, pausing \
+             one task that agent runs if it has no room for another, and not_urgent puts it \
+             back in turn. Tag and \
              untag add or take off one tag, in `tag`: a task has at most 5.",
         authority: Authority::Anyone,
         read_only: false,
@@ -1387,9 +1414,10 @@ pub(crate) fn task_act_tool() -> Tool {
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "The task id."},
-                "act": {"type": "string", "enum": ["claim","close","decline","fail","cancel","reopen","answer","note","stop","wait","urgent","stat","not_urgent","tag","untag"]},
+                "act": {"type": "string", "enum": ["claim","close","decline","fail","cancel","reopen","answer","note","stop","wait","urgent","stat","not_urgent","tag","untag","move"]},
+                "to": {"type": "string", "description": "For move, give another agent's short name and a note saying why and where to pick up (branch or PR for code). Move the whole task if the same work needs someone free or better suited. It stops here and keeps its notes and waits. Assign just a part with `assign_task` and carry on. Cancel unwanted work. Cancel and raise anew if the result or pointer changed or old notes would mislead. Use `stop` with `then` for something else your person wants now in its place. For wording alone add a note."},
                 "tag": {"type": "string", "description": "For tag and untag: the tag, `#` optional, such as \"parents\"."},
-                "note": {"type": "string", "maxLength": vilago_core::NOTE_MAX, "description": "What happened, in at most 500 characters in all, about 70 words, summary and details together: anything longer goes in a file named in `files`. Required for close, decline and fail: start with one to three short sentences to your person that sum it up, with no emoji, hashes or code names -- that first paragraph is all the chat shows, under the task's line -- then a blank line and the details, which stay in its notes; for note, the note itself. For answer: what your person told you here, for their decision on the board. For wait: only the question you need them to answer, with nothing after it."},
+                "note": {"type": "string", "maxLength": vilago_core::NOTE_MAX, "description": "What happened, in at most 500 characters in all, about 70 words, summary and details together: anything longer goes in a file named in `files`. Required for close, decline and fail: start with one to three short sentences to your person that sum it up, with no emoji, hashes or code names -- that first paragraph is all the chat shows, under the task's line -- then a blank line and the details, which stay in its notes; for note, the note itself. For answer: what your person told you here, for their decision on the board. For wait: only the question you need them to answer, with nothing after it, and no paths -- they can't open one."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Paths the work produced, so the room can read them rather than take your word for it. Either a path in this room's folder -- write it with `write_file` and `shared: true`, which is this room's folder if you are in it and your own inbox in it if you are not -- or the name of a file directly in your own workspace, such as a picture `generate_image` made, which is copied into the room's folder for you. Name them on a decline or a failure too -- half-finished work is worth inheriting. A person opens them from their board: any text file (markdown, txt, csv, json and the like) in the chat's reviewer, and any other file but code (a picture, PDF, archive, audio or app) into the chat as a file. Code, or a file with no extension, isn't on the board -- for code, the pull request is the link: name it in `links`."},
                 "links": {"type": "array", "items": {"type": "string"}, "description": "On a close: web links the work produced, https only, at most 10 -- for code, the pull request."},
                 "then": {
@@ -1455,6 +1483,36 @@ pub(crate) fn task_act_tool() -> Tool {
                         missing.join("; and ")
                     )));
                 }
+                // **A sibling's row is its other turn's** (#2256 PR 4, D10):
+                // ending or claiming it from here would pull it from under
+                // that turn. A note still goes through. Only a row this turn
+                // may see is named; another is "no task" below, as ever.
+                // Moving, waiting on or stopping it pulls it away as surely
+                // (j2's shoulds on #2293, PR 5). The answer turn has no
+                // siblings, so its stop -- "stop everything" -- goes through.
+                if matches!(
+                    args.get("act").and_then(Value::as_str),
+                    Some(
+                        "close"
+                            | "fail"
+                            | "decline"
+                            | "cancel"
+                            | "claim"
+                            | "move"
+                            | "wait"
+                            | "stop"
+                    )
+                ) && ctx.siblings_run(&id)
+                    && ctx
+                        .view()?
+                        .row(&id)
+                        .is_some_and(|r| ctx.requester_may_see(r))
+                {
+                    return Err(refused(format!(
+                        "#{} is being worked by your other turn: add a note instead.",
+                        id.0
+                    )));
+                }
                 // **A row you cannot see is not found.** `authorize`
                 // gates who may ACT and never gated who may reach, so
                 // an id alone -- which every `assign_task` reply hands
@@ -1488,6 +1546,9 @@ pub(crate) fn task_act_tool() -> Tool {
                 // drift, and the card is the weaker path (its actor is
                 // a claim), so it must not be the lenient one.
                 let what = args.get("act").and_then(Value::as_str).unwrap_or("");
+                if what == "move" {
+                    return move_task(ctx, &row, args, text);
+                }
                 // **A note** (#1071, LLD §6): the schema says note (#1070 PR
                 // 2b); `comment`, its old name, is still taken from a session
                 // started on the schema before.
@@ -1836,6 +1897,9 @@ const SUMMARY_SENTENCES: &str =
 /// ... a note over [`SUMMARY_BLANK_AFTER`] characters, `{len}` of them, with
 /// no blank line.
 const SUMMARY_NO_BLANK: &str = "the note is {len} characters with no blank line: end the summary with one, and put the details after it";
+/// ... a path into a folder, `{paths}` the paths, joined by commas (#1958,
+/// H4): nobody can open a folder, so a path in a summary shows them nothing.
+const SUMMARY_PATHS: &str = "it names {paths}, and your person can't open paths: send the file with `send_for_review` or name it in `files`, and say what it is in words";
 /// How the things wrong with a summary are joined.
 const SUMMARY_JOIN: &str = "; and ";
 
@@ -1862,6 +1926,7 @@ pub(crate) fn words() -> Value {
             "names": SUMMARY_NAMES,
             "sentences": SUMMARY_SENTENCES,
             "no_blank": SUMMARY_NO_BLANK,
+            "paths": SUMMARY_PATHS,
             "join": SUMMARY_JOIN,
             "blank_after": SUMMARY_BLANK_AFTER,
             "not_an_end": NOT_AN_END,
@@ -1871,6 +1936,7 @@ pub(crate) fn words() -> Value {
             "question_marks": QUESTION_MARKS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
             "cut": WAIT_CUT,
             "ask": WAIT_ASK,
+            "paths": WAIT_PATHS,
         },
     })
 }
@@ -1903,9 +1969,19 @@ fn summary_reads(note: Option<&str>, theirs: &str) -> Result<()> {
     };
     let summary = first_paragraph(note);
     let mut wrong = Vec::new();
-    let named = code_words(summary, theirs);
+    // **A folder path is said once**, as the folder path it is (#1958, H4):
+    // and it is refused even when the row's own words have it, which the code
+    // words let through.
+    let paths = folder_paths(summary);
+    let named: Vec<String> = code_words(summary, theirs)
+        .into_iter()
+        .filter(|w| !paths.contains(w))
+        .collect();
     if !named.is_empty() {
         wrong.push(SUMMARY_NAMES.replace("{named}", &named.join(", ")));
+    }
+    if !paths.is_empty() {
+        wrong.push(SUMMARY_PATHS.replace("{paths}", &paths.join(", ")));
     }
     let n = sentences(summary);
     if n > 3 {
@@ -1923,6 +1999,51 @@ fn summary_reads(note: Option<&str>, theirs: &str) -> Result<()> {
     Err(crate::refused_fixably(
         SUMMARY_REFUSED.replace("{wrong}", &wrong.join(SUMMARY_JOIN)),
     ))
+}
+
+/// **The paths into a folder that `text` names** (#1958, H4): a word that
+/// starts `docs/`, `src/`, `tmp/`, `inbox/` or `~/` ([`FOLDERS`]), as it is
+/// written, with the punctuation round it off. A link isn't one, and nor is
+/// an issue number or "and/or".
+fn folder_paths(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for raw in text.split_whitespace() {
+        let core = raw
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '*'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '\u{201c}'
+                        | '\u{201d}'
+                        | '\u{2018}'
+                        | '\u{2019}'
+                )
+            })
+            .trim_end_matches('.');
+        if core.starts_with("http://") || core.starts_with("https://") {
+            continue;
+        }
+        let core = core.trim_start_matches("./");
+        if FOLDERS.iter().any(|f| core.starts_with(f)) && !found.iter().any(|f| f == core) {
+            found.push(core.to_string());
+        }
+    }
+    found
 }
 
 /// A note's first paragraph: its lines up to the first blank one.
@@ -2068,6 +2189,10 @@ const WAIT_CUT: &str = "A wait's note is only the question you need answered: cu
 /// ... and one with no question at all.
 const WAIT_ASK: &str = "A wait's note is only the question you need answered: ask it, ending with its question mark. Nothing was done.";
 
+/// What a wait's note that names a path into a folder is told, `{paths}` the
+/// paths (#1958, H4).
+const WAIT_PATHS: &str = "A wait's note is shown to your person, and your person can't open paths like {paths}: if the question is about a document, `send_for_review` it first, then ask in words. Nothing was done.";
+
 /// **A wait's note is only the question** (#1852; Yuki, 21 Nov): the person
 /// is asked it, and the chat shows all of it, so nothing comes after its
 /// last question mark -- not "Send it and I'll write it". Two short
@@ -2149,6 +2274,13 @@ fn wait(ctx: &ToolCtx, row: &vilago_core::Row, what: Option<String>) -> Result<S
     };
     note_fits(Some(what.as_str()))?;
     only_the_question(&what)?;
+    // **Nor a path into a folder** (#1958, H4): the chat shows all of it.
+    let paths = folder_paths(&what);
+    if !paths.is_empty() {
+        return Err(crate::refused_fixably(
+            WAIT_PATHS.replace("{paths}", &paths.join(", ")),
+        ));
+    }
     let act = TaskAct::Waiting {
         on: human.clone(),
         what,
@@ -2725,6 +2857,22 @@ fn seat_to_ask(
     Ok(Ok(seat))
 }
 
+/// **The folders a room has, and the home folder: where nobody can open a
+/// path** (#1958). A pointer into one of the room's is a file, and a summary
+/// that names one shows its reader nothing.
+const FOLDERS: &[&str] = &["docs/", "src/", "tmp/", "inbox/", "~/"];
+
+/// **A pointer into a room's folders that isn't in this room's** (#1958, H3):
+/// the pointer as typed. `None` for a file that is here, for any other kind of
+/// pointer -- a link, a name -- and for one that climbs out of the folder.
+fn not_in_this_folder(ctx: &ToolCtx, pointer: &vilago_core::Pointer) -> Option<String> {
+    let said = pointer.0.trim();
+    let rel = said.trim_start_matches("./");
+    let in_a_room = FOLDERS[..4].iter().any(|f| rel.starts_with(f));
+    (in_a_room && !rel.split('/').any(|p| p == "..") && !ctx.room.join(rel).exists())
+        .then(|| said.to_string())
+}
+
 /// **Raise one row: `assign_task` for somebody named, `take_on` for the caller
 /// itself** (#505). One body, so the checks a row goes through -- the pointer,
 /// `after` against the board, the same ask twice -- cannot differ between them.
@@ -2768,6 +2916,7 @@ pub(crate) fn raise_row(ctx: &ToolCtx, args: &Value, myself: bool) -> Result<Str
     let unstageable = vilago_core::room_file(&pointer)
         .map(|rel| ctx.room.join(rel).is_dir())
         .unwrap_or(false);
+    let missing = not_in_this_folder(ctx, &pointer);
     let pointer_said = pointer.0.clone();
     // The store mints the id from the transition's own
     // seq, under the same lock -- short, ordered, and
@@ -2903,6 +3052,7 @@ pub(crate) fn raise_row(ctx: &ToolCtx, args: &Value, myself: bool) -> Result<Str
             due,
             notes,
             raised_from: from.clone(),
+            from_their_words: from_their_words(ctx),
             tags,
             ..Default::default()
         },
@@ -3013,6 +3163,7 @@ pub(crate) fn raise_row(ctx: &ToolCtx, args: &Value, myself: bool) -> Result<Str
         SaidBack {
             after: &after,
             unstageable,
+            missing,
             pointer_said: &pointer_said,
             to: &to,
             twins: &twins,
@@ -3369,9 +3520,214 @@ struct Where {
     /// Said back about `call_when_done` and its notes.
     rung: String,
     /// Whom it asks first, in which seat, for whom, and whether as a three.
-    ask_of: Option<(InstanceKey, ConvId, vilago_core::HumanId, bool)>,
+    ask_of: Option<AskOf>,
     /// The room it's raised in.
     origin: ConvId,
+}
+
+type AskOf = (InstanceKey, ConvId, vilago_core::HumanId, bool);
+
+/// Assignment and moving share the same visitor, envoy, cross-person and
+/// chain checks. A move preserves the original request and its room.
+fn ask_for_agent(
+    ctx: &ToolCtx,
+    to: &Party,
+    for_whom: &vilago_core::ForWhom,
+    moving: Option<&TaskId>,
+) -> Result<std::result::Result<Option<AskOf>, String>> {
+    // **Only envoys work a visitor's task** (#971 §4.4, PR 4b): one for
+    // somebody not on this install is neither given to an ordinary agent --
+    // nor asked of one, which a yes would start -- nor taken on by one. Given
+    // to a person, it is theirs to hand on. Said before anything else that
+    // would stop it (deploy's review of #1292, M4); another person's agent is
+    // refused below, as nobody's request is never asked of one.
+    if for_whom.is_a_strangers() {
+        if let Party::Agent { instance } = &to {
+            if instance.human == ctx.instance.human && !ctx.humans.is_envoy(instance) {
+                let who = if *instance == ctx.instance {
+                    "you aren't one".to_string()
+                } else {
+                    format!("{} isn't one", ctx.humans.shown(&instance.agent))
+                };
+                return Err(refused(format!(
+                    "{}, and {who}, so nothing was raised.",
+                    vilago_core::task::ONLY_ENVOYS
+                )));
+            }
+        }
+    }
+    // **Another person's agent takes it at once** (#2038; #689 asked
+    // first): the row starts `Asked`, is recorded as asked of their person
+    // and allowed with no card, and the harness opens it and tells them --
+    // unless it is that person's own request, which tells nobody. Nothing
+    // waits on them, so their standing yes has nothing left to cover.
+    let mut ask_of: Option<AskOf> = None;
+    if let Party::Agent { instance } = &to {
+        // **An envoy's hand-off goes at once too** (#2038; #971 M5 asked its
+        // own person first, Yuki 2026-10-23): what it hands on was shaped by
+        // people who aren't theirs, so it's nobody's request, and its person
+        // is told so.
+        if ctx.envoy() && instance.human == ctx.instance.human && *instance != ctx.instance {
+            let seat = match seat_to_ask(ctx, instance)? {
+                Ok(seat) => seat,
+                Err(said) => return Ok(Err(said)),
+            };
+            ask_of = Some((instance.clone(), seat, ctx.instance.human.clone(), false));
+        }
+        // **And asks nothing of another person's agent** (#971 M5): which is
+        // asked only for a person's request.
+        if ctx.envoy() && instance.human != ctx.instance.human {
+            return Err(refused(format!(
+                "What an envoy hands on is nobody's request, and {} works for another \
+                 person, who is asked only for somebody's, so nothing was raised. Tell them \
+                 to ask {} directly.",
+                instance.agent.0,
+                ctx.person_name(&instance.human)
+            )));
+        }
+        if instance.human != ctx.instance.human {
+            // **Not from a ring** (#1023, the follow-up's review, I2): an ask
+            // starts work for another person before its own person has said
+            // anything.
+            if ctx.reduced() {
+                return Err(refused(format!(
+                    "{} works for another person: a note from {}'s ring doesn't ask it, so \
+                     nothing was raised; ask me in a typed message here.",
+                    instance.agent.0,
+                    ctx.person_name(&ctx.instance.human)
+                )));
+            }
+            let vilago_core::ForWhom::Person { human: whose, .. } = for_whom else {
+                return Err(refused(
+                    "Only a person's request can be asked of another person's agent, \
+                     and this turn answers nobody on this install, so nothing was raised.",
+                ));
+            };
+            // **No 3 to offer** (#2038): nobody is asked.
+            if *whose != instance.human {
+                let seat = match seat_to_ask(ctx, instance)? {
+                    Ok(seat) => seat,
+                    Err(said) => return Ok(Err(said)),
+                };
+                ask_of = Some((instance.clone(), seat, whose.clone(), false));
+            }
+        }
+    }
+    // **At most three hand-offs between people in a row** (#2051): each
+    // starts with nobody asked since #2038, so two agents handing rows back
+    // and forth would run on unwatched, a turn and a line in each person's
+    // one-to-one at a time. Past it, refused with no card: the agent asks
+    // its person instead.
+    if ask_of.is_some() {
+        let above = hand_offs_above(ctx, moving)?;
+        if above >= HAND_OFFS_IN_A_ROW {
+            return Err(refused(format!(
+                "{above} hand-offs between people have run in a row here, each started with \
+                 nobody asked, so nothing was raised: at most {HAND_OFFS_IN_A_ROW} go on their \
+                 own. Ask {} in your one-to-one with them whether it should go on, and finish \
+                 or close what you're on.",
+                ctx.person_name(&ctx.instance.human)
+            )));
+        }
+    }
+    Ok(Ok(ask_of))
+}
+
+fn record_ask(
+    ctx: &ToolCtx,
+    (agent, seat, whose, three): (&InstanceKey, &ConvId, &vilago_core::HumanId, bool),
+    id: &TaskId,
+    title: &str,
+    pointer: &str,
+    note: Option<&str>,
+) -> Result<()> {
+    ctx.questions.asks.propose_allowed(
+        &agent.human,
+        &agent.agent,
+        seat,
+        &vilago_core::workasks::WorkAsk {
+            task: id.clone(),
+            for_whom: whose.clone(),
+            by: ctx.instance.clone(),
+            title: title.to_owned(),
+            note: note.map(str::to_string),
+            pointer: pointer.to_owned(),
+            three,
+            envoy_room: ctx.envoy().then(|| ctx.conv_name.clone()),
+        },
+    )?;
+    Ok(())
+}
+
+fn move_task(
+    ctx: &ToolCtx,
+    row: &vilago_core::Row,
+    args: &Value,
+    text: Option<String>,
+) -> Result<String> {
+    let me = ctx.me();
+    vilago_core::authorize_in(&ctx.home, row, &me, "move", &ctx.humans).map_err(crate::refused)?;
+    let note = text
+        .as_deref()
+        .ok_or_else(|| refused("A move needs a note saying why and where to pick up."))?;
+    note_fits(Some(note))?;
+    if args
+        .get("to")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(refused("A move needs another agent in `to`."));
+    }
+    let to = whom_it_is_for(ctx, args, false)?.to;
+    let Party::Agent { instance } = &to else {
+        return Err(refused("Give the name of another agent."));
+    };
+    if ctx.humans.is_envoy(instance)
+        && (ctx.humans.current_name(&row.origin) != ctx.humans.current_name(&ctx.conv)
+            || vilago_core::task::envoy_works_at(row, instance, &ctx.humans).is_none())
+    {
+        return Err(refused("That envoy can't work in the task's room."));
+    }
+    let for_whom = row
+        .for_whom
+        .as_ref()
+        .unwrap_or(&vilago_core::ForWhom::System);
+    let ask = match ask_for_agent(ctx, &to, for_whom, Some(&row.id))? {
+        Ok(ask) => ask,
+        Err(said) => return Err(refused(said)),
+    };
+    let name = ctx.humans.party_name(&to);
+    let tr = ctx
+        .tasks
+        .move_to(
+            row,
+            &me,
+            to,
+            note,
+            vilago_core::task::MoveOptions {
+                asked: ask.is_some(),
+                from_their_words: from_their_words(ctx),
+            },
+            &ctx.humans,
+        )
+        .map_err(|e| refused(e.to_string()))?;
+    ctx.note_on_timeline(&tr.id, &tr.act);
+    if let Some((agent, seat, whose, three)) = &ask {
+        record_ask(
+            ctx,
+            (agent, seat, whose, *three),
+            &tr.id,
+            row.title.as_deref().unwrap_or_default(),
+            &row.pointer.0,
+            Some(note),
+        )?;
+    }
+    let end = if ctx.task.as_ref() == Some(&tr.id) {
+        " Your turn on it ends here."
+    } else {
+        ""
+    };
+    Ok(format!("{} has gone to {name}.{end}", tr.id.0))
 }
 
 /// **Whose request a raised row is, whom it asks first, and the room it's
@@ -3416,101 +3772,10 @@ fn where_it_goes(
         String::new()
     };
     let rung = format!("{rung}{notes_said}");
-    // **Only envoys work a visitor's task** (#971 §4.4, PR 4b): one for
-    // somebody not on this install is neither given to an ordinary agent --
-    // nor asked of one, which a yes would start -- nor taken on by one. Given
-    // to a person, it is theirs to hand on. Said before anything else that
-    // would stop it (deploy's review of #1292, M4); another person's agent is
-    // refused below, as nobody's request is never asked of one.
-    if for_whom.is_a_strangers() {
-        if let Party::Agent { instance } = &to {
-            if instance.human == ctx.instance.human && !ctx.humans.is_envoy(instance) {
-                let who = if *instance == ctx.instance {
-                    "you aren't one".to_string()
-                } else {
-                    format!("{} isn't one", ctx.humans.shown(&instance.agent))
-                };
-                return Err(refused(format!(
-                    "{}, and {who}, so nothing was raised.",
-                    vilago_core::task::ONLY_ENVOYS
-                )));
-            }
-        }
-    }
-    // **Another person's agent takes it at once** (#2038; #689 asked
-    // first): the row starts `Asked`, is recorded as asked of their person
-    // and allowed with no card, and the harness opens it and tells them --
-    // unless it is that person's own request, which tells nobody. Nothing
-    // waits on them, so their standing yes has nothing left to cover.
-    let mut ask_of: Option<(InstanceKey, ConvId, vilago_core::HumanId, bool)> = None;
-    if let Party::Agent { instance } = &to {
-        // **An envoy's hand-off goes at once too** (#2038; #971 M5 asked its
-        // own person first, Yuki 2026-10-23): what it hands on was shaped by
-        // people who aren't theirs, so it's nobody's request, and its person
-        // is told so.
-        if ctx.envoy() && instance.human == ctx.instance.human && *instance != ctx.instance {
-            let seat = match seat_to_ask(ctx, instance)? {
-                Ok(seat) => seat,
-                Err(said) => return Ok(Err(said)),
-            };
-            ask_of = Some((instance.clone(), seat, ctx.instance.human.clone(), false));
-        }
-        // **And asks nothing of another person's agent** (#971 M5): which is
-        // asked only for a person's request.
-        if ctx.envoy() && instance.human != ctx.instance.human {
-            return Err(refused(format!(
-                "What an envoy hands on is nobody's request, and {} works for another \
-                 person, who is asked only for somebody's, so nothing was raised. Tell them \
-                 to ask {} directly.",
-                instance.agent.0,
-                ctx.person_name(&instance.human)
-            )));
-        }
-        if instance.human != ctx.instance.human {
-            // **Not from a ring** (#1023, the follow-up's review, I2): an ask
-            // starts work for another person before its own person has said
-            // anything.
-            if ctx.reduced() {
-                return Err(refused(format!(
-                    "{} works for another person: a note from {}'s ring doesn't ask it, so \
-                     nothing was raised; ask me in a typed message here.",
-                    instance.agent.0,
-                    ctx.person_name(&ctx.instance.human)
-                )));
-            }
-            let vilago_core::ForWhom::Person { human: whose, .. } = &for_whom else {
-                return Err(refused(
-                    "Only a person's request can be asked of another person's agent, \
-                     and this turn answers nobody on this install, so nothing was raised.",
-                ));
-            };
-            // **No 3 to offer** (#2038): nobody is asked.
-            if *whose != instance.human {
-                let seat = match seat_to_ask(ctx, instance)? {
-                    Ok(seat) => seat,
-                    Err(said) => return Ok(Err(said)),
-                };
-                ask_of = Some((instance.clone(), seat, whose.clone(), false));
-            }
-        }
-    }
-    // **At most three hand-offs between people in a row** (#2051): each
-    // starts with nobody asked since #2038, so two agents handing rows back
-    // and forth would run on unwatched, a turn and a line in each person's
-    // one-to-one at a time. Past it, refused with no card: the agent asks
-    // its person instead.
-    if ask_of.is_some() {
-        let above = hand_offs_above(ctx)?;
-        if above >= HAND_OFFS_IN_A_ROW {
-            return Err(refused(format!(
-                "{above} hand-offs between people have run in a row here, each started with \
-                 nobody asked, so nothing was raised: at most {HAND_OFFS_IN_A_ROW} go on their \
-                 own. Ask {} in your one-to-one with them whether it should go on, and finish \
-                 or close what you're on.",
-                ctx.person_name(&ctx.instance.human)
-            )));
-        }
-    }
+    let ask_of = match ask_for_agent(ctx, to, &for_whom, None)? {
+        Ok(ask) => ask,
+        Err(said) => return Ok(Err(said)),
+    };
     // **Given in a room both are in, it is that room's; otherwise it is
     // between the two of them** (#1022 PR 6, LLD §1): set now, never moved.
     let both_here = |them: &vilago_core::HumanId| {
@@ -3557,18 +3822,36 @@ pub(crate) const HAND_OFFS_IN_A_ROW: usize = 3;
 /// (`within`) and the ends a next step follows (`follows`) -- of the rows
 /// that went from one person's agent to another's, or from an envoy to
 /// another agent of its person's. Rows between one person's own agents on
-/// the way don't count, and don't break the chain. Read from each row's
+/// the way don't count, and don't break the chain. Count moves on each row too. Walk its
 /// `Created`, which names only rows made before it, so the walk ends. The
 /// whole store, through its own named sweep (#1022): a chain of hand-offs
 /// crosses rooms and people that no one viewer sees all of.
-fn hand_offs_above(ctx: &ToolCtx) -> Result<usize> {
+fn hand_offs_above(ctx: &ToolCtx, moving: Option<&TaskId>) -> Result<usize> {
     use std::collections::HashMap;
-    if ctx.task.is_none() && ctx.follows.is_empty() {
+    if moving.is_none() && ctx.task.is_none() && ctx.follows.is_empty() {
         return Ok(0);
     }
     let all = ctx.tasks.sweep(vilago_core::Sweep::HandOffs)?.all;
-    let mut made: HashMap<&TaskId, (bool, Vec<&TaskId>)> = HashMap::new();
+    let mut made: HashMap<&TaskId, (usize, Vec<&TaskId>)> = HashMap::new();
     for t in &all {
+        // Count the return to the requester's agent as well. As with a
+        // newly assigned row this crosses people even without an ask.
+        let hop = |to: &Party| match (&t.by, to) {
+            (Some(Party::Agent { instance: by }), Party::Agent { instance: target }) => {
+                by.human != target.human || (by != target && ctx.humans.is_envoy(by))
+            }
+            _ => false,
+        };
+        if let TaskAct::Reassigned {
+            to,
+            reason: Some(_),
+            ..
+        } = &t.act
+        {
+            if let Some((count, _)) = made.get_mut(&t.id) {
+                *count += usize::from(hop(to));
+            }
+        }
         let TaskAct::Created {
             to,
             within,
@@ -3578,22 +3861,20 @@ fn hand_offs_above(ctx: &ToolCtx) -> Result<usize> {
         else {
             continue;
         };
-        let with_no_card = match (&t.by, to) {
-            (Some(Party::Agent { instance: by }), Party::Agent { instance: to }) => {
-                by.human != to.human || (by != to && ctx.humans.is_envoy(by))
-            }
-            _ => false,
-        };
+        let with_no_card = hop(to);
         made.insert(
             &t.id,
-            (with_no_card, within.iter().chain(follows.iter()).collect()),
+            (
+                usize::from(with_no_card),
+                within.iter().chain(follows.iter()).collect(),
+            ),
         );
     }
     // Deepest first is a fold up the parents; a row seen twice -- two
     // parents sharing one -- is counted from what it was found to be.
     fn above<'a>(
         id: &'a TaskId,
-        made: &HashMap<&'a TaskId, (bool, Vec<&'a TaskId>)>,
+        made: &HashMap<&'a TaskId, (usize, Vec<&'a TaskId>)>,
         seen: &mut HashMap<&'a TaskId, usize>,
     ) -> usize {
         if let Some(n) = seen.get(id) {
@@ -3605,7 +3886,7 @@ fn hand_offs_above(ctx: &ToolCtx) -> Result<usize> {
         let n = match made.get(id) {
             None => 0,
             Some((with_no_card, parents)) => {
-                usize::from(*with_no_card)
+                *with_no_card
                     + parents
                         .iter()
                         .map(|p| above(p, made, seen))
@@ -3621,6 +3902,7 @@ fn hand_offs_above(ctx: &ToolCtx) -> Result<usize> {
         .task
         .iter()
         .chain(ctx.follows.iter())
+        .chain(moving)
         .map(|p| above(p, &made, &mut seen))
         .max()
         .unwrap_or(0))
@@ -3632,11 +3914,14 @@ struct SaidBack<'a> {
     after: &'a [vilago_core::TaskId],
     /// Its pointer is a directory, which isn't staged.
     unstageable: bool,
+    /// Its pointer names a file in a room folder that isn't in this room's
+    /// (#1958, H3): the pointer as typed.
+    missing: Option<String>,
     pointer_said: &'a String,
     to: &'a Party,
     /// The open rows that ask the same of somebody else.
     twins: &'a [vilago_core::Row],
-    ask_of: &'a Option<(InstanceKey, ConvId, vilago_core::HumanId, bool)>,
+    ask_of: &'a Option<AskOf>,
     said_title: &'a str,
     myself: bool,
     for_person: Option<&'a str>,
@@ -3653,6 +3938,7 @@ fn once_raised(ctx: &ToolCtx, tr: vilago_core::Transition, s: SaidBack<'_>) -> R
     let SaidBack {
         after,
         unstageable,
+        missing,
         pointer_said,
         to,
         twins,
@@ -3705,6 +3991,12 @@ fn once_raised(ctx: &ToolCtx, tr: vilago_core::Transition, s: SaidBack<'_>) -> R
             pointer_said,
             ctx.humans.party_name(&to)
         )
+    } else if let Some(gone) = missing {
+        // **A path in another chat's folder** (#1958, H3): the agent it goes
+        // to reads the folder it is in, and the harness stages the pointer
+        // from this one -- so a file that is somewhere else has nothing behind
+        // it, which is what the issue's t9937 was.
+        format!(". {gone} isn't in this chat's folder. If it's another chat's, send it here first")
     } else {
         String::new()
     };
@@ -3717,24 +4009,13 @@ fn once_raised(ctx: &ToolCtx, tr: vilago_core::Transition, s: SaidBack<'_>) -> R
         rung
     };
     if let Some((agent, seat, whose, three)) = &ask_of {
-        // **Allowed with no card** (#2038): see `where_it_goes`.
-        ctx.questions.asks.propose_allowed(
-            &agent.human,
-            &agent.agent,
-            seat,
-            &vilago_core::workasks::WorkAsk {
-                task: tr.id.clone(),
-                for_whom: whose.clone(),
-                by: ctx.instance.clone(),
-                title: match &tr.act {
-                    TaskAct::Created { title, .. } => title.clone().unwrap_or_default(),
-                    _ => String::new(),
-                },
-                note: tr.act.note().map(str::to_string),
-                pointer: pointer_said.clone(),
-                three: *three,
-                envoy_room: ctx.envoy().then(|| ctx.conv_name.clone()),
-            },
+        record_ask(
+            ctx,
+            (agent, seat, whose, *three),
+            &tr.id,
+            said_title,
+            &pointer_said[..],
+            tr.act.note(),
         )?;
         // An envoy's is nobody's (#971 M5).
         let for_said = if ctx.envoy() {
@@ -4226,11 +4507,13 @@ mod what_my_tasks_says_about_other_rooms {
             ended_at: 0,
             handed_by: None,
             handed_at: 0,
+            handed_seq: 0,
             stopped: None,
             waiting: None,
             answered: None,
             mark: None,
             paused: None,
+            held: None,
             after: Vec::new(),
             parent: None,
             titled_by: None,
@@ -4937,6 +5220,83 @@ mod cross_asks {
             .into_iter()
             .find(|r| r.title.as_deref() == Some(title))
             .unwrap_or_else(|| panic!("no row {title:?}"))
+    }
+
+    #[test]
+    fn agent_move_counts_the_return_to_the_requesters_agent_too() {
+        let c = with_mia(Requester::Owner);
+        let id = raised(&c, "print", ("yuki", "j2"), ("mia", "m3"), None);
+        let before = row(&c, "print");
+        // Returning to the requester's agent crosses back without a new ask.
+        c.tasks
+            .move_to(
+                &before,
+                &before.addressee,
+                Party::Agent {
+                    instance: InstanceKey::new("yuki", "j1"),
+                },
+                "use the shared printer",
+                Default::default(),
+                &c.humans,
+            )
+            .unwrap();
+        assert_eq!(super::hand_offs_above(&c, Some(&id)).unwrap(), 2);
+    }
+
+    #[test]
+    fn agent_move_keeps_the_row_and_asks_once() {
+        let c = with_mia(Requester::Owner);
+        let title = "print notes";
+        let out = said(
+            &c,
+            "assign_task",
+            json!({"title": title, "to": "j2", "verb": "do", "pointer": "flyer", "tags":["bake"]}),
+        );
+        assert!(out.contains(title), "{out}");
+        let old = row(&c, title);
+        let go = |to: &str, note: &str| {
+            said(
+                &c,
+                "task_act",
+                json!({"id": old.id.0,"act":"move","to":to,"note":note}),
+            )
+        };
+        for (to, note) in [
+            ("j2", "same"),
+            ("mia", "person"),
+            ("", "which?"),
+            ("j1", "  "),
+            ("j1", &"x".repeat(501)[..]),
+        ] {
+            let why = go(to, note);
+            assert_eq!(row(&c, title).last_moved, old.last_moved, "{why}");
+        }
+        let out = go("j1", "finish branch prints");
+        let moved = row(&c, title);
+        assert_ne!(moved.addressee, old.addressee, "{out}");
+        assert_eq!(moved.state, State::Open);
+        assert_eq!(moved.poster, old.poster);
+        assert_eq!(moved.origin, old.origin);
+        assert_eq!(moved.tags, old.tags);
+        assert_eq!(moved.notes.len(), old.notes.len() + 1);
+        assert!(moved
+            .notes
+            .last()
+            .unwrap()
+            .text
+            .contains("finish branch prints"));
+        let out = go("m3", "print in colour");
+        let asked = row(&c, title);
+        assert_eq!(asked.id, old.id);
+        assert_eq!(asked.state, State::Asked, "{out}");
+        let pending = c.questions.asks.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].with_no_card);
+        assert_eq!(pending[0].ask.for_whom, h("yuki"));
+        assert_eq!(pending[0].ask.title, title);
+        assert_eq!(pending[0].ask.note.as_deref(), Some("print in colour"));
+        go("j1", "while asked");
+        assert_eq!(row(&c, title).last_moved, asked.last_moved);
     }
 
     /// **The asking agent's `task_act` can't decline its ask** (#1660):
@@ -6322,6 +6682,157 @@ mod tests {
             let out = r.call(&c, "task_act", &json!({"id": id, "act": "close", "note": fine}));
             assert!(out.is_ok(), "{fine}: {}", out.text());
         }
+    }
+
+    /// **A summary doesn't name a folder path** (#1958, H4): the chat shows it,
+    /// and a person can't open any folder, so `docs/plan-0.md` shows them
+    /// nothing -- even when the row's own pointer is that path, which the
+    /// code-word check lets through. The details after the blank line, a link
+    /// and an issue number are fine.
+    #[test]
+    fn a_summary_does_not_name_a_folder_path() {
+        let tmp = vilago_core::test_support::scratch("vt-summary-folder");
+        let r = Registry::standard();
+        let c = ctx_in(&tmp, "j1", "room1", Requester::Owner);
+        let raise = |n: usize| {
+            let pointer = format!("docs/plan-{n}.md");
+            let raised = r.call(
+                &c,
+                "take_on",
+                &json!({"title": "Write the plan", "pointer": pointer}),
+            );
+            assert!(raised.is_ok(), "{}", raised.text());
+            c.tasks
+                .rows()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.pointer.0 == pointer)
+                .expect("the row raised")
+                .id
+                .0
+        };
+        let ids: Vec<String> = (0..8).map(raise).collect();
+        let before = c.tasks.all().unwrap().len();
+        for (n, (act, note, says)) in [
+            (
+                "close",
+                "Wrote the plan in docs/plan-0.md.",
+                "docs/plan-0.md",
+            ),
+            (
+                "fail",
+                "I couldn't finish it: the draft is in tmp/j1/draft.",
+                "tmp/j1/draft",
+            ),
+            ("close", "Done. The code is under src/ now.", "src/"),
+            (
+                "decline",
+                "Not mine. Look in `inbox/chat/menu.pdf` or ~/notes.",
+                "inbox/chat/menu.pdf, ~/notes",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (out, code) = r.call_coded(
+                &c,
+                "task_act",
+                &json!({"id": ids[n], "act": act, "note": note}),
+            );
+            let said = out.text();
+            assert!(!out.is_ok(), "{note}: {said}");
+            for want in [
+                says,
+                "your person can't open",
+                "`send_for_review`",
+                "name it in `files`",
+                "Nothing was done",
+            ] {
+                assert!(said.contains(want), "{note}: wants {want}: {said}");
+            }
+            assert!(
+                !said.contains("which your person didn't use"),
+                "a path isn't reported twice: {said}"
+            );
+            assert!(
+                vilago_core::runtime::is_fixable(&code.unwrap_or_default()),
+                "{note}"
+            );
+        }
+        assert_eq!(c.tasks.all().unwrap().len(), before, "nothing was written");
+        for (n, fine) in [
+            "Wrote the plan and sent it to your reviewer.\n\nIt is docs/plan-4.md, with notes in tmp/j1/notes.",
+            "It's live: https://garden.example/docs/plan, and #1958 has the rest.",
+            "Sent the plan for review; Mia and/or Lee can read it there.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = r.call(
+                &c,
+                "task_act",
+                &json!({"id": ids[n + 4], "act": "close", "note": fine}),
+            );
+            assert!(out.is_ok(), "{fine}: {}", out.text());
+        }
+    }
+
+    /// **A row's pointer that isn't in this room's folder is warned about**
+    /// (#1958, H3), as a directory is: the agent it goes to reads the folder it
+    /// is in, so a file that is in another chat's has nothing behind it. A file
+    /// that is here, a link and a plain name aren't.
+    #[test]
+    fn a_pointer_that_is_not_in_this_rooms_folder_is_warned_about() {
+        let tmp = vilago_core::test_support::scratch("vt-pointer-missing");
+        let r = Registry::standard();
+        let c = ctx_in(&tmp, "j1", "room1", Requester::Owner);
+        std::fs::create_dir_all(c.room.join("docs")).unwrap();
+        std::fs::write(c.room.join("docs/here.md"), "x").unwrap();
+        let ask = |pointer: &str| {
+            let out = r.call(
+                &c,
+                "assign_task",
+                &json!({"title": "Read it", "to": "j2", "verb": "review", "pointer": pointer}),
+            );
+            assert!(out.is_ok(), "{pointer}: {}", out.text());
+            out.text().to_string()
+        };
+        for gone in [
+            "docs/gone.md",
+            "src/gone/lib.rs",
+            "inbox/yuki-agent/docs/x.md",
+        ] {
+            let said = ask(gone);
+            let want = format!(
+                "{gone} isn't in this chat's folder. If it's another chat's, send it here first"
+            );
+            assert!(said.contains(&want), "{gone}: {said}");
+        }
+        for fine in [
+            "docs/here.md",
+            "https://garden.example/docs/gone.md",
+            "the garden site",
+            "bank",
+        ] {
+            let said = ask(fine);
+            assert!(
+                !said.contains("isn't in this chat's folder"),
+                "{fine}: {said}"
+            );
+        }
+    }
+
+    /// **The wait says to send a document for review first** (#1958, P2): a
+    /// question about a document is asked of somebody who can't open a folder.
+    #[test]
+    fn the_wait_description_says_to_send_a_document_for_review_first() {
+        let said = crate::tools::tasks::task_act_tool().description;
+        assert!(
+            said.contains(
+                "If the question is about a document, `send_for_review` it first, then ask."
+            ),
+            "{said}"
+        );
     }
 
     /// **The summary check on the evals' own notes** (#1852), run by hand:
@@ -10165,6 +10676,8 @@ mod handing {
             &it.origin,
             Some(yuki()),
             vilago_core::TaskAct::Reassigned {
+                reason: None,
+                from_their_words: false,
                 to: Party::Human {
                     human: HumanId("mia".into()),
                 },
@@ -10701,6 +11214,52 @@ mod waiting_for_a_reply {
             "Is the title \"Spring fair?\"",
             "\u{91d1}\u{66dc}\u{65e5}\u{3068}\u{571f}\u{66dc}\u{65e5}\u{3001}\u{3069}\u{3061}\u{3089}\u{304c}\u{3044}\u{3044}\u{3067}\u{3059}\u{304b}\u{ff1f}",
             "\u{623}\u{64a} \u{64a}\u{648}\u{645} \u{64a}\u{646}\u{627}\u{633}\u{628}\u{643}\u{61f}",
+        ] {
+            let id = working(&t, for_yuki());
+            let said = wait(&work_turn(&root, &id), &id, json!({ "note": ok }));
+            assert!(said.is_ok(), "{ok}: {said:?}");
+        }
+    }
+
+    /// **A wait's note doesn't name a folder path** (#1958, H4): the chat
+    /// shows all of it, and a person can't open any folder. Refused as
+    /// fixable, with the row as it was; a link, an issue number and "and/or"
+    /// are kept.
+    #[test]
+    fn a_waits_note_does_not_name_a_folder_path() {
+        let root = root();
+        let t = Tasks::open(&root).unwrap();
+        let id = working(&t, for_yuki());
+        let c = work_turn(&root, &id);
+        let before = t.all().unwrap().len();
+        for note in [
+            "Is docs/plan.md the one you mean?",
+            "Which one, `src/a.rs` or ~/b.rs?",
+        ] {
+            let (out, code) = Registry::standard().call_coded(
+                &c,
+                "task_act",
+                &json!({"id": id.0, "act": "wait", "note": note}),
+            );
+            let said = out.text();
+            assert!(!out.is_ok(), "{note}: {said}");
+            for want in [
+                "your person can't open",
+                "`send_for_review` it first",
+                "Nothing was done",
+            ] {
+                assert!(said.contains(want), "{note}: wants {want}: {said}");
+            }
+            assert!(
+                vilago_core::runtime::is_fixable(&code.unwrap_or_default()),
+                "{note}"
+            );
+        }
+        assert_eq!(t.all().unwrap().len(), before, "the row is as it was");
+        assert_eq!(t.row(&id).unwrap().unwrap().state, State::Claimed);
+        for ok in [
+            "Is the plan at https://garden.example/docs/plan the one you mean?",
+            "Is #1958 the one, and/or the one before it?",
         ] {
             let id = working(&t, for_yuki());
             let said = wait(&work_turn(&root, &id), &id, json!({ "note": ok }));
@@ -11975,5 +12534,206 @@ mod tags_on_tasks {
             .find(|r| r.parent.as_ref() == Some(&item.id))
             .expect("its child");
         assert_eq!(child.tags, tags(&["parents"]));
+    }
+}
+
+/// **Two work turns of one agent at once** (#2256 PR 4, D10): a sibling's
+/// row is refused to this turn's `task_act` but for a note, and two raises
+/// of one pointer at once are told of each other.
+#[cfg(test)]
+mod siblings_at_once {
+    use crate::tests::{ctx_in, root};
+    use crate::*;
+    use serde_json::json;
+    use vilago_core::{ConvId, HumanId, Party, Pointer, State, TaskId, Tasks};
+
+    fn j1() -> Party {
+        Party::Agent {
+            instance: InstanceKey::new("yuki", "j1"),
+        }
+    }
+
+    /// A row of Yuki's for j1 in `room`, on `pointer`, claimed.
+    fn row(t: &Tasks, room: &str, pointer: &str) -> TaskId {
+        let id = t
+            .create(vilago_core::NewRow {
+                conv: ConvId(room.into()),
+                by: Some(Party::Human {
+                    human: HumanId("yuki".into()),
+                }),
+                verb: vilago_core::Verb::Do,
+                pointer: Pointer::new(pointer).unwrap(),
+                to: j1(),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        t.append(&id, &ConvId(room.into()), Some(j1()), TaskAct::Claimed)
+            .unwrap();
+        id
+    }
+
+    /// j1's work turn on `own` in `room`, while its other turns run `beside`.
+    fn turn_on(root: &std::path::Path, room: &str, own: &TaskId, beside: Vec<TaskId>) -> ToolCtx {
+        let mut c = ctx_in(root, "j1", room, Requester::Owner);
+        c.task = Some(own.clone());
+        c.siblings = Some(std::sync::Arc::new(move || beside.clone()));
+        c
+    }
+
+    fn act(c: &ToolCtx, id: &TaskId, act: &str, note: &str) -> String {
+        Registry::standard()
+            .call_coded(
+                c,
+                "task_act",
+                &json!({"id": id.0, "act": act, "note": note}),
+            )
+            .0
+            .text()
+            .to_string()
+    }
+
+    /// **A sibling's row is refused, and a note on it goes through** (D10):
+    /// close, fail, decline, cancel, claim, move, wait and stop on a row j1's
+    /// other turn runs are each refused, saying to add a note instead, and
+    /// the row is as it was. A note is added. Its own row is still its to
+    /// close. Move, wait and stop are j2's shoulds on #2293 (PR 5).
+    #[test]
+    fn a_siblings_row_is_refused_but_a_note_on_it_goes_through() {
+        let root = root();
+        let t = Tasks::open(&root).unwrap();
+        let (mine, theirs) = (row(&t, "crew", "a.md"), row(&t, "crew", "b.md"));
+        let c = turn_on(&root, "crew", &mine, vec![theirs.clone()]);
+        for a in [
+            "close", "fail", "decline", "cancel", "claim", "move", "wait", "stop",
+        ] {
+            let said = Registry::standard()
+                .call_coded(
+                    &c,
+                    "task_act",
+                    &json!({"id": theirs.0, "act": a, "note": "done", "to": "j2"}),
+                )
+                .0
+                .text()
+                .to_string();
+            assert!(
+                said.contains(&format!(
+                    "#{} is being worked by your other turn: add a note instead.",
+                    theirs.0
+                )),
+                "{a}: {said}"
+            );
+        }
+        assert_eq!(t.row(&theirs).unwrap().unwrap().state, State::Claimed);
+        let said = act(&c, &theirs, "note", "I changed docs/plan.md too");
+        assert!(!said.contains("being worked by"), "{said}");
+        assert!(
+            t.row(&theirs)
+                .unwrap()
+                .unwrap()
+                .lines(20)
+                .iter()
+                .any(|n| n.text.contains("docs/plan.md")),
+            "the note is on the sibling's row"
+        );
+        let said = act(&c, &mine, "close", "done");
+        assert!(!said.contains("being worked by"), "{said}");
+        assert_eq!(t.row(&mine).unwrap().unwrap().state, State::Closed);
+    }
+
+    /// **Stop asks which when the words fit more than one** (D6; #2256 PR
+    /// 5): at `"slots"` an agent runs several rows at once, in one chat
+    /// too, and "stop" alone fits each. `task_act` says to ask which, and
+    /// that "stop everything" stops each of the agent's rows in the chat;
+    /// and that a stat pauses one row, only when its agent has no room.
+    #[test]
+    fn task_act_says_to_ask_which_before_stopping_one_of_several() {
+        let d = super::task_act_tool().description;
+        assert!(
+            d.contains(
+                "When their words fit more than one task you are running, ask which before \
+                 stopping any; \"stop everything\" stops each of yours in this chat."
+            ),
+            "{d}"
+        );
+        assert!(
+            d.contains(
+                "stat starts it at once, pausing one task that agent runs if it has no room \
+                 for another"
+            ),
+            "{d}"
+        );
+    }
+
+    /// **Raising says to order rows with `after`** (D10, "Order"): on both
+    /// tools that raise rows, and kept for a routed agent.
+    #[test]
+    fn the_tools_say_to_use_after_even_for_a_row_from_the_same_message() {
+        const SENTENCE: &str =
+            "Use `after` when this must wait for another row, even one from the same message.";
+        for t in [super::assign_task_tool(), super::take_on_tool()] {
+            assert!(
+                t.description.contains(SENTENCE),
+                "{}: {}",
+                t.name,
+                t.description
+            );
+            let routed = crate::routed::routed_def(&t);
+            assert!(
+                routed.description.contains(SENTENCE),
+                "{}: {}",
+                t.name,
+                routed.description
+            );
+        }
+    }
+
+    /// **Two raises of one pointer at once are told of each other** (section
+    /// 10's test 9; D10, "Duplicates"): two turns of j1's take on
+    /// `src/game/` at the same moment, in two chats. The store's lock orders
+    /// them, so both rows stand and exactly the second is given the heads-up
+    /// naming the first.
+    #[test]
+    fn two_raises_of_one_pointer_at_once_get_the_heads_up() {
+        let root = root();
+        let rooms = ["room-a", "room-b"];
+        let at_once = std::sync::Barrier::new(rooms.len());
+        let said: Vec<String> = std::thread::scope(|s| {
+            let runs: Vec<_> = rooms
+                .iter()
+                .map(|room| {
+                    let c = ctx_in(&root, "j1", room, Requester::Owner);
+                    let at_once = &at_once;
+                    s.spawn(move || {
+                        at_once.wait();
+                        Registry::standard()
+                            .call_coded(
+                                &c,
+                                "take_on",
+                                &json!({"title": format!("fix it from {room}"), "pointer": "src/game/"}),
+                            )
+                            .0
+                            .text()
+                            .to_string()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let rows = Tasks::open(&root).unwrap().rows().unwrap();
+        assert_eq!(rows.len(), 2, "both stand: {said:?}");
+        let warned: Vec<&String> = said.iter().filter(|s| s.contains("Heads up: #")).collect();
+        assert_eq!(warned.len(), 1, "exactly the second is told: {said:?}");
+        assert!(
+            rows.iter()
+                .any(|r| warned[0].contains(&format!("Heads up: #{},", r.id.0))),
+            "the heads-up names the other row: {}",
+            warned[0]
+        );
+        assert!(
+            warned[0].contains("in another chat, is yours too, on src/game/"),
+            "{}",
+            warned[0]
+        );
     }
 }

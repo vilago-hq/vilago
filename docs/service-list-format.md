@@ -188,3 +188,32 @@ already judged (#2109).
 `published::tests::the_built_in_lists_serial_moves_with_it` pins a hash of
 the built-in entries and local servers beside `SERIAL`, so a catalog change
 fails it until both move.
+
+## Pasted keys
+
+For a pasted key, the built-in schema 3 store descriptions also identify
+covered API hosts. The proxy checks the actual host, independently of how
+the connection was named or linked. Each pasted value must have one listed
+route and field, the exact sibling condition and the indicated name. An
+ordinary variable can be read back. A missing or different type, a public
+route such as DNS, or any undescribed destination on a covered API host
+stops the entire paste before a card or a send. Ordinary requests and
+transfers from saved connections keep their existing rules.
+
+- Cloudflare Pages accepts only preview and production variables marked
+  `secret_text`. Workers requires that same type on its named secret.
+- DigitalOcean App Platform accepts only `SECRET` values at the listed
+  app and component environment paths.
+- Removing a store disables that route without removing host coverage.
+  These rules reuse the shipped descriptions. No signed bytes change.
+- An unfamiliar API host still gets a warning. A listed field also gets
+  a warning until independently checked. The service can retain a copy
+  and return it later. This check does not filter subsequent reads or
+  protect service logs or deployed code.
+
+The sealed card applies to one exact send. Each send checks current
+fields before spending the approval. A paste binds the body, original
+headers, offer and policy version. Change the policy version when the
+approval meaning changes. Only a local receipt comes back from this
+write, including on provider error. Check an uncertain outcome at the
+service before retrying.

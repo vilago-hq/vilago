@@ -55,6 +55,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use vilago_core::HumanId;
 
+mod attachments;
 mod check;
 mod copying;
 
@@ -857,6 +858,9 @@ struct Readers {
     /// **When each account, by its key, was last synced for a look**
     /// (#2022): at most once a [`FRESH_FOR`] ([`sync_first`]).
     synced_for_a_look: Mutex<HashMap<String, u64>>,
+    /// **What the tick knows of the reader being down** (#2167;
+    /// [`keep_reading`]).
+    kept_up: Mutex<KeptUp>,
 }
 
 fn readers(home: &Path) -> &'static Readers {
@@ -896,9 +900,25 @@ pub fn asked_about(home: &Path) -> Vec<HumanId> {
         .collect()
 }
 
+/// Tests: SQLite started, once, on the test's own thread. SQLCipher 4.20
+/// (dc-core 2.72's) seeds OpenSSL's random generator the first time SQLite
+/// starts in a process. The reader thread a test leaves behind (`keep_syncing`)
+/// can be that first time, as the test binary exits and OpenSSL is torn down
+/// under it: SIGSEGV after "ok" (MEASURED: 4 of 12 runs of `mail_read::`, in
+/// its purge tests, with a trace through `sqlcipher_extra_init` into OpenSSL's
+/// `RAND_bytes_ex`).
+#[cfg(any(test, feature = "test-support"))]
+fn start_sqlite_for_test() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rusqlite::Connection::open_in_memory();
+    });
+}
+
 /// Tests: the accounts and the mxr binary for the install at `home`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_up_for_test(home: &Path, accounts: Vec<Account>, mxr: PathBuf) {
+    start_sqlite_for_test();
     test_map(home)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -910,6 +930,7 @@ pub fn set_up_for_test(home: &Path, accounts: Vec<Account>, mxr: PathBuf) {
 /// update's holds move it.
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_up_by_mise_for_test(home: &Path, accounts: Vec<Account>, mise: &Path, spec: &str) {
+    start_sqlite_for_test();
     test_map(home)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1090,6 +1111,16 @@ pub enum Req<'a> {
     GetBody {
         message_id: &'a str,
     },
+    GetAttachmentTransferMetadata {
+        message_id: &'a str,
+        attachment_id: &'a str,
+    },
+    ReadAttachmentChunk {
+        message_id: &'a str,
+        attachment_id: &'a str,
+        offset: u64,
+        length: u32,
+    },
     SyncNow {
         account_id: &'a str,
     },
@@ -1126,6 +1157,22 @@ impl Req<'_> {
                 json!({"cmd": "GetEnvelope", "message_id": message_id})
             }
             Req::GetBody { message_id } => json!({"cmd": "GetBody", "message_id": message_id}),
+            Req::GetAttachmentTransferMetadata {
+                message_id,
+                attachment_id,
+            } => json!({
+                "cmd": "GetAttachmentTransferMetadata",
+                "message_id": message_id, "attachment_id": attachment_id,
+            }),
+            Req::ReadAttachmentChunk {
+                message_id,
+                attachment_id,
+                offset,
+                length,
+            } => json!({
+                "cmd": "ReadAttachmentChunk", "message_id": message_id,
+                "attachment_id": attachment_id, "offset": offset, "length": length,
+            }),
             // `background`: answered once the sync has started, so a read
             // is not held behind it on the one connection.
             Req::SyncNow { account_id } => {
@@ -1428,6 +1475,9 @@ enum Slot {
         accounts: Vec<Account>,
         at: std::time::Instant,
         why: String,
+        /// **How many starts in a row failed** (#2167), this one too: the
+        /// tick waits longer after each ([`start_again_after`]).
+        in_a_row: u32,
     },
 }
 
@@ -1533,6 +1583,7 @@ fn ensure_with(home: &Path, start: StartFn, wait: Duration) -> Result<Arc<Daemon
                 accounts: a,
                 at,
                 why,
+                ..
             }) if *a == accounts && at.elapsed() < RETRY_START_AFTER => {
                 bail!(failed_start(at, why))
             }
@@ -1587,6 +1638,11 @@ fn begin(
     earlier: Option<Arc<Starting>>,
 ) -> Arc<Starting> {
     let handle = Arc::new(Starting::default());
+    // **Failed before, in a row** (#2167): a start that fails too adds one.
+    let failed_before = match all.get(home) {
+        Some(Slot::Failed { in_a_row, .. }) => *in_a_row,
+        _ => 0,
+    };
     let old = all.insert(
         home.to_path_buf(),
         Slot::Starting {
@@ -1645,6 +1701,7 @@ fn begin(
                     accounts,
                     at: std::time::Instant::now(),
                     why: format!("{e:#}"),
+                    in_a_row: failed_before.saturating_add(1),
                 }
             }
         };
@@ -2401,6 +2458,165 @@ fn keep_syncing(home: PathBuf, d: Weak<Daemon>) {
         drop(daemon);
         std::thread::sleep(SYNC_EVERY);
     });
+}
+
+/// **How long mail can't be read before its people are told** (#2167): an
+/// hour, said once in each one's one-to-one, as a copy from the start is
+/// (#2012), and that it's back once it is.
+const DOWN_TOLD_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// What a person is told once mail has been down [`DOWN_TOLD_AFTER`].
+const DOWN: &str = "Your agents can't read your mail just now: the mail reader hasn't been \
+     able to run for over an hour. It keeps trying by itself, and you'll be told when it's back.";
+
+/// What a person is told once mail has been down [`DOWN_TOLD_AFTER`], while
+/// mxr's lease is held for maintenance ([`lease_held`]).
+const DOWN_PAUSED: &str = "Your agents can't read your mail just now: the mail reader has been \
+     paused for maintenance for over an hour. It starts again by itself once the pause ends, \
+     and you'll be told when it's back.";
+
+/// What a person told mail was down is told once it's back.
+const BACK: &str = "The mail reader is running again and catching up on what came meanwhile: \
+     your agents can read your mail.";
+
+/// **A gap between the tick's looks that starts the down clock again**
+/// (#2167): the tick looks every 30 seconds while mail is linked, so one this
+/// long means it was unlinked meanwhile, or the harness wasn't running, and
+/// the reader being down before isn't counted on.
+const LOOKS_LAPSE: Duration = SYNC_EVERY;
+
+/// **What the tick knows of the reader being down** (#2167): since when it
+/// hasn't run, when it last looked, and who was told mail can't be read.
+#[derive(Default)]
+struct KeptUp {
+    down_since: Option<std::time::Instant>,
+    looked: Option<std::time::Instant>,
+    told: Vec<HumanId>,
+}
+
+/// **How long the tick waits after the `n`th failed start in a row** before
+/// it starts the reader again (#2167): [`RETRY_START_AFTER`], doubled each
+/// time, and never over [`SYNC_EVERY`], so a reader that can run again does
+/// within one.
+fn start_again_after(n: u32) -> Duration {
+    RETRY_START_AFTER
+        .saturating_mul(1 << n.saturating_sub(1).min(4))
+        .min(SYNC_EVERY)
+}
+
+/// **Whether mxr's lease beside `data` is held for its offline maintenance**
+/// (#2167): exclusively, as deploy's pause holds it (`deploy/mxr-move.sh`),
+/// so every start of the reader is refused -- "Workspace is held by offline
+/// maintenance". Asked as mxr asks it as it starts, a shared flock not
+/// waited for, and let go at once; never made here, and only while no reader
+/// runs, which holds it shared.
+fn lease_held(data: &Path) -> bool {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Ok(lease) = mxr_lease_path(data) else {
+        return false;
+    };
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lease)
+    else {
+        return false;
+    };
+    // SAFETY: flock(2) on a descriptor this function holds; what it takes is
+    // let go when `f` closes, here.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
+}
+
+/// **Mail's reader kept running** (#2167), on the harness's tick, while
+/// mail is linked: a reader stopped from outside -- deploy's pause stops it
+/// as the harness does, its group sent SIGTERM -- isn't started again until
+/// something asks for mail, and nothing syncs meanwhile. So, at each look:
+/// - **Running**: nothing, and anyone told it was down is told it's back.
+/// - **Starting**: nothing; the start is its own, a boot's, an ask's, or a
+///   restart on a new mxr's ([`restart_on_a_new_mxr`]), and isn't fought.
+/// - **Stopped, or never started**: started again, as an ask starts it, and
+///   its first sync goes at once ([`keep_syncing`]) -- unless mxr's lease is
+///   held for maintenance ([`lease_held`]), which refuses it; or mxr is
+///   being installed, which fails it; or a start failed, and the next waits
+///   ([`start_again_after`]). Each is looked at again at the next tick.
+/// - **Nobody to read for** (Disconnect of the last account): nothing.
+///
+/// What's down an hour or more ([`DOWN_TOLD_AFTER`]) is said once to each
+/// person whose mail it reads, and that it's back once it is: these, to
+/// say in each one's one-to-one.
+pub fn keep_reading(home: &Path) -> Vec<(HumanId, String)> {
+    keep_reading_with(home, start)
+}
+
+/// [`keep_reading`], starting with `start`.
+fn keep_reading_with(home: &Path, start: StartFn) -> Vec<(HumanId, String)> {
+    let now = std::time::Instant::now();
+    // Not waited for: Disconnect holds it for seconds, and the tick mustn't.
+    // The next tick looks.
+    let mut all = match daemons(home).try_lock() {
+        Ok(all) => all,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let mut up = readers(home)
+        .kept_up
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if matches!(all.get(home), Some(Slot::Running(d)) if d.alive()) {
+        let told = std::mem::take(&mut up.told);
+        *up = KeptUp {
+            looked: Some(now),
+            ..KeptUp::default()
+        };
+        return told.into_iter().map(|p| (p, BACK.to_string())).collect();
+    }
+    if up
+        .looked
+        .is_some_and(|t| now.saturating_duration_since(t) > LOOKS_LAPSE)
+    {
+        up.down_since = None;
+    }
+    up.looked = Some(now);
+    let accounts = accounts(home);
+    if accounts.is_empty() {
+        *up = KeptUp {
+            looked: Some(now),
+            ..KeptUp::default()
+        };
+        return Vec::new();
+    }
+    let down_since = *up.down_since.get_or_insert(now);
+    let held = lease_held(&dirs(home).data);
+    let now_starts = match all.get(home) {
+        Some(Slot::Starting { .. }) => false,
+        _ if held || crate::captools::installing(home) => false,
+        Some(Slot::Failed {
+            accounts: a,
+            at,
+            in_a_row,
+            ..
+        }) => *a != accounts || now.saturating_duration_since(*at) >= start_again_after(*in_a_row),
+        Some(Slot::Running(_)) | None => true,
+    };
+    if now_starts {
+        begin(&mut all, home, accounts.clone(), start, None);
+    }
+    if !up.told.is_empty() || now.saturating_duration_since(down_since) < DOWN_TOLD_AFTER {
+        return Vec::new();
+    }
+    let mut people: Vec<HumanId> = accounts
+        .iter()
+        .filter_map(|a| match &a.source {
+            Source::Imap { person, .. } => Some(person.clone()),
+            Source::Fake => None,
+        })
+        .collect();
+    people.sort_by(|a, b| a.0.cmp(&b.0));
+    people.dedup();
+    up.told = people.clone();
+    let said = if held { DOWN_PAUSED } else { DOWN };
+    people.into_iter().map(|p| (p, said.to_string())).collect()
 }
 
 /// **The reader for `home`, if it's running now**: none is started for it.
@@ -3294,6 +3510,11 @@ fn answer_in(conn: &Conn, mine: &[(String, String)], ask: vilago_tools::MailAsk)
             MailAsk::Read { message_id } => read_in(conn, one, &message_id),
             MailAsk::SearchJson { query, limit } => search_json_in(conn, one, &query, limit),
             MailAsk::Body { message_id } => body_json_in(conn, one, &message_id),
+            MailAsk::SaveAttachment {
+                message_id,
+                index,
+                room,
+            } => attachments::save(conn, mine, &message_id, index, &room),
             MailAsk::Status => status_json_in(conn, one),
         };
     }
@@ -3358,6 +3579,11 @@ fn answer_in(conn: &Conn, mine: &[(String, String)], ask: vilago_tools::MailAsk)
             Some((_, id)) => body_json_in(conn, id, &message_id),
             None => body_json_in(conn, &mine[0].1, &message_id),
         },
+        MailAsk::SaveAttachment {
+            message_id,
+            index,
+            room,
+        } => attachments::save(conn, mine, &message_id, index, &room),
         MailAsk::Status => {
             let mut total = 0;
             let (mut accounts, mut statuses) = (Vec::new(), Vec::new());
@@ -3939,9 +4165,9 @@ fn read_in(conn: &Conn, account: &str, message_id: &str) -> Result<String> {
             None => "(no text)".to_string(),
         },
     };
-    let attachments = b["attachments"].as_array().map_or(0, Vec::len);
+    let attachments = attachments::listing(&b["attachments"]);
     let mut out = format!(
-        "{STRANGERS}\n\nFrom: {}\nTo: {}\nCc: {}\nDate: {}\nSubject: {}\nAttachments: {attachments}\n\n",
+        "{STRANGERS}\n\nFrom: {}\nTo: {}\nCc: {}\nDate: {}\nSubject: {}\n{attachments}\n\n",
         address(&e["from"]),
         addresses(&e["to"]),
         addresses(&e["cc"]),
@@ -6321,7 +6547,7 @@ mod tests {
 python3 -c 'import tomllib' 2> /dev/null || {
   echo "this stand-in mxr needs python3 3.11 or later (tomllib), and there is none here" >&2
   exit 97
-}
+  }
 if [ "$1" = config ]; then
   exec python3 -c '
 import json, os, tomllib
@@ -7014,6 +7240,345 @@ while True:
             handle.cancel();
         }
         test_map(&home).lock().unwrap().remove(&home);
+    }
+
+    /// **What each reader [`a_process`] started was sent** (#2167), by home:
+    /// one list a start.
+    #[allow(clippy::type_complexity)]
+    static SENT_BY_START: Mutex<Vec<(PathBuf, Arc<Mutex<Vec<Value>>>)>> = Mutex::new(Vec::new());
+
+    /// **A reader whose daemon is a process of its own** (#2167): `sleep`, in
+    /// a group of its own as mxr is, so it can be stopped from outside as
+    /// deploy's pause stops it; on its connection a stand-in that answers
+    /// everything and records it; and its accounts held as mxr's own fake
+    /// ones, so no look is asked of the stand-in before a sync.
+    fn a_process(home: &Path, accounts: Vec<Account>, _: &Starting) -> Result<Daemon> {
+        use std::os::unix::process::CommandExt as _;
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()?;
+        let group = vilago_core::children::SPAWNED.hold(child.id() as i32);
+        let (conn, seen) = stand_in(|_| Some(ok(json!({"kind": "Ack"}))));
+        SENT_BY_START
+            .lock()
+            .unwrap()
+            .push((home.to_path_buf(), seen));
+        let ids = accounts
+            .iter()
+            .map(|a| (a.key.clone(), format!("id-{}", a.key)))
+            .collect();
+        let accounts = accounts
+            .into_iter()
+            .map(|a| Account {
+                source: Source::Fake,
+                ..a
+            })
+            .collect();
+        Ok(Daemon {
+            conn,
+            child: Mutex::new(child),
+            accounts,
+            ids,
+            _group: group,
+        })
+    }
+
+    /// The commands each start of a reader at `home` by [`a_process`] was
+    /// sent, in order.
+    fn sent_by_start(home: &Path) -> Vec<Vec<String>> {
+        SENT_BY_START
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(h, _)| h == home)
+            .map(|(_, s)| {
+                s.lock()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p["cmd"].as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// **`f`, waited for up to `within`**: every wait in these tests has a
+    /// deadline.
+    fn by(within: Duration, mut f: impl FnMut() -> bool) -> bool {
+        let until = std::time::Instant::now() + within;
+        loop {
+            if f() {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the reader at `home` is running, its process alive.
+    fn runs(home: &Path) -> bool {
+        running(home).is_some_and(|d| d.alive())
+    }
+
+    /// The reader at `home` and what was kept of it, gone.
+    fn done_with(home: &Path) {
+        if let Some(Slot::Starting { handle, .. }) = daemons(home).lock().unwrap().remove(home) {
+            handle.cancel();
+        }
+        test_map(home).lock().unwrap().remove(home);
+        SENT_BY_START.lock().unwrap().retain(|(h, _)| h != home);
+    }
+
+    /// **A reader killed from outside runs, and syncs, again at the tick's
+    /// next look** (#2167): deploy's pause stopped it as the harness does,
+    /// its group sent SIGTERM, and nothing asked for mail after the pause
+    /// lifted -- on base, 31 minutes without a sync. The tick looks every
+    /// 30 s, and a reader's first sync goes as it starts: here both are
+    /// waited for 10 s, the interval shortened.
+    #[test]
+    fn a_reader_killed_from_outside_runs_and_syncs_again_at_the_next_look() {
+        let (home, _, _) = a_reader_starting("vilago-mail-killed");
+        ensure_with(&home, a_process, Duration::from_secs(10)).unwrap();
+        let synced = |n: usize| {
+            sent_by_start(&home)
+                .get(n)
+                .is_some_and(|s| s.iter().any(|c| c == "SyncNow"))
+        };
+        assert!(
+            by(Duration::from_secs(10), || synced(0)),
+            "{:?}",
+            sent_by_start(&home)
+        );
+        assert!(keep_reading_with(&home, a_process).is_empty());
+        let pid = running(&home).unwrap().child.lock().unwrap().id() as i32;
+        // SAFETY: kill(2) on the group of the test's own reader, which it
+        // leads -- as deploy's pause stops it.
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+        assert!(
+            by(Duration::from_secs(10), || !runs(&home)),
+            "it didn't stop"
+        );
+        let again = by(Duration::from_secs(10), || {
+            let said = keep_reading_with(&home, a_process);
+            assert!(said.is_empty(), "{said:?}");
+            runs(&home) && synced(1)
+        });
+        assert!(
+            again,
+            "not running and synced again: {:?}",
+            sent_by_start(&home)
+        );
+        assert_eq!(
+            sent_by_start(&home).len(),
+            2,
+            "started again more than once"
+        );
+        done_with(&home);
+    }
+
+    /// **A held lease is waited out, and not reported** (#2167): while
+    /// deploy's pause holds mxr's lease, mxr refuses every start of the
+    /// reader, as expected. None is begun, no start fails, and nobody is told,
+    /// for as long as mail has been down less than an hour. Once the lease is
+    /// let go, the next look starts the reader.
+    #[test]
+    fn a_held_lease_is_waited_out_and_not_reported() {
+        use std::os::fd::AsRawFd as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        fn counted(home: &Path, accounts: Vec<Account>, s: &Starting) -> Result<Daemon> {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            a_process(home, accounts, s)
+        }
+        let (home, _, _) = a_reader_starting("vilago-mail-held");
+        let d = dirs(&home);
+        std::fs::create_dir_all(&d.harness).unwrap();
+        let pause = std::fs::File::open(mxr_lease(&d.data).unwrap()).unwrap();
+        // SAFETY: flock(2) on a descriptor this test holds, as deploy's
+        // pause holds the lease; let go as it closes.
+        let took = unsafe { libc::flock(pause.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(took, 0, "the test couldn't take the lease");
+        assert!(lease_held(&d.data));
+        for _ in 0..5 {
+            let said = keep_reading_with(&home, counted);
+            assert!(said.is_empty(), "{said:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Down 59 minutes, through the pause: still not said.
+        readers(&home).kept_up.lock().unwrap().down_since =
+            std::time::Instant::now().checked_sub(Duration::from_secs(59 * 60));
+        let said = keep_reading_with(&home, counted);
+        assert!(said.is_empty(), "{said:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            STARTS.load(Ordering::SeqCst),
+            0,
+            "started against the pause"
+        );
+        assert!(
+            daemons(&home).lock().unwrap().get(&home).is_none(),
+            "a start was tried and failed"
+        );
+        drop(pause);
+        assert!(!lease_held(&d.data));
+        let ran = by(Duration::from_secs(10), || {
+            let said = keep_reading_with(&home, counted);
+            assert!(said.is_empty(), "{said:?}");
+            runs(&home)
+        });
+        assert!(ran, "not started once the pause was lifted");
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+        done_with(&home);
+    }
+
+    /// **A reader stopped on purpose isn't fought** (#2167): Disconnect of
+    /// the last account stops it and leaves nobody to read for, so none is
+    /// started and nobody told, however long. And a start the harness began
+    /// itself -- a restart on a new mxr ([`restart_on_a_new_mxr`]), which
+    /// stops the one running first -- is left to run, not cancelled for one
+    /// of the tick's.
+    #[test]
+    fn a_reader_stopped_on_purpose_isnt_fought() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+        fn counted(home: &Path, accounts: Vec<Account>, s: &Starting) -> Result<Daemon> {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            a_process(home, accounts, s)
+        }
+        fn on_a_new_mxr(_: &Path, _: Vec<Account>, s: &Starting) -> Result<Daemon> {
+            RESTARTS.fetch_add(1, Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while !s.cancelled() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bail!("its store took too long")
+        }
+        // Disconnect.
+        let (home, yuki, yukis) = a_reader_starting("vilago-mail-on-purpose");
+        ensure_with(&home, counted, Duration::from_secs(10)).unwrap();
+        forgetting_account(&home, &yuki, &yukis, || {
+            crate::connections::unlink(&home, &yuki, crate::connections::Service::Google, &yukis.id)
+                .map(|_| ())
+        })
+        .unwrap();
+        // Its accounts as they are now: none.
+        test_map(&home).lock().unwrap().remove(&home);
+        assert!(accounts(&home).is_empty());
+        for _ in 0..5 {
+            let said = keep_reading_with(&home, counted);
+            assert!(said.is_empty(), "{said:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        readers(&home).kept_up.lock().unwrap().down_since =
+            std::time::Instant::now().checked_sub(Duration::from_secs(2 * 60 * 60));
+        let said = keep_reading_with(&home, counted);
+        assert!(said.is_empty(), "{said:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1, "started after Disconnect");
+        assert!(daemons(&home).lock().unwrap().get(&home).is_none());
+        done_with(&home);
+        // A restart on a new mxr, begun as it begins it.
+        let (home, _, _) = a_reader_starting("vilago-mail-on-purpose-restart");
+        let handle = {
+            let mut all = daemons(&home).lock().unwrap();
+            begin(&mut all, &home, accounts(&home), on_a_new_mxr, None)
+        };
+        for _ in 0..5 {
+            let said = keep_reading_with(&home, counted);
+            assert!(said.is_empty(), "{said:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!handle.cancelled(), "the restart was cancelled");
+        assert!(
+            matches!(daemons(&home).lock().unwrap().get(&home),
+                Some(Slot::Starting { handle: h, .. }) if Arc::ptr_eq(h, &handle)),
+            "the restart was replaced"
+        );
+        assert_eq!(RESTARTS.load(Ordering::SeqCst), 1);
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1, "the tick started one too");
+        done_with(&home);
+    }
+
+    /// **A reader that can't start is tried less often, and its person told
+    /// once, after an hour** (#2167): each start that fails in a row waits
+    /// longer for the next -- 5, 10, then 15 minutes, never over one sync's
+    /// interval -- and once mail has been down an hour its person is told,
+    /// once; once it runs again, that it's back, once.
+    #[test]
+    fn a_reader_that_cant_start_backs_off_and_is_said_once_after_an_hour() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        assert_eq!(
+            (1..=5).map(start_again_after).collect::<Vec<_>>(),
+            [5, 10, 15, 15, 15].map(|m| Duration::from_secs(m * 60))
+        );
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        static OPENS: AtomicBool = AtomicBool::new(false);
+        fn refused(home: &Path, accounts: Vec<Account>, s: &Starting) -> Result<Daemon> {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+            if !OPENS.load(Ordering::SeqCst) {
+                bail!("its store won't open");
+            }
+            a_process(home, accounts, s)
+        }
+        let (home, yuki, _) = a_reader_starting("vilago-mail-backs-off");
+        let failed = || {
+            matches!(
+                daemons(&home).lock().unwrap().get(&home),
+                Some(Slot::Failed { .. })
+            )
+        };
+        let failed_ago = |ago: Duration| {
+            if let Some(Slot::Failed { at, .. }) = daemons(&home).lock().unwrap().get_mut(&home) {
+                *at = std::time::Instant::now().checked_sub(ago).unwrap();
+            }
+        };
+        assert!(keep_reading_with(&home, refused).is_empty());
+        assert!(by(Duration::from_secs(10), failed), "it wasn't started");
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+        for (n, minutes) in [(1, 5), (2, 10), (3, 15), (4, 15)] {
+            let wait = Duration::from_secs(minutes * 60);
+            failed_ago(wait - Duration::from_secs(5));
+            let said = keep_reading_with(&home, refused);
+            assert!(said.is_empty(), "{said:?}");
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                STARTS.load(Ordering::SeqCst),
+                n,
+                "started again within {minutes} minutes of failing {n} times"
+            );
+            failed_ago(wait);
+            let said = keep_reading_with(&home, refused);
+            assert!(said.is_empty(), "{said:?}");
+            assert!(
+                by(Duration::from_secs(10), || STARTS.load(Ordering::SeqCst)
+                    == n + 1
+                    && failed()),
+                "not started again {minutes} minutes after failing {n} times"
+            );
+        }
+        // Down an hour: told, once.
+        readers(&home).kept_up.lock().unwrap().down_since =
+            std::time::Instant::now().checked_sub(DOWN_TOLD_AFTER);
+        let said = keep_reading_with(&home, refused);
+        assert_eq!(said, [(yuki.clone(), DOWN.to_string())]);
+        let said = keep_reading_with(&home, refused);
+        assert!(said.is_empty(), "said twice: {said:?}");
+        // It runs again: told so, once.
+        OPENS.store(true, Ordering::SeqCst);
+        failed_ago(SYNC_EVERY);
+        let mut back = Vec::new();
+        let ran = by(Duration::from_secs(10), || {
+            back.extend(keep_reading_with(&home, refused));
+            runs(&home) && !back.is_empty()
+        });
+        assert!(ran, "not running again, or not said: {back:?}");
+        assert_eq!(back, [(yuki.clone(), BACK.to_string())]);
+        let said = keep_reading_with(&home, refused);
+        assert!(said.is_empty(), "said twice: {said:?}");
+        done_with(&home);
     }
 
     /// A new password from a new Setup card changes the account, so the

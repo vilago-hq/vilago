@@ -657,7 +657,7 @@ pub(crate) fn rows_prompt_for_message(
     };
     // **And the calls it asked for, read from `calls.jsonl`** (#1118): asked
     // to be rung, the reply rings them, and a row for it would only be a
-    // second record of the call -- one whose work turn can't ring.
+    // second record of the call.
     let rung = if rung.is_empty() {
         String::new()
     } else {
@@ -986,7 +986,7 @@ pub(crate) async fn note_the_call(
     // **Marked as having read what others wrote, if the call did** (j2 on
     // #1895): a jotting the call made after reading mail is the call's
     // words, not the caller's.
-    let rows_turn = vilago_core::TurnId::generated("call-note");
+    let rows_turn = vilago_core::TurnId::call();
     if call.read_others {
         crate::held::read_untrusted_in(home, &rows_turn);
     }

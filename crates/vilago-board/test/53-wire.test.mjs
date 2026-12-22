@@ -28,7 +28,7 @@ test('the rows in the facts are drawn', () => {
 });
 test('a card told it was replaced says so, sends nothing, and takes no more facts', () => {
   const run = loadCard([facts([row('t1')]), REPLACED]);
-  assert.ok(run.text().includes('replaced by a newer one'), run.text());
+  assert.ok(run.text().includes('This copy stopped updating.'), run.text());
   assert.equal(run.sent.length, 0, 'the harness already knows');
   run.arrive(facts([row('t9', { pointer: 'late/' })]));
   assert.ok(!run.text().includes('late/'), 'a replaced card draws nothing new');
@@ -38,24 +38,24 @@ test('a card from before v0.05 told it was replaced clears its rows, says so, an
   // Its page writes markup, as the cards before Preact did (`old`).
   const run = loadCard([facts([row('t1')], { v: 4 }), REPLACED], { page: BEFORE, old: true });
   const t = run.text();
-  assert.ok(t.includes('replaced by a newer one'), t);
+  assert.ok(t.includes('This copy stopped updating.'), t);
   assert.ok(!t.includes('docs/plan.md'), t);
   assert.equal(run.sent.length, 0, 'no version_mismatch');
 });
 test('a card sent facts newer than itself reports it once, says a new board is on its way, and shows the replaced screen once the harness says so', () => {
   const run = loadCard([facts([row('t1')], { v: 99 })]);
-  assert.deepEqual(payloads(run.sent), [{ type: 'version_mismatch', appVersion: 50, serverVersion: 99 }]);
+  assert.deepEqual(payloads(run.sent), [{ type: 'version_mismatch', appVersion: 51, serverVersion: 99 }]);
   // **On its way, not replaced** (#1797): nothing has been sent yet, so no
-  // "scroll down" to a card that does not exist.
+  // directions to a card that does not exist.
   assert.ok(run.text().includes('A newer Vilago app is on its way'), run.text());
-  assert.ok(!run.text().includes('Scroll down for the current card'), run.text());
+  assert.ok(!run.text().includes('open the newest Vilago below'), run.text());
   run.arrive(facts([row('t1')], { v: 100 }));
   assert.equal(run.sent.length, 1, 'once');
   // Then replaced:true switches it to the replaced screen (#1797): the one
   // update a frozen card still takes.
   run.arrive(REPLACED);
-  assert.ok(run.text().includes('replaced by a newer one'), run.text());
-  assert.ok(run.text().includes('Scroll down for the current card'), run.text());
+  assert.ok(run.text().includes('This copy stopped updating.'), run.text());
+  assert.ok(run.text().includes('open the newest Vilago below'), run.text());
 });
 test('a card that finds itself out of date after drawing rows stays on the on-its-way screen', () => {
   // Rows first, as a real log has them: their paint is queued, and must not
@@ -165,7 +165,7 @@ test("a member's replaced, version stamp, refusal, envoy notes and own-kind fact
   ], { ...asYuki, page: KEYED_GROUP, crypto: true });
   const t = unescape(run.text());
   assert.ok(t.includes('still the board'), t);
-  for (const forged of ['replaced by a newer one', 'a member refused it', 'past the kind branches']) {
+  for (const forged of ['This copy stopped updating.', 'a member refused it', 'past the kind branches']) {
     assert.ok(!t.includes(forged), forged + ': ' + t);
   }
   assert.equal(run.ev('OUTDATED'), false);
@@ -213,7 +213,7 @@ test("a reopened card holds what it took, and not a forged facts that came after
   again.arrive(asIs(signUpdate(titled('the real board, again'), 1001, CARD_A)));
   assert.ok(!unescape(again.text()).includes('again'), 'a replay after reopening');
 });
-test("a replay checks only the newest of its facts, and every other signed update (#1065; deploy)", () => {
+test("a replay checks only the newest of its facts, and not a refusal nothing waits for (#1065; deploy; #2221)", () => {
   const replay = Array.from({ length: 30 }, (_, i) => titled('version ' + i));
   replay.push({ type: 'refused', to: 'yuki', row: 't1', text: 'no' });
   const run = loadCard(replay, {
@@ -222,7 +222,7 @@ test("a replay checks only the newest of its facts, and every other signed updat
   });
   const t = unescape(run.text());
   assert.ok(t.includes('version 29') && !t.includes('version 28'), t);
-  assert.equal(run.ev('CHECKS'), 2);
+  assert.equal(run.ev('CHECKS'), 1, 'the newest facts; the refusal is let go unread');
 });
 test("a forged facts behind a real one costs one failed check, and the real one is taken (#1065; deploy)", () => {
   const real = asIs(signUpdate(titled('real six'), 6, CARD_A));
@@ -303,7 +303,7 @@ test("with WebCrypto the replay is checked in order before the card asks for its
   await new Promise((r) => setImmediate(r));
   const t = unescape(run.text());
   assert.ok(t.includes('first') && t.includes('checked in order'), t);
-  assert.equal(payloads(run.sent).find((p) => p.type === 'opened').checks, 'webcrypto');
+  assert.equal(payloads(run.sent).find((p) => p.type === 'opened').checks, 'webcrypto-capped');
   run.arrive(asIs(signUpdate(facts([row('t1', { title: 'forged' })], yukisSeat), 9, CARD_A, OTHER_KEY)));
   await run.settle();
   assert.ok(!unescape(run.text()).includes('forged'), 'WebCrypto refuses another key');
@@ -379,7 +379,7 @@ test('facts naming a newer card draw as before, with an Update line that asks on
   assert.equal(replaced.el('newer').innerHTML, '', 'not on a replaced card');
   const outdated = loadCard([facts([row('t1')], { app: newer, v: 99 })]);
   assert.equal(outdated.el('newer').innerHTML, '', 'nor an outdated one');
-  assert.deepEqual(payloads(outdated.sent), [{ type: 'version_mismatch', appVersion: 50, serverVersion: 99 }],
+  assert.deepEqual(payloads(outdated.sent), [{ type: 'version_mismatch', appVersion: 51, serverVersion: 99 }],
     'which still reports itself');
 });
 // **A kind of update this card doesn't know is ignored** (#1741): a newer

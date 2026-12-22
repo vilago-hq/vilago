@@ -89,6 +89,7 @@ pub const VISITOR_REFUSES: &[&str] = &[
     "sign",
     "verify_signature",
     "read_mail",
+    "save_attachment",
     "search_mail",
     "mail_json",
     "send_mail",
@@ -129,6 +130,7 @@ pub const VISITOR_HOLDS: &[&str] = &[
     "take_on",
     "send_file",
     "send_for_review",
+    "save_attachment",
     "change_icon",
     "schedule_job",
 ];
@@ -267,6 +269,7 @@ pub const REDUCED_REFUSES: &[&str] = &[
     // A watch is the person's own setting, never a ring note's (#1987).
     "watch_group",
     "read_mail",
+    "save_attachment",
     "search_mail",
     "mail_json",
     "read_calendar",
@@ -354,7 +357,7 @@ pub const QUIET_KEEPS_NO_MEMORY: &[&str] = &["remember", "forget"];
 
 /// **And files** (#1933; j2 on #1967): not the room's folder, the share
 /// folder or a picture. Scratch work stays in its workspace, through `run`.
-pub const QUIET_WRITES_NO_FILES: &[&str] = &["write_file", "generate_image"];
+pub const QUIET_WRITES_NO_FILES: &[&str] = &["write_file", "generate_image", "save_attachment"];
 
 /// **What makes a quiet run sign in** (#1933): it reads what it can reach as
 /// it is.
@@ -700,6 +703,7 @@ pub const ENVOY_REFUSES: &[&str] = &[
     "person_tasks",
     "read_calendar",
     "read_mail",
+    "save_attachment",
     "run",
     "search_mail",
     "send_mail",
@@ -862,6 +866,10 @@ pub struct ToolCtx {
     /// `install_tool` records it, so the row waits for the install and is
     /// handed back when it lands; `run`'s missing-command line names it.
     pub task: Option<vilago_core::TaskId>,
+    /// **The rows this agent's other work turns are running now** (#2256 PR
+    /// 4, D10), asked at each call: `task_act` refuses to end or claim one
+    /// of them from this turn. `None` on any turn that isn't a work turn.
+    pub siblings: Option<SiblingsFn>,
     /// **This agent is seated in this chat** (#1372): in it, with its person
     /// there too, as the harness counts it for a work turn's prompt. A work
     /// turn seated in its row's chat sets its jobs there, and one that isn't
@@ -2290,8 +2298,115 @@ pub(crate) fn rel_in_folder<'a>(
     })
 }
 
+impl Folder {
+    /// **The call that names it**, for a refusal to tell an agent.
+    fn flag(self) -> &'static str {
+        match self {
+            Folder::Workspace => "leave out `shared` and `share`",
+            Folder::Room => "pass `shared: true`",
+            Folder::Share => "pass `share: true`",
+        }
+    }
+
+    /// The args that pick it, as [`folder`] reads them.
+    fn args(self) -> Value {
+        match self {
+            Folder::Workspace => serde_json::json!({}),
+            Folder::Room => serde_json::json!({"shared": true}),
+            Folder::Share => serde_json::json!({"share": true}),
+        }
+    }
+}
+
+/// **Where a file is, when the folder a call named has none** (#2279): the
+/// one other folder this agent may reach in THIS chat that has it. Unu wrote
+/// `docs/x.md` with `shared: true` and sent it for review nine times without
+/// the flag, and was told only to "check `shared`".
+///
+/// **Named, never followed**: a path goes exactly where the agent says, so this
+/// is a sentence and nothing is sent or read from the other folder. **Only a
+/// folder it may reach here** -- [`root_rel`] refuses the workspace on a turn
+/// that is cut down and the share folder outside a one-to-one, and those are
+/// skipped, so a group is never told of a share folder. **Exactly one**: with
+/// the file in two other folders nothing is guessed, and `None` leaves the
+/// caller's own text. Opened as the tools open a file, so a link or a folder is
+/// not "there".
+pub(crate) fn where_it_is(ctx: &ToolCtx, args: &Value, rel: &str) -> Option<String> {
+    let (here, _) = folder(ctx, args).ok()?;
+    let there: Vec<Folder> = [Folder::Workspace, Folder::Room, Folder::Share]
+        .into_iter()
+        .filter(|f| *f != here)
+        .filter(|f| {
+            root_rel(ctx, &f.args(), rel).is_ok_and(|(root, at)| {
+                vilago_core::atomic::open_regular_beneath(&root, &at).is_ok()
+            })
+        })
+        .collect();
+    let [there] = there[..] else { return None };
+    let which = if here == Folder::Share {
+        " (`share` is your person's share folder; this room's is `shared`)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "It is in {}, not {}: call again with the same path, and {}{which}",
+        there.named(),
+        here.named(),
+        there.flag(),
+    ))
+}
+
+/// **An absolute path that is inside a folder this agent may reach, as the
+/// relative path and the flag** (#2279). The room's folder, named from `/`,
+/// was refused with "give one relative to your workspace", which sends a
+/// room file to the wrong root. The longest folder that holds it wins, the
+/// workspace only where [`folder`] would open it, and the share folder only
+/// where it is open. A path with `..` in it, or in none of them, is the old
+/// refusal.
+fn absolute_in_a_folder(ctx: &ToolCtx, rel: &str) -> Option<String> {
+    let p = Path::new(rel.trim());
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let mut roots: Vec<(Folder, &Path)> = vec![(Folder::Room, ctx.room.as_path())];
+    if !ctx.cut_down() {
+        roots.push((Folder::Workspace, ctx.workspace.as_path()));
+    }
+    if let Some(s) = &ctx.share {
+        roots.push((Folder::Share, s.as_path()));
+    }
+    let (f, inside) = roots
+        .into_iter()
+        .filter_map(|(f, r)| {
+            let real = r.canonicalize().ok();
+            [Some(r.to_path_buf()), real]
+                .into_iter()
+                .flatten()
+                .find_map(|c| {
+                    p.strip_prefix(&c)
+                        .ok()
+                        .map(|i| (c.components().count(), f, i))
+                })
+        })
+        .max_by_key(|(n, _, _)| *n)
+        .map(|(_, f, i)| (f, i.to_path_buf()))?;
+    let inside = if inside.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        inside.to_string_lossy().into_owned()
+    };
+    Some(format!(
+        "{rel} is in {}: use the path `{inside}` and {}",
+        f.named(),
+        f.flag(),
+    ))
+}
+
 /// Where a file tool's path resolves, in the folder [`folder`] picks.
 fn root_for(ctx: &ToolCtx, args: &Value, rel: &str) -> Result<PathBuf> {
+    if let Some(why) = absolute_in_a_folder(ctx, rel) {
+        return Err(crate::refused(why));
+    }
     match folder(ctx, args)? {
         (Folder::Room, room) => in_room(room, &ctx.instance.agent, &minus_own_inbox(ctx, rel)),
         (_, root) => under(root, rel),
@@ -2415,6 +2530,12 @@ impl ToolCtx {
         Party::Agent {
             instance: self.instance.clone(),
         }
+    }
+
+    /// **Whether another work turn of this agent is running `id`** (#2256
+    /// PR 4, D10): not this turn's own row.
+    pub(crate) fn siblings_run(&self, id: &vilago_core::TaskId) -> bool {
+        self.task.as_ref() != Some(id) && self.siblings.as_ref().is_some_and(|f| f().contains(id))
     }
 
     /// **What this agent may see of the task store** (#1022): every read a
@@ -2700,6 +2821,14 @@ impl ToolCtx {
             && matches!(self.requester, Requester::Other { party: None, .. })
             && self.asked_by.is_some()
             && self.turn.is_message_or_ring()
+    }
+
+    /// Called by both transports before dispatch. Hold through delivery.
+    pub fn move_reply(&self, name: &str, args: &Value) -> Option<vilago_core::stop::MoveReply> {
+        if name == "task_act" && (args["act"] == "move" || args["action"] == "move") {
+            return self.stop.as_ref().map(|stop| stop.own_moves().replying());
+        }
+        None
     }
 
     /// **Whose request a row raised in this turn is** (#688), from the
@@ -3600,6 +3729,7 @@ impl Registry {
                 tools::personal::read_calendar_tool(),
                 tools::personal::search_mail_tool(),
                 tools::personal::read_mail_tool(),
+                tools::mail_attachments::save_attachment_tool(),
                 tools::personal::bluesky_read_tool(),
                 tools::personal::bluesky_messages_tool(),
                 tools::personal::write_calendar_event_tool(),
@@ -4325,7 +4455,7 @@ pub type MailPrepare = std::sync::Arc<
         + Send
         + Sync,
 >;
-/// What `search_mail` and `read_mail` ask the harness (#449).
+/// What the mail tools ask the harness (#449, #2324).
 #[derive(Debug, PartialEq, Eq)]
 pub enum MailAsk {
     Search {
@@ -4334,6 +4464,12 @@ pub enum MailAsk {
     },
     Read {
         message_id: String,
+    },
+    /// The harness supplies the chat folder. No tool argument chooses it.
+    SaveAttachment {
+        message_id: String,
+        index: usize,
+        room: PathBuf,
     },
     /// **The same search in mxr's own JSON** (#895): `{"results":
     /// [{message_id, from, subject, date}], "total"}`, for the sandbox's `mxr
@@ -4453,6 +4589,10 @@ pub struct OpenPgpAsk {
 /// The harness checking an [`OpenPgpAsk`] against the keys its agents know
 /// from their chats, and saying what it found, in words.
 pub type OpenPgpCheckFn = std::sync::Arc<dyn Fn(&OpenPgpAsk) -> String + Send + Sync>;
+
+/// **The rows an agent's other work turns are running** (#2256 PR 4, D10):
+/// the harness's dispatcher knows them; this crate doesn't.
+pub type SiblingsFn = std::sync::Arc<dyn Fn() -> Vec<vilago_core::TaskId> + Send + Sync>;
 
 /// The harness listing every [`KnownKey`]: public halves only.
 pub type KnownKeysFn = std::sync::Arc<dyn Fn() -> Vec<KnownKey> + Send + Sync>;
@@ -4775,6 +4915,11 @@ pub struct Surface {
     /// [`defs`](Self::defs) filtered to [`RECORDING_TOOLS`], rendered once
     /// beside it because `list_within` returns a borrow and cannot build one.
     recording: Vec<vilago_core::ToolDef>,
+    /// **Whether this turn may offer the provider's own web search** (#1119;
+    /// [`Surface::searching`]).
+    may_search: bool,
+    /// **How many searches the provider said ran for this turn** (#1119).
+    searched: std::sync::atomic::AtomicU32,
 }
 
 impl Surface {
@@ -4808,7 +4953,26 @@ impl Surface {
             observe: Box::new(|_, _, _| {}),
             defs,
             recording,
+            may_search: false,
+            searched: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// **And may offer the provider's own web search, when `may`** (#1119):
+    /// [`vilago_core::WEB_SEARCHES_PER_REQUEST`] a request, until the turn
+    /// has made [`vilago_core::WEB_SEARCHES_PER_TURN`], and never more than
+    /// it has left. Who may is the harness's to say, by the turn's phase, the
+    /// agent's grant and whether it's a ring note's (`turn.rs`); the adapter
+    /// offers it only where the provider runs one (`vilago-openai`).
+    pub fn searching(mut self, may: bool) -> Self {
+        self.may_search = may;
+        self
+    }
+
+    /// **How many searches the provider said ran for this turn** (#1119),
+    /// for its log line.
+    pub fn searches(&self) -> u32 {
+        self.searched.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Watch every call, the way the MCP server does.
@@ -4860,6 +5024,7 @@ impl vilago_core::ToolSurface for Surface {
         // **Never an unlisted tool** (#1110 PR 2 gate 9): those are for a
         // spawned CLI's own commands over its tool socket, which a routed
         // turn has none of. A Chrome a routed turn started would outlive it.
+        let _reply;
         let (outcome, code) = if self.registry.unlisted_names().contains(&name) {
             (
                 Outcome::Refused {
@@ -4871,6 +5036,7 @@ impl vilago_core::ToolSurface for Surface {
             )
         } else {
             let ctx = (self.ctx)();
+            _reply = ctx.move_reply(name, args);
             self.registry.call_coded(&ctx, name, args)
         };
         (self.observe)(name, args, &outcome);
@@ -4895,6 +5061,22 @@ impl vilago_core::ToolSurface for Surface {
     /// None: a routed turn's guard is its own, made per turn (n5).
     fn guard(&self) -> Option<&std::sync::Mutex<vilago_core::Repeats>> {
         None
+    }
+
+    /// What's left of the turn's searches, a request's at most (#1119).
+    fn web_search(&self) -> Option<vilago_core::WebSearch> {
+        let done = self.searches();
+        (self.may_search && done < vilago_core::WEB_SEARCHES_PER_TURN).then(|| {
+            vilago_core::WebSearch {
+                max_uses: vilago_core::WEB_SEARCHES_PER_REQUEST
+                    .min(vilago_core::WEB_SEARCHES_PER_TURN - done),
+            }
+        })
+    }
+
+    fn searched(&self, n: u32) {
+        self.searched
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -4999,6 +5181,7 @@ impl ToolCtx {
             audience: Some(vec!["yuki@x".into()]),
             here: None,
             task: None,
+            siblings: None,
             // For test, the agent is in its one chat with its person.
             seated: true,
             follows: Vec::new(),
@@ -5392,7 +5575,32 @@ mod tests {
     /// purpose.
     /// And by #2197: `change_icon`'s `pattern` is an enum of `another` and
     /// the eight families, so sessions start afresh once more, on purpose.
-    const STANDARD_DIGEST: &str = "a3c9cf599171b93d";
+    /// And by #1958: `task_act`'s wait says to `send_for_review` a document
+    /// first, and its `note` says a wait has no paths, so sessions start afresh
+    /// once more, on purpose.
+    /// And by #2219: `add_provider` says an OpenAI key makes pictures too, so
+    /// sessions start afresh once more, on purpose.
+    /// And #2253 adds move and its destination to task_act.
+    /// And #2279: `send_for_review`'s `language` says it is a programming or markup
+    /// language, never a human one, so sessions start afresh once more, on purpose.
+    /// And #2256 PR 4: `assign_task` and `take_on` say to use `after` even for
+    /// a row from the same message, so sessions start afresh once more, on
+    /// purpose.
+    /// And #2256 PR 5: `task_act` says to ask which before stopping one of
+    /// several, and that a stat pauses one task only when its agent has no
+    /// room, so sessions start afresh once more, on purpose.
+    /// And #2308: call_person explains one hand-off from the person's
+    /// own words, so spawned sessions start afresh once.
+    /// And by 0.1.1 (Yuki, 21 Dec): `draft_connection` no longer names Google
+    /// Drive and Google Calendar on Setup's list, so sessions start afresh
+    /// once more, on purpose.
+    /// And #2324 adds save_attachment and names it in read_mail, so
+    /// spawned sessions start afresh once.
+    /// And #2330 drops Gmail from the service list in `draft_connection`,
+    /// so spawned sessions start afresh once.
+    /// And #2341 teaches report_bug the public form and changes the
+    /// report-a-bug listing in read_skill. Spawned sessions restart once.
+    const STANDARD_DIGEST: &str = "f0d168c230ef6770";
 
     /// **Every tool says whether it only reads, and whether it may destroy**
     /// (#918). Both are fields with no default, so the compiler sees each
@@ -8497,6 +8705,24 @@ mod grants {
         assert!(matches!(out, Outcome::Refused { .. }), "{}", out.text());
     }
 
+    /// **A turn may search the web ten times, three a request** (#1119;
+    /// deploy, 19 Dec), once the harness says it may: never more than it has
+    /// left, and not at all once it has made ten. Not offered unless it may.
+    #[test]
+    fn a_turn_that_may_search_makes_ten_searches_three_a_request() {
+        use vilago_core::{ToolSurface as _, WebSearch};
+        let s = Surface::routed(Registry::standard(), Box::new(|| ctx(Requester::Owner)));
+        assert_eq!(s.web_search(), None, "offered though it may not");
+        let s = s.searching(true);
+        assert_eq!(s.web_search(), Some(WebSearch { max_uses: 3 }));
+        s.searched(3);
+        s.searched(5);
+        assert_eq!(s.web_search(), Some(WebSearch { max_uses: 2 }));
+        s.searched(2);
+        assert_eq!(s.web_search(), None, "offered after ten");
+        assert_eq!(s.searches(), 10);
+    }
+
     /// **A turn nobody is in is not offered what only its person, present,
     /// may change** (#2191). Derived from the authority, so a tool added later
     /// follows. The list is presentation: the digest sessions are keyed by is
@@ -8843,7 +9069,7 @@ mod in_person {
         // And a job nobody set up to ring rings nobody (#935 1b).
         let out = r.call(&c, "call_person", &json!({"about": "x", "brief": "y"}));
         assert!(
-            matches!(&out, Outcome::Refused { reason } if reason.contains("has not asked me to ring")),
+            matches!(&out, Outcome::Refused { reason } if reason.contains("didn't ask for this call")),
             "{out:?}"
         );
     }

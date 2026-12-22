@@ -18,19 +18,25 @@
 # updates it instead.
 set -eu
 
-# **A 1 GB swap file first**, as cloud-init.yaml's bootcmd makes (keep the
-# two in step): a droplet comes with none, and on 2 GB a busy moment would
-# otherwise have an agent stopped for memory (Yuki, 2026-12-05). Made as
-# /swapfile.part and moved into place when it's ready, so a boot cut off
-# halfway leaves no /swapfile to be taken as made; in /etc/fstab once, so it
-# comes back on every boot, and a droplet made from a snapshot of an install
-# keeps the one it has. Not having one doesn't stop the install.
+# **A 1 GB swap file first**, as cloud-init.yaml's bootcmd and runcmd make
+# (keep the three in step; deploy/cloud-init-swap-test.sh checks them): a
+# droplet comes with none, and on 2 GB a busy moment would otherwise have an
+# agent stopped for memory (Yuki, 2026-12-05). Made as /swapfile.part and
+# moved into place when it's ready, so a boot cut off halfway leaves no
+# /swapfile to be taken as made; in /etc/fstab once, so it comes back on
+# every boot, and a droplet made from a snapshot of an install keeps the one
+# it has. **Only with 1.1 GB free on /** (#2291): with less, or a write that
+# fails, no half-made /swapfile.part is left, and /etc/fstab gets no line
+# for a file that isn't there. Not having one doesn't stop the install.
 swap() {
   [ -e /swapfile ] || {
     rm -f /swapfile.part
-    { fallocate -l 1G /swapfile.part || dd if=/dev/zero of=/swapfile.part bs=1M count=1024 status=none; } &&
+    df -Pk / | awk 'NR == 2 { ok = $4 >= 1153434 } END { exit !ok }' &&
+      { fallocate -l 1G /swapfile.part || dd if=/dev/zero of=/swapfile.part bs=1M count=1024 status=none; } &&
       chmod 600 /swapfile.part && mkswap /swapfile.part >/dev/null && mv /swapfile.part /swapfile
-  } || return 1
+    rm -f /swapfile.part
+  }
+  [ -e /swapfile ] || return 1
   grep -q '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
   swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
 }

@@ -16,10 +16,8 @@ let TAG_FACTS = [];
 let TAGSEL = "";
 // What's left, answered, by tag: `{open, done, chats, rows, ended, more}`.
 const LEFTS = new Map();
-// The tags whose What's left was asked for and not answered yet, and those
-// whose answer didn't come.
-const LEFT_WAIT = new Set();
-const LEFT_LOST = new Set();
+// A tag's current timeout, or null when no answer came.
+const LEFT_WAIT = new Map();
 const LEFT_WAIT_MS = 15 * 1000;
 // + Tag's sheet, `{id, text}`, while it is open.
 let TAGSHEET = null;
@@ -113,22 +111,19 @@ function emptyOf(words) {
 function openLeft(tag) {
   const t = tagOf(tag);
   if (!t || !ownChat()) return;
-  PAGE = null;
-  PMENU = null;
-  EDIT = null;
-  PICKED = null;
-  WHEN = null;
-  TAGSHEET = null;
-  LEFT_WAIT.add(t);
-  LEFT_LOST.delete(t);
-  send({ type: "left", tag: t });
-  setTimeout(() => {
-    if (!LEFT_WAIT.has(t)) return;
-    LEFT_WAIT.delete(t);
-    LEFT_LOST.add(t);
-    scheduleRender();
-  }, LEFT_WAIT_MS);
+  leaveWork();
+  askLeft(t);
   go("left-" + t);
+}
+function askLeft(tag) {
+  const lost = () => {
+    if (LEFT_WAIT.get(tag) !== lost) return;
+    LEFT_WAIT.set(tag, null);
+    scheduleRender();
+  };
+  LEFT_WAIT.set(tag, lost);
+  setTimeout(lost, LEFT_WAIT_MS);
+  send({ type: "left", tag });
 }
 // The answer: seat cards only, and live (a replayed one is an old answer; the
 // ask comes back too, with no rows, and is no answer). Its rows are the card's
@@ -142,7 +137,6 @@ function onLeft(p) {
   LEFTS.set(tag, { open: Number(p.open) || 0, done: Number(p.done) || 0, chats: Number(p.chats) || 0, rows, ended, more: p.more === true });
   PAGES.set("left:" + tag, rows.concat(ended));
   LEFT_WAIT.delete(tag);
-  LEFT_LOST.delete(tag);
   MORE_ASKED.delete("left:" + tag);
   scheduleRender();
 }
@@ -189,7 +183,7 @@ function LeftView({ tag }) {
   const back = html`<div class="ptop"><button class="back" data-left-back="1">‹ Tasks</button><span class="pkind">Tag</span><span
     class="pslot"></span></div>`;
   if (!d) {
-    return html`<div class="tpage">${back}<h1 class="ptitle">${"#" + tag}</h1>${LEFT_LOST.has(tag)
+    return html`<div class="tpage">${back}<h1 class="ptitle">${"#" + tag}</h1>${LEFT_WAIT.get(tag) === null
       ? html`<div class="empty">No answer came.<button class="lnk" data-left-again=${tag}>Try again</button></div>`
       : html`<div class="empty">Looking…</div>`}</div>`;
   }
@@ -204,6 +198,9 @@ function LeftView({ tag }) {
     data-before=${d.ended[d.ended.length - 1].id}>Show 20 more</button>` : null}</details>` : null}</div>`;
 }
 function renderLeft(sc) {
+  // A cold link didn't pass through openLeft. Wait for a live answer.
+  const tag = sc.tag;
+  if (REPLAYED && !LEFTS.has(tag) && !LEFT_WAIT.has(tag)) askLeft(tag);
   heading("");
   showTasksParts(false);
   document.getElementById("foot").textContent = "Every chat you're in, and what you can see there.";

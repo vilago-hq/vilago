@@ -4,14 +4,10 @@
 // #2093 and #2096; the wire examples are docs/board-wire-format.md's.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, here, path } from './harness.mjs';
+import { BEX, readFileSync, here, path } from './harness.mjs';
 import { loadCard, facts, row, agentRow, payloads, asYuki, ownSeat, utcSeat, mineAt, WED, dueOn, LIVE_PERSONS, GROUP_HTML } from './harness.mjs';
 import { newDraft, typeNew, addNew, addsSent } from './harness.mjs';
 
-const BEX = Object.fromEntries(
-  [...readFileSync(path.join(here, '../../../docs/board-wire-format.md'), 'utf8')
-    .matchAll(/```json example=(\S+)\n([\s\S]*?)```/g)].map(([, name, body]) => [name, JSON.parse(body)]),
-);
 // A tap on what the page draws, in the bar's box or the list's.
 const press = (run, sel, pick = () => true) => {
   run.text();
@@ -203,7 +199,7 @@ test('a tag on a page opens What’s left: it asks once, shows the answer by who
   const run = await settled(card([task('t41', 'Call the bank', ['parents'])]));
   press(run, '[data-sheet]', (b) => b.dataset.sheet === 't41');
   let t = plain(press(run, '[data-tag-open]', (b) => b.dataset.tagOpen === 'parents'));
-  assert.equal(run.location.hash, '#left-parents');
+  assert.equal('index.html' + run.location.hash, BEX['info-links'].left);
   assert.deepEqual(sentOf(run, 'left'), [BEX['left-ask']]);
   assert.ok(t.includes('Looking…') && t.includes('#parents'), t);
   run.arrive(BEX.left);

@@ -275,6 +275,12 @@ impl vilago_core::ToolSurface for Recording<'_> {
     fn remaining(&self) -> Option<std::time::Duration> {
         self.inner.remaining()
     }
+    fn web_search(&self) -> Option<vilago_core::WebSearch> {
+        self.inner.web_search()
+    }
+    fn searched(&self, n: u32) {
+        self.inner.searched(n)
+    }
 }
 
 /// How much of a call's arguments, or of what it came to, the next turn is
@@ -939,6 +945,83 @@ mod the_backstop {
         fn remaining(&self) -> Option<std::time::Duration> {
             self.closed.then_some(std::time::Duration::ZERO)
         }
+    }
+
+    /// A surface that offers two searches a request, and counts what it's
+    /// told ran (#1119).
+    struct Searches(AtomicUsize);
+
+    impl vilago_core::ToolSurface for Searches {
+        fn list(&self) -> &[vilago_core::ToolDef] {
+            &[]
+        }
+        fn call(&self, _name: &str, _args: &serde_json::Value) -> vilago_core::Told {
+            vilago_core::Told::done("done")
+        }
+        fn withheld(&self, _name: &str, _why: &str) {}
+        fn guard(&self) -> Option<&Mutex<vilago_core::Repeats>> {
+            None
+        }
+        fn web_search(&self) -> Option<vilago_core::WebSearch> {
+            Some(vilago_core::WebSearch { max_uses: 2 })
+        }
+        fn searched(&self, n: u32) {
+            self.0.fetch_add(n as usize, Ordering::Relaxed);
+        }
+    }
+
+    /// A routed runtime that reads the web search it's offered and says
+    /// three searches ran.
+    struct SearchesThrice(Mutex<Option<vilago_core::WebSearch>>);
+
+    impl vilago_core::Runtime for SearchesThrice {
+        fn name(&self) -> &str {
+            "searches"
+        }
+        fn continuity(&self) -> vilago_core::Continuity {
+            vilago_core::Continuity::Harness
+        }
+        fn tool_reach(&self) -> vilago_core::ToolReach {
+            vilago_core::ToolReach::Surface
+        }
+        fn ask(&self, ask: vilago_core::Ask<'_>) -> Result<vilago_core::Answer> {
+            *self.0.lock().unwrap() = ask.tools.web_search();
+            ask.tools.searched(3);
+            Ok(vilago_core::Answer {
+                text: "found".into(),
+                added: Vec::new(),
+                handle: None,
+                usage: None,
+                tool_calls: 0,
+            })
+        }
+    }
+
+    /// **A routed turn's web search passes through what it's asked with**
+    /// (#1119): the offer reaches the adapter, and the searches it says ran
+    /// reach the turn's surface, which counts them.
+    #[test]
+    fn a_routed_turns_web_search_passes_through_to_the_adapter_and_back() {
+        let r = SearchesThrice(Mutex::new(None));
+        let surface = Searches(AtomicUsize::new(0));
+        let (out, _) = ask_or_trim_once(
+            &r,
+            None,
+            Vec::new(),
+            "you are an agent",
+            "yuki: what's new?",
+            &[],
+            None,
+            &surface,
+            &[],
+            true,
+        );
+        assert_eq!(out.unwrap().text, "found");
+        assert_eq!(
+            *r.0.lock().unwrap(),
+            Some(vilago_core::WebSearch { max_uses: 2 })
+        );
+        assert_eq!(surface.0.load(Ordering::Relaxed), 3);
     }
 
     /// A routed turn's loop: a tool run in its first round, then refused

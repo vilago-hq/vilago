@@ -32,31 +32,105 @@
 //! **Safety settings are code, not configuration.** No field, no environment
 //! variable and no tool argument relaxes them, and a refusal is a result to
 //! report rather than something to re-prompt around (n-way #573).
+//!
+//! **Two wire shapes, chosen by the endpoint** (#2219, Yuki 2026-12-19:
+//! "pictures should work with an OpenAI key too"). OpenAI's own address,
+//! `api.openai.com`, gets its Images API ([`Wire::OpenaiImages`]): a picture
+//! is made at `images/generations`, and changed at `images/edits`, which takes
+//! the references beside the prompt -- so the one-tool shape above holds
+//! there too. Every other address keeps the chat shape above
+//! ([`Wire::Chat`]). Both make one request per variant, under the same
+//! limits, into the same [`Made`].
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// Nano Banana 2 (owner, 2026-09-20). n-way settled on Nano Banana, which is
-/// `google/gemini-2.5-flash-image`; this is its successor.
+/// Nano Banana Pro (owner, 2026-12-19), over Nano Banana 2
+/// (`google/gemini-3.1-flash-image`, 2026-09-20): better pictures for about
+/// twice the price -- OpenRouter lists image output at $0.00012 a token against
+/// $0.00006, roughly 15 cents a picture against 8. n-way settled on Nano Banana,
+/// which is `google/gemini-2.5-flash-image`; both are its successors.
 ///
 /// **The stable id, not `-preview`.** OpenRouter lists both
-/// `google/gemini-3.1-flash-image` and `…-image-preview` under the same name.
-/// A preview id is a moving target and this one is read by every install that
+/// `google/gemini-3-pro-image` and `…-image-preview` under the same name. A
+/// preview id is a moving target and this one is read by every install that
 /// does not override it.
 ///
-/// Verified against OpenRouter's live model list before switching, because the
-/// only symptom of a wrong id is every `generate_image` call failing at the
-/// vendor: input modalities `["image", "text"]` and output `["image", "text"]`,
-/// which is what this module needs -- it hands the model an image and asks for
-/// one back, so a text-out-only model would break editing while still looking
-/// like a plausible image model.
+/// Verified against OpenRouter's live model list before switching (2026-12-19),
+/// because the only symptom of a wrong id is every `generate_image` call
+/// failing at the vendor: input modalities `["image", "text"]` and output
+/// `["image", "text"]`, which is what this module needs -- it hands the model
+/// an image and asks for one back, so a text-out-only model would break editing
+/// while still looking like a plausible image model.
 ///
-/// Context is 131,072 against the old model's 32,768, which matters here for
-/// the same reason: an edit sends the input image IN the prompt.
-pub const DEFAULT_MODEL: &str = "google/gemini-3.1-flash-image";
+/// Context is 131,072 (65,536 at its top provider), against the original
+/// model's 32,768, which matters here for the same reason: an edit sends the
+/// input image IN the prompt.
+pub const DEFAULT_MODEL: &str = "google/gemini-3-pro-image";
 
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// **OpenAI's picture model** (#2219): GPT Image 2.6 Sunburst, the one its
+/// docs give for detailed work and the default for its edits, over 2.6 Flare
+/// for fast iteration. Both cost the same per token (OpenAI's pricing page,
+/// read 2026-12-19).
+pub const OPENAI_MODEL: &str = "gpt-image-2.6-sunburst";
+
+/// `medium`, to stay near Nano Banana Pro's ~14 cents a picture (#2219). The
+/// API's own default is `auto`.
+pub const OPENAI_QUALITY: &str = "medium";
+
+/// `auto`: the model picks the shape the prompt wants.
+pub const OPENAI_SIZE: &str = "auto";
+
+/// **The strictest moderation OpenAI offers, said on every request.** `auto`
+/// is its default; the only other value, `low`, relaxes it and is never sent.
+/// Code, like [`safety_settings`].
+pub const OPENAI_MODERATION: &str = "auto";
+
+/// The most reference pictures OpenAI's edits take in one request.
+pub const OPENAI_MAX_REFERENCES: usize = 16;
+
+/// **Which wire shape an endpoint speaks** (#2219), chosen by its address in
+/// [`Wire::of`], never configured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire {
+    /// `chat/completions` with `modalities: ["image", "text"]`, the picture
+    /// back in `choices[].message.images`: OpenRouter's, and anything that
+    /// isn't OpenAI's own address.
+    Chat,
+    /// OpenAI's Images API: `images/generations` to make, `images/edits` to
+    /// change, the picture back as base64 in `data[].b64_json`.
+    OpenaiImages,
+}
+
+impl Wire {
+    /// **By the address's host**, as `http::is_openrouter` decides OpenRouter:
+    /// `api.openai.com`, in any case and with any port, is OpenAI's, and an
+    /// address that only mentions it is not.
+    pub fn of(base_url: &str) -> Wire {
+        let Some((scheme, rest)) = base_url.trim().split_once("://") else {
+            return Wire::Chat;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or("");
+        let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+        if web && !authority.contains('@') && host.eq_ignore_ascii_case("api.openai.com") {
+            Wire::OpenaiImages
+        } else {
+            Wire::Chat
+        }
+    }
+
+    /// The model a client on this wire draws with when it is given none.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Wire::Chat => DEFAULT_MODEL,
+            Wire::OpenaiImages => OPENAI_MODEL,
+        }
+    }
+}
 
 /// One generation's ceiling. Image models are slow and a turn already has its
 /// own, larger, bound.
@@ -225,6 +299,11 @@ pub fn parse_data_url(u: &str) -> Result<(String, Vec<u8>)> {
         .split_once(",")
         .context("a data: URL with no comma in it")?;
     let mime = meta.trim_end_matches(";base64").to_string();
+    Ok((mime, from_base64(b64)?))
+}
+
+/// Standard base64, padded or not, line breaks ignored.
+fn from_base64(b64: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(b64.len() / 4 * 3);
     let mut acc: u32 = 0;
     let mut have = 0;
@@ -245,7 +324,7 @@ pub fn parse_data_url(u: &str) -> Result<(String, Vec<u8>)> {
             bytes.push((acc >> have) as u8);
         }
     }
-    Ok((mime, bytes))
+    Ok(bytes)
 }
 
 /// **The strictest usable thresholds, on every request.**
@@ -281,7 +360,11 @@ pub fn request_body(model: &str, prompt: &str, inputs: &[InputImage]) -> Result<
         "safety_settings": safety_settings(),
         "messages": [{"role": "user", "content": parts}],
     });
-    let raw = serde_json::to_vec(&body)?;
+    within_ceiling(serde_json::to_vec(&body)?)
+}
+
+/// The request, if it is no bigger than [`MAX_REQUEST_BYTES`].
+fn within_ceiling(raw: Vec<u8>) -> Result<Vec<u8>> {
     if raw.len() > MAX_REQUEST_BYTES {
         bail!(
             "these images build a {} byte request; the most I will send is {}",
@@ -290,6 +373,43 @@ pub fn request_body(model: &str, prompt: &str, inputs: &[InputImage]) -> Result<
         );
     }
     Ok(raw)
+}
+
+/// **The request one generation sends to OpenAI's Images API** (#2219), and
+/// the path under the endpoint it goes to: `images/generations` to make a
+/// picture, `images/edits` to change one, the references inline as `data:`
+/// URLs in its JSON `images`.
+///
+/// One picture a request (`n: 1`), as on the chat wire: each variant is its
+/// own request, under the same limits. [`OPENAI_MODERATION`] on every
+/// request. An edit says `store: false`: OpenAI keeps an edit to
+/// `gpt-image-2.6-sunburst` for 30 days unless told not to, so it can be
+/// continued later, which nothing here does.
+pub fn openai_request(
+    model: &str,
+    prompt: &str,
+    inputs: &[InputImage],
+) -> Result<(&'static str, Vec<u8>)> {
+    let mut body = json!({
+        "model": model,
+        "prompt": prompt,
+        "n": 1,
+        "size": OPENAI_SIZE,
+        "quality": OPENAI_QUALITY,
+        "output_format": "png",
+        "moderation": OPENAI_MODERATION,
+    });
+    let path = if inputs.is_empty() {
+        "images/generations"
+    } else {
+        body["images"] = inputs
+            .iter()
+            .map(|i| json!({"image_url": data_url(i.mime, &i.bytes)}))
+            .collect();
+        body["store"] = json!(false);
+        "images/edits"
+    };
+    Ok((path, within_ceiling(serde_json::to_vec(&body)?)?))
 }
 
 #[derive(Deserialize)]
@@ -400,31 +520,223 @@ pub fn read_reply(raw: &[u8]) -> Result<(Option<Generated>, String, f64)> {
     ))
 }
 
+/// **A key OpenAI won't draw with** (#2219): its organization isn't verified,
+/// which OpenAI's docs say GPT Image models may need, or its project can't use
+/// the model. Said once, as one line for the person with what to do, and
+/// never asked again in the same call: [`Client::generate`] stops at it.
+#[derive(Debug)]
+pub struct KeyRefused {
+    pub status: u16,
+    /// OpenAI's own words, capped like a refusal.
+    pub said: String,
+}
+
+impl std::fmt::Display for KeyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OpenAI turned this key down for pictures ({}: {}). Tell your person, in one \
+             line: verify their organization on platform.openai.com, or add OpenRouter in \
+             Setup, whose key makes pictures too. Don't try again until they have.",
+            self.status, self.said
+        )
+    }
+}
+
+impl std::error::Error for KeyRefused {}
+
+#[derive(Deserialize, Default)]
+struct ImagesReply {
+    #[serde(default)]
+    data: Option<Vec<ImagesDatum>>,
+    #[serde(default)]
+    usage: Option<ImagesUsage>,
+    #[serde(default)]
+    error: Option<OpenaiError>,
+}
+
+/// Every field `Option`: a present `null` must drop a field, never the
+/// answer carrying a paid-for picture (see [`Msg::content`]).
+#[derive(Deserialize)]
+struct ImagesDatum {
+    #[serde(default)]
+    b64_json: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ImagesUsage {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    input_tokens_details: Option<InputTokens>,
+}
+
+/// Only the text tokens are read: the rest of the input is priced as image.
+#[derive(Deserialize, Default)]
+struct InputTokens {
+    #[serde(default)]
+    text_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OpenaiError {
+    #[serde(default)]
+    message: Option<String>,
+    /// A string such as `moderation_blocked`, or null; kept as a `Value` so a
+    /// number here can't fail the parse either.
+    #[serde(default)]
+    code: Option<Value>,
+}
+
+/// **Dollars a token for the GPT Image 2 family** (OpenAI's pricing page,
+/// read 2026-12-19): text in $5, image in $8, image out $30, each a million
+/// tokens, the same for 2, 2.5 and 2.6, Sunburst and Flare. It lists no
+/// price for text out, so all output is priced as image output, the dearer
+/// guess.
+const GPT_IMAGE_2_PER_TOKEN: (f64, f64, f64) = (5.0e-6, 8.0e-6, 30.0e-6);
+
+/// **What a reply cost, from its `usage` tokens** (#2219): OpenAI reports
+/// tokens, not dollars, so this prices them. Input with no breakdown is priced
+/// as image input, the dearer of the two. 0 for a model this has no prices
+/// for, which [`Made::cost_usd`] reads as "reported none".
+fn openai_cost(model: &str, usage: &ImagesUsage) -> f64 {
+    let family = model == "gpt-image-2"
+        || model.starts_with("gpt-image-2.")
+        || model.starts_with("gpt-image-2-");
+    if !family {
+        return 0.0;
+    }
+    let (text_in, image_in, out) = GPT_IMAGE_2_PER_TOKEN;
+    let input = usage.input_tokens.unwrap_or(0);
+    let details = usage.input_tokens_details.as_ref();
+    let text = details.and_then(|d| d.text_tokens).unwrap_or(0).min(input);
+    let image = input - text;
+    text as f64 * text_in + image as f64 * image_in + usage.output_tokens.unwrap_or(0) as f64 * out
+}
+
+/// **One generation's answer from OpenAI's Images API** (#2219): a picture,
+/// a refusal, or why there is neither, read from the status and body.
+///
+/// Pure, so every branch is testable against a captured body, and the same
+/// answer as [`read_reply`]'s: `Ok(None)` with OpenAI's words is a REFUSAL,
+/// to report and never retry -- here a `moderation_blocked` error, which
+/// OpenAI sends as a 400. A key it won't draw with -- a 403, or a model its
+/// project can't use -- is a [`KeyRefused`]. Any other failure is an error
+/// carrying OpenAI's own words.
+pub fn read_openai_reply(
+    model: &str,
+    status: u16,
+    raw: &[u8],
+) -> Result<(Option<Generated>, String, f64)> {
+    let ok = (200..300).contains(&status);
+    let r: ImagesReply = match serde_json::from_slice(raw) {
+        Ok(r) => r,
+        Err(_) if !ok => bail!(
+            "OpenAI's image endpoint answered {status}: {}",
+            crate::text::one_line(&String::from_utf8_lossy(raw), MAX_REFUSAL_CHARS)
+        ),
+        Err(e) => return Err(e).context("OpenAI's image endpoint's answer did not decode"),
+    };
+    // A failure status with no error object in it is still a failure.
+    let error = match (r.error, ok) {
+        (Some(e), _) => Some(e),
+        (None, false) => Some(OpenaiError {
+            message: None,
+            code: None,
+        }),
+        (None, true) => None,
+    };
+    if let Some(e) = error {
+        let code = match &e.code {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => v.to_string(),
+            _ => String::new(),
+        };
+        let said = e.message.unwrap_or_default();
+        if code == "moderation_blocked" || code == "content_policy_violation" {
+            return Ok((None, said, 0.0));
+        }
+        let said = if said.trim().is_empty() {
+            "(no message)".to_string()
+        } else {
+            crate::text::one_line(&said, MAX_REFUSAL_CHARS)
+        };
+        if status == 403 || code == "model_not_found" {
+            return Err(KeyRefused { status, said }.into());
+        }
+        let code = if code.is_empty() {
+            code
+        } else {
+            format!(" {code}")
+        };
+        bail!("OpenAI's image endpoint answered {status}{code}: {said}");
+    }
+    let cost = r.usage.as_ref().map_or(0.0, |u| openai_cost(model, u));
+    let Some(b64) = r
+        .data
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|d| d.b64_json)
+    else {
+        return Ok((None, String::new(), cost));
+    };
+    let bytes = from_base64(&b64)?;
+    let sniffed = detect_mime(&bytes).context("OpenAI's picture is not an image")?;
+    Ok((
+        Some(Generated {
+            mime: sniffed.to_string(),
+            bytes,
+        }),
+        String::new(),
+        cost,
+    ))
+}
+
 /// Where to send, what to send as, and what it costs.
 #[derive(Clone, Debug)]
 pub struct Client {
     base_url: String,
-    /// [`Secret`](crate::Secret) rather than `String`: this struct derives
-    /// `Debug`, so a bare key here reaches any formatter that touches it.
-    api_key: crate::Secret,
+    /// Redacted in Debug. Only a saved OpenAI key reports outcomes.
+    api_key: crate::openai_key::Key,
     model: String,
+    /// What [`Wire::of`] says the address speaks.
+    wire: Wire,
 }
 
 impl Client {
+    /// A client for `base_url`, speaking what [`Wire::of`] says it speaks, and
+    /// drawing with `model`, or that wire's own default when it is `None`.
     pub fn new(
         base_url: impl Into<String>,
-        api_key: impl Into<crate::Secret>,
+        api_key: impl Into<crate::openai_key::Key>,
         model: Option<String>,
     ) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let wire = Wire::of(&base_url);
         Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url,
             api_key: api_key.into(),
-            model: model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+            model: model.unwrap_or_else(|| wire.default_model().to_string()),
+            wire,
         }
+    }
+
+    /// **The same client, speaking `wire` whatever its address**: for a
+    /// stand-in server on a local port, which [`Wire::of`] calls the chat's.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn speaking(mut self, wire: Wire) -> Self {
+        self.wire = wire;
+        self
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub fn wire(&self) -> Wire {
+        self.wire
     }
 
     /// Check the inputs the caller assembled, before any of them are encoded.
@@ -433,6 +745,13 @@ impl Client {
             bail!(
                 "{variants} variants is more than I will make in one call (at most \
                  {MAX_VARIANTS}) -- ask again for more"
+            );
+        }
+        if self.wire == Wire::OpenaiImages && inputs.len() > OPENAI_MAX_REFERENCES {
+            bail!(
+                "{} reference pictures is more than OpenAI takes in one request (at most \
+                 {OPENAI_MAX_REFERENCES})",
+                inputs.len()
             );
         }
         for (i, im) in inputs.iter().enumerate() {
@@ -494,6 +813,12 @@ mod net {
                 }
                 made.requests += 1;
                 match self.once(prompt, inputs) {
+                    // **A key OpenAI won't draw with is asked once** (#2219):
+                    // the next variant would be refused the same way.
+                    Err(e) if e.is::<KeyRefused>() || e.is::<crate::openai_key::Refusal>() => {
+                        failures.push(format!("generation {}: {e:#}", i + 1));
+                        break;
+                    }
                     Err(e) => failures.push(format!("generation {}: {e:#}", i + 1)),
                     Ok((img, text, cost)) => {
                         made.cost_usd += cost;
@@ -519,12 +844,31 @@ mod net {
             prompt: &str,
             inputs: &[InputImage],
         ) -> Result<(Option<Generated>, String, f64)> {
+            let timeout = std::time::Duration::from_secs(PER_GENERATION_SECS);
+            if self.wire == Wire::OpenaiImages {
+                let (path, body) = openai_request(&self.model, prompt, inputs)?;
+                let (status, raw) = crate::http::post_json_answer(
+                    &format!("{}/{path}", self.base_url),
+                    self.api_key.secret(),
+                    body,
+                    timeout,
+                )
+                .context("calling OpenAI's image endpoint")?;
+                if let Some(why) = self.api_key.refused(status, &raw) {
+                    return Err(why.into());
+                }
+                let reply = read_openai_reply(&self.model, status, raw.as_bytes())?;
+                if reply.0.is_some() {
+                    self.api_key.accepted();
+                }
+                return Ok(reply);
+            }
             let body = request_body(&self.model, prompt, inputs)?;
             let raw = crate::http::post_json(
                 &format!("{}/chat/completions", self.base_url),
-                &self.api_key,
+                self.api_key.secret(),
                 body,
-                std::time::Duration::from_secs(PER_GENERATION_SECS),
+                timeout,
             )
             .context("calling the image endpoint")?;
             read_reply(raw.as_bytes())
@@ -727,5 +1071,287 @@ mod tests {
         assert_eq!(ext_for("image/webp"), ".webp");
         assert_eq!(ext_for("image/png"), ".png");
         assert_eq!(ext_for("application/octet-stream"), ".png");
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\na picture";
+
+    fn png() -> InputImage {
+        InputImage {
+            mime: "image/png",
+            bytes: PNG.to_vec(),
+        }
+    }
+
+    fn sent(raw: &[u8]) -> Value {
+        serde_json::from_slice(raw).unwrap()
+    }
+
+    /// The base64 OpenAI would send `bytes` as.
+    fn b64(bytes: &[u8]) -> String {
+        data_url("image/png", bytes)
+            .split_once(',')
+            .unwrap()
+            .1
+            .to_string()
+    }
+
+    /// **OpenAI's own address speaks its Images API** (#2219), by its host
+    /// alone, and draws with its own model unless told another; every other
+    /// address keeps the chat shape and Nano Banana Pro.
+    #[test]
+    fn openais_address_speaks_its_images_api_and_any_other_the_chats() {
+        for yes in [
+            "https://api.openai.com/v1",
+            "https://API.OpenAI.com:443/v1/",
+            "http://api.openai.com/v1",
+        ] {
+            assert_eq!(Wire::of(yes), Wire::OpenaiImages, "{yes}");
+        }
+        for no in [
+            "https://openrouter.ai/api/v1",
+            "https://api.openai.com.example/v1",
+            "https://proxy.example/api.openai.com/v1",
+            "https://user@api.openai.com/v1",
+            "api.openai.com/v1",
+            "",
+        ] {
+            assert_eq!(Wire::of(no), Wire::Chat, "{no}");
+        }
+        let openai = Client::new("https://api.openai.com/v1/", "k", None);
+        assert_eq!(
+            (openai.wire(), openai.model()),
+            (Wire::OpenaiImages, OPENAI_MODEL)
+        );
+        let router = Client::new(DEFAULT_BASE_URL, "k", None);
+        assert_eq!((router.wire(), router.model()), (Wire::Chat, DEFAULT_MODEL));
+        let flare = Client::new(
+            "https://api.openai.com/v1",
+            "k",
+            Some("gpt-image-2.6-flare".into()),
+        );
+        assert_eq!(flare.model(), "gpt-image-2.6-flare");
+    }
+
+    /// **Making goes to generations, changing to edits** (#2219): the
+    /// sizes, quality and model the issue set, one picture a request, and
+    /// the references inline in an edit's `images`, which says `store: false`.
+    #[test]
+    fn openai_makes_at_generations_and_changes_at_edits() {
+        let (path, raw) = openai_request(OPENAI_MODEL, "a cat", &[]).unwrap();
+        assert_eq!(path, "images/generations");
+        assert_eq!(
+            sent(&raw),
+            json!({
+                "model": "gpt-image-2.6-sunburst",
+                "prompt": "a cat",
+                "n": 1,
+                "size": "auto",
+                "quality": "medium",
+                "output_format": "png",
+                "moderation": "auto",
+            })
+        );
+        let (path, raw) =
+            openai_request(OPENAI_MODEL, "put a hat on him", &[png(), png()]).unwrap();
+        assert_eq!(path, "images/edits");
+        let v = sent(&raw);
+        assert_eq!(v["prompt"], "put a hat on him");
+        assert_eq!(v["n"], 1);
+        assert_eq!(v["store"], false);
+        let images = v["images"].as_array().unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(
+            images[0]["image_url"],
+            format!("data:image/png;base64,{}", b64(PNG))
+        );
+    }
+
+    /// **Nothing sent to OpenAI relaxes its moderation** (#2219): `auto`,
+    /// its strictest, on a request to make and one to change, and `low`
+    /// nowhere in either.
+    #[test]
+    fn nothing_sent_to_openai_relaxes_its_moderation() {
+        for inputs in [vec![], vec![png()]] {
+            let (_, raw) = openai_request(OPENAI_MODEL, "a cat", &inputs).unwrap();
+            let v = sent(&raw);
+            assert_eq!(v["moderation"], "auto", "{v}");
+            assert!(!String::from_utf8_lossy(&raw).contains("\"low\""), "{v}");
+        }
+    }
+
+    /// **The size ceiling holds on OpenAI's requests too**: two references
+    /// that each pass alone build a request past [`MAX_REQUEST_BYTES`] once
+    /// encoded, and are refused before anything is sent.
+    #[test]
+    fn an_openai_request_past_the_ceiling_is_refused() {
+        let big = InputImage {
+            mime: "image/png",
+            bytes: vec![0; MAX_INPUT_IMAGE_BYTES - 1],
+        };
+        let e = openai_request(OPENAI_MODEL, "x", &[big.clone(), big]).unwrap_err();
+        assert!(format!("{e}").contains("the most I will send"), "{e}");
+    }
+
+    /// **More references than OpenAI's edits take is refused before anything
+    /// is paid for**; the chat wire has no such count.
+    #[test]
+    fn more_references_than_openai_takes_are_refused_first() {
+        let many = vec![png(); OPENAI_MAX_REFERENCES + 1];
+        let openai = Client::new("https://api.openai.com/v1", "k", None);
+        let e = openai.check(&many, 1).unwrap_err();
+        assert!(format!("{e}").contains("at most 16"), "{e}");
+        assert!(openai.check(&many[1..], 1).is_ok());
+        assert!(Client::new(DEFAULT_BASE_URL, "k", None)
+            .check(&many, 1)
+            .is_ok());
+    }
+
+    /// **The picture is read from `b64_json`, and its cost from `usage`**
+    /// (#2219): OpenAI reports tokens, priced here at $5 a million text in,
+    /// $8 image in and $30 out.
+    #[test]
+    fn an_openai_picture_is_read_from_b64_json_and_priced_from_its_tokens() {
+        let body = format!(
+            r#"{{"created":1,"data":[{{"b64_json":"{}","revised_prompt":null}}],
+               "usage":{{"input_tokens":1050,"input_tokens_details":{{"text_tokens":50,"image_tokens":1000}},
+               "output_tokens":2000,"total_tokens":3050}}}}"#,
+            b64(PNG)
+        );
+        let (img, text, cost) = read_openai_reply(OPENAI_MODEL, 200, body.as_bytes()).unwrap();
+        let img = img.expect("a picture");
+        assert_eq!(
+            (img.mime.as_str(), img.bytes.as_slice()),
+            ("image/png", PNG)
+        );
+        assert_eq!(text, "");
+        let want = 50.0 * 5e-6 + 1000.0 * 8e-6 + 2000.0 * 30e-6;
+        assert!((cost - want).abs() < 1e-9, "{cost} against {want}");
+        // No breakdown: all input priced as image input, the dearer.
+        let plain = format!(
+            r#"{{"data":[{{"b64_json":"{}"}}],"usage":{{"input_tokens":100,"output_tokens":10}}}}"#,
+            b64(PNG)
+        );
+        let (_, _, cost) = read_openai_reply(OPENAI_MODEL, 200, plain.as_bytes()).unwrap();
+        assert!(
+            (cost - (100.0 * 8e-6 + 10.0 * 30e-6)).abs() < 1e-9,
+            "{cost}"
+        );
+        // A model with no prices here reports none, rather than a guess.
+        let (_, _, cost) = read_openai_reply("dall-e-3", 200, plain.as_bytes()).unwrap();
+        assert_eq!(cost, 0.0);
+    }
+
+    /// **A picture OpenAI's moderation blocks is a refusal, not an error**
+    /// (#2219): its words come back as the answer, as the chat wire's do.
+    #[test]
+    fn openais_moderation_block_is_a_refusal_in_its_own_words() {
+        let body = br#"{"error":{"message":"Your request was rejected by the safety system.",
+            "type":"image_generation_user_error","param":null,"code":"moderation_blocked"}}"#;
+        let (img, text, cost) = read_openai_reply(OPENAI_MODEL, 400, body).unwrap();
+        assert!(img.is_none());
+        assert_eq!(text, "Your request was rejected by the safety system.");
+        assert_eq!(cost, 0.0);
+    }
+
+    /// **Any other failure is an error in OpenAI's words**: an error object,
+    /// one whose message is null, and a body that isn't JSON at all.
+    #[test]
+    fn an_openai_error_is_an_error_carrying_its_words() {
+        let e = format!(
+            "{:#}",
+            read_openai_reply(
+                OPENAI_MODEL,
+                400,
+                br#"{"error":{"message":"Invalid size.","type":"invalid_request_error","code":"invalid_value"}}"#
+            )
+            .unwrap_err()
+        );
+        assert!(e.contains("400") && e.contains("Invalid size."), "{e}");
+        let e = format!(
+            "{:#}",
+            read_openai_reply(
+                OPENAI_MODEL,
+                429,
+                br#"{"error":{"message":null,"code":null}}"#
+            )
+            .unwrap_err()
+        );
+        assert!(e.contains("429") && e.contains("(no message)"), "{e}");
+        let e = format!(
+            "{:#}",
+            read_openai_reply(OPENAI_MODEL, 502, b"<html>Bad gateway</html>").unwrap_err()
+        );
+        assert!(e.contains("502") && e.contains("Bad gateway"), "{e}");
+    }
+
+    /// **A key OpenAI won't draw with says what to do** (#2219): an
+    /// unverified organization's 403, or a model the project can't use, is a
+    /// [`KeyRefused`], whose line names platform.openai.com and OpenRouter.
+    #[test]
+    fn a_key_openai_wont_draw_with_says_what_to_do() {
+        let unverified = br#"{"error":{"message":"Your organization must be verified to use the model `gpt-image-2.6-sunburst`.","type":"invalid_request_error","param":null,"code":null}}"#;
+        let unreachable = br#"{"error":{"message":"The model `gpt-image-2.6-sunburst` does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}"#;
+        for (status, body) in [(403, &unverified[..]), (404, &unreachable[..])] {
+            let e = read_openai_reply(OPENAI_MODEL, status, body).unwrap_err();
+            let refused = e.downcast_ref::<KeyRefused>().expect("a key refused");
+            assert_eq!(refused.status, status);
+            let line = format!("{e}");
+            assert!(line.contains("platform.openai.com"), "{line}");
+            assert!(line.contains("add OpenRouter in Setup"), "{line}");
+            assert!(line.contains("gpt-image-2.6-sunburst"), "{line}");
+            assert!(!line.contains('\n'), "one line: {line}");
+        }
+    }
+
+    /// **OpenAI's wire end to end, against a stand-in** (#2219): the request
+    /// goes to `images/generations` with the key, and the picture and its
+    /// cost come back in the same [`Made`] as the chat wire's.
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn a_picture_is_made_through_openais_images_api() {
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"data":[{{"b64_json":"{}"}}],"usage":{{"input_tokens":10,"output_tokens":100}}}}"#,
+                b64(PNG)
+            )
+            .into_boxed_str(),
+        );
+        let (base, seen) = crate::http::tests::answer_once("200 OK", body);
+        // A local port is the chat wire's address, so its model is named.
+        let c =
+            Client::new(&base, "sk-test", Some(OPENAI_MODEL.into())).speaking(Wire::OpenaiImages);
+        let (made, err) = c.generate("a cat", &[], 1);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(made.images.len(), 1);
+        assert_eq!(made.model, OPENAI_MODEL);
+        assert!(made.cost_usd > 0.0, "{made:?}");
+        let req = seen.join().unwrap();
+        assert!(req.starts_with("POST /images/generations "), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer sk-test"),
+            "{req}"
+        );
+        assert!(req.contains(r#""model":"gpt-image-2.6-sunburst""#), "{req}");
+    }
+
+    /// **A key OpenAI turns down is asked once, not once a variant**
+    /// (#2219): the stand-in answers one request, and three variants asked
+    /// for make one request and one line.
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn a_refused_key_is_asked_once_not_once_a_variant() {
+        let (base, seen) = crate::http::tests::answer_once(
+            "403 Forbidden",
+            r#"{"error":{"message":"Your organization must be verified to use the model.","code":null}}"#,
+        );
+        let c = Client::new(&base, "sk-test", None).speaking(Wire::OpenaiImages);
+        let (made, err) = c.generate("a cat", &[], 3);
+        seen.join().unwrap();
+        let err = format!("{:#}", err.expect("an error"));
+        assert_eq!(made.requests, 1, "{err}");
+        assert!(made.images.is_empty() && made.refusals.is_empty());
+        assert!(err.contains("platform.openai.com"), "{err}");
+        assert!(!err.contains("generation 2"), "{err}");
     }
 }

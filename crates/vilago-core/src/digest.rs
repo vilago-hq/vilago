@@ -700,6 +700,7 @@ mod tests {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         }
     }

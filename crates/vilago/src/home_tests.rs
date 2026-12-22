@@ -62,6 +62,7 @@ mod config_tests {
                     kind: "openai-compatible".into(),
                     base_url: "https://openrouter.ai/api/v1".into(),
                     model: "z-ai/glm-5.3-flash".into(),
+                    backend: None,
                     keyless: false,
                     context: None,
                 },
@@ -208,6 +209,54 @@ model = "deepseek/deepseek-v4.1-flash"
         assert!(why.contains("[realtime]"), "name the section: {why}");
     }
 
+    #[test]
+    fn live_explicit_protocol_wins_for_config_and_saved_keys() {
+        use vilago_core::calls::CallBackend::*;
+        let home = a_home_with(
+            "rt-call-backend",
+            &format!("{A_ROUTED_PROVIDER}\n[realtime]\napi_key_file = \"secrets/openai\"\nmodel = 'gpt-live-1.2'\nbackend = 'openai-realtime'\n"),
+        );
+        let cfg = crate::providers::load_config(&home).unwrap();
+        let who = vilago_core::HumanId("test".into());
+        let selected = || crate::calls::can_take_a_call(&cfg, &home, &who).unwrap().3;
+        assert_eq!(selected(), OpenaiRealtime);
+        std::fs::write(
+            home.join(crate::providers::key_file(&who, "openai-test")),
+            "fake",
+        )
+        .unwrap();
+        std::fs::write(home.join("providers.jsonl"), serde_json::json!({
+            "event":"added","at":1,"person":"test","name":"openai-test","kind":"openai-compatible",
+            "base_url":"https://example.org/v1","model":"gateway","backend":"openai-live"
+        }).to_string()).unwrap();
+        assert_eq!(selected(), OpenaiLive);
+    }
+
+    #[test]
+    fn live_unknown_chat_backend_never_falls_back_to_the_install() {
+        let home = a_home_with(
+            "rt-bad-chat-backend",
+            &format!("{A_ROUTED_PROVIDER}\n[realtime]\napi_key_file = \"secrets/openai\"\n"),
+        );
+        let cfg = crate::providers::load_config(&home).unwrap();
+        let who = vilago_core::HumanId("test".into());
+        std::fs::write(
+            home.join(crate::providers::key_file(&who, "openai-test")),
+            "fake",
+        )
+        .unwrap();
+        std::fs::write(home.join("providers.jsonl"), serde_json::json!({
+            "event":"added","at":1,"person":"test","name":"openai-test","kind":"openai-compatible",
+            "base_url":"https://example.org/v1","model":"gpt-live-1.2","backend":"opneai-live"
+        }).to_string()).unwrap();
+        let why = crate::calls::can_take_a_call(&cfg, &home, &who).unwrap_err();
+        assert!(why.contains("opneai-live"), "{why}");
+        // Even a missing key must not hide the bad protocol.
+        std::fs::remove_file(home.join(crate::providers::key_file(&who, "openai-test"))).unwrap();
+        let why = crate::calls::can_take_a_call(&cfg, &home, &who).unwrap_err();
+        assert!(why.contains("opneai-live"), "{why}");
+    }
+
     /// An agent whose chat runs on OpenRouter still answers its phone, which is
     /// the whole point of the separation.
     #[test]
@@ -217,12 +266,17 @@ model = "deepseek/deepseek-v4.1-flash"
             &format!("{A_ROUTED_PROVIDER}\n[realtime]\napi_key_file = \"secrets/openai\"\n"),
         );
         let cfg = crate::providers::load_config(&home).unwrap();
-        let (url, key, model) =
+        let (url, key, model, backend) =
             crate::calls::can_take_a_call(&cfg, &home, &vilago_core::HumanId("yuki".into()))
                 .unwrap();
         assert_eq!(url, "https://api.openai.com/v1", "the default endpoint");
-        assert_eq!(key, "sk-from-file", "and it is trimmed");
-        assert_eq!(model, "gpt-realtime-2.1");
+        assert_eq!(
+            key.secret(),
+            &vilago_core::Secret::from("sk-from-file"),
+            "and it is trimmed"
+        );
+        assert_eq!(model, "gpt-live-1.2");
+        assert_eq!(backend, vilago_core::calls::CallBackend::OpenaiLive);
     }
 
     /// **The OpenAI card's model is `[realtime]`'s default** (#416): one
@@ -235,7 +289,7 @@ model = "deepseek/deepseek-v4.1-flash"
             &format!("{A_ROUTED_PROVIDER}\n[realtime]\napi_key_file = \"secrets/openai\"\n"),
         );
         let cfg = crate::providers::load_config(&home).unwrap();
-        let (_, _, model) =
+        let (_, _, model, _) =
             crate::calls::can_take_a_call(&cfg, &home, &vilago_core::HumanId("yuki".into()))
                 .unwrap();
         assert_eq!(
@@ -263,10 +317,10 @@ model = "deepseek/deepseek-v4.1-flash"
              model = \"gpt-6-luna\"\n\n[realtime]\nkey_from = \"openai\"\n",
         );
         let cfg = crate::providers::load_config(&home).unwrap();
-        let (_, key, _) =
+        let (_, key, _, _) =
             crate::calls::can_take_a_call(&cfg, &home, &vilago_core::HumanId("yuki".into()))
                 .unwrap();
-        assert_eq!(key, "sk-openai-chat");
+        assert_eq!(key.secret(), &vilago_core::Secret::from("sk-openai-chat"));
 
         let elsewhere = a_home_with(
             "rt-borrow-elsewhere",

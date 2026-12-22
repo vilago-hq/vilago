@@ -195,6 +195,9 @@ async fn echo(tls: Option<Arc<rustls::ServerConfig>>) -> SocketAddr {
                     let sha = crate::server::hex(
                         ring::digest::digest(&ring::digest::SHA256, &body).as_ref(),
                     );
+                    // Check the actual body at the service. A paste returns a
+                    // local receipt, so the caller cannot inspect this echo.
+                    let wrong_body = headers.get("x-test-sha").is_some_and(|v| v != &sha);
                     let j = serde_json::json!({
                         "method": method, "uri": uri, "headers": headers,
                         "len": body.len(), "sha": sha, "body": shown, "seen": seen,
@@ -207,6 +210,9 @@ async fn echo(tls: Option<Arc<rustls::ServerConfig>>) -> SocketAddr {
                             .insert("x-vilago-proxy", "refused".parse().unwrap());
                     }
                     // Not every answer is a 2xx.
+                    if wrong_body {
+                        *r.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                    }
                     if missing {
                         *r.status_mut() = hyper::StatusCode::NOT_FOUND;
                     }
@@ -261,6 +267,13 @@ async fn world() -> World {
 }
 
 async fn world_with(change: impl FnOnce(&mut Hooks)) -> World {
+    world_with_sites(change, Default::default()).await
+}
+
+async fn world_with_sites(
+    change: impl FnOnce(&mut Hooks),
+    paste_sites: std::collections::BTreeMap<String, Vec<crate::Store>>,
+) -> World {
     let names = [
         "api.test",
         "other.test",
@@ -296,6 +309,7 @@ async fn world_with(change: impl FnOnce(&mut Hooks)) -> World {
     let install_ca = pem_der(&cert);
     let (tx, events) = mpsc::unbounded_channel();
     let init = Init {
+        paste_sites,
         ca_cert_pem: cert,
         ca_key_pem: key,
         listen: None,
@@ -2872,6 +2886,7 @@ async fn it_listens_on_loopback_only() {
     let (cert, key) = Ca::generate().unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
     let init = Init {
+        paste_sites: Default::default(),
         ca_cert_pem: cert,
         ca_key_pem: key,
         listen: Some("0.0.0.0:0".parse().unwrap()),
@@ -2918,6 +2933,7 @@ async fn the_proxy_runs_as_a_process_of_its_own() {
     .env(CHILD, "1");
     let (cert, key) = Ca::generate().unwrap();
     let init = Init {
+        paste_sites: Default::default(),
         ca_cert_pem: cert,
         ca_key_pem: key,
         listen: None,

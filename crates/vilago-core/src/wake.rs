@@ -61,8 +61,9 @@ fn rung_for(act: &TaskAct) -> Rung {
         // **A wait and its reply** (#1337): the person is asked in the chat,
         // and the harness hands the row back.
         TaskAct::Waiting { .. } | TaskAct::Replied { .. } => Rung::Free,
-        // **A mark and a pause** (#1649): the lane reorders itself.
-        TaskAct::Marked { .. } | TaskAct::Paused { .. } => Rung::Free,
+        // **A mark and a pause** (#1649): the lane reorders itself. **A
+        // hold** (#2256 PR 6): its agent's resume starts it.
+        TaskAct::Marked { .. } | TaskAct::Paused { .. } | TaskAct::Held { .. } => Rung::Free,
         // **A tag** (#2080): a note's kind of act, never a wake.
         TaskAct::Tagged { .. } | TaskAct::Untagged { .. } => Rung::Free,
     }
@@ -109,6 +110,7 @@ fn describe(act: &TaskAct, id: &TaskId) -> String {
         TaskAct::Paused { for_task } => {
             format!("{} was paused for the stat task {}", id.0, for_task.0)
         }
+        TaskAct::Held { why } => format!("{} was held: its agent was {why}", id.0),
         TaskAct::Tagged { tag } => format!("{} was tagged #{tag}", id.0),
         TaskAct::Untagged { tag } => format!("{} was untagged #{tag}", id.0),
     }
@@ -138,7 +140,7 @@ pub fn wakes_for(batch: &[Transition], rows: &[Row]) -> Vec<Wake> {
         // **An approval row wakes nobody** (#840; deploy's review of #894,
         // P2.4): its person is asked by the harness, and what came of the
         // request reaches the agent as it always has, not through the row.
-        if row.approval.is_some() {
+        if row.approval.is_some() || row.state == crate::task::State::Asked {
             continue;
         }
         // **Reopen on an agent's task, by its own person** (#1070, LLD
@@ -609,7 +611,7 @@ pub fn handoffs_since_a_person(all: &[Transition], id: &TaskId) -> usize {
     let mut hops = 0;
     for t in all.iter().filter(|t| &t.id == id) {
         let to = match &t.act {
-            TaskAct::Created { to, .. } | TaskAct::Reassigned { to } => to,
+            TaskAct::Created { to, .. } | TaskAct::Reassigned { to, .. } => to,
             _ => continue,
         };
         match &t.by {
@@ -1099,7 +1101,7 @@ mod tests {
             &made.id,
             &room,
             Some(agent("j2")),
-            TaskAct::Reassigned { to: agent("j1") },
+            TaskAct::reassigned(agent("j1")),
         )
         .unwrap();
         assert_eq!(handoffs_since_a_person(&t.all().unwrap(), &made.id), 1);
@@ -1109,7 +1111,7 @@ mod tests {
             &made.id,
             &room,
             Some(agent("j1")),
-            TaskAct::Reassigned { to: agent("j2") },
+            TaskAct::reassigned(agent("j2")),
         )
         .unwrap();
         assert_eq!(handoffs_since_a_person(&t.all().unwrap(), &made.id), 2);
@@ -1137,14 +1139,14 @@ mod tests {
                 &made.id,
                 &room,
                 Some(agent("j1")),
-                TaskAct::Reassigned { to: agent("j2") },
+                TaskAct::reassigned(agent("j2")),
             )
             .unwrap();
             t.append(
                 &made.id,
                 &room,
                 Some(agent("j2")),
-                TaskAct::Reassigned { to: agent("j1") },
+                TaskAct::reassigned(agent("j1")),
             )
             .unwrap();
         }
@@ -1158,7 +1160,7 @@ mod tests {
             &made.id,
             &room,
             Some(yuki),
-            TaskAct::Reassigned { to: agent("j2") },
+            TaskAct::reassigned(agent("j2")),
         )
         .unwrap();
         assert_eq!(
@@ -1191,7 +1193,7 @@ mod tests {
                 &made.id,
                 &room,
                 Some(agent(from)),
-                TaskAct::Reassigned { to: agent(to) },
+                TaskAct::reassigned(agent(to)),
             )
             .unwrap();
             assert_eq!(
@@ -1407,7 +1409,7 @@ mod tests {
                 &made.id,
                 &ConvId("r".into()),
                 Some(agent("j2")),
-                TaskAct::Reassigned { to: agent("j3") },
+                TaskAct::reassigned(agent("j3")),
             )
             .unwrap();
         let w = wakes_for(&[made, moved], &t.rows().unwrap());
@@ -1951,6 +1953,7 @@ mod saying_what_it_comes_after {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
         }
@@ -2460,6 +2463,7 @@ mod work_that_never_started {
                 parent: None,
                 titled_by: None,
                 raised_from: None,
+                from_their_words: false,
                 tags: Vec::new(),
             },
         }

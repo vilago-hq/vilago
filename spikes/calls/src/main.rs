@@ -696,10 +696,7 @@ async fn live(home: &str, secs: u64, key: Option<String>, solo: bool, bridge: bo
         let Some(ctx) = accounts.get_account(*id) else {
             continue;
         };
-        let addr = ctx
-            .get_config(Config::ConfiguredAddr)
-            .await?
-            .unwrap_or_default();
+        let addr = ctx.get_primary_self_addr().await.unwrap_or_default();
         let name = ctx
             .get_config(Config::Displayname)
             .await?

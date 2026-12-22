@@ -110,7 +110,7 @@ pub(crate) fn settle_parents(
             continue;
         };
         let gone = match &t.act {
-            TaskAct::Reassigned { to } => Some(to),
+            TaskAct::Reassigned { to, .. } => Some(to),
             TaskAct::Closed { .. }
             | TaskAct::Failed { .. }
             | TaskAct::Declined { .. }
@@ -727,6 +727,8 @@ mod tests {
                 "closed by him" => vilago_core::act_from("close", None, None, Vec::new()).unwrap(),
                 "deleted" => vilago_core::act_from("delete", None, None, Vec::new()).unwrap(),
                 _ => TaskAct::Reassigned {
+                    reason: None,
+                    from_their_words: false,
                     to: Party::Human {
                         human: HumanId("mia".into()),
                     },
@@ -751,6 +753,8 @@ mod tests {
             &it.origin,
             Some(Party::Human { human: yuki() }),
             TaskAct::Reassigned {
+                reason: None,
+                from_their_words: false,
                 to: Party::Human {
                     human: HumanId("mia".into()),
                 },
@@ -867,6 +871,8 @@ mod tests {
             &it.origin,
             Some(Party::Human { human: yuki() }),
             TaskAct::Reassigned {
+                reason: None,
+                from_their_words: false,
                 to: Party::Human {
                     human: HumanId("mia".into()),
                 },

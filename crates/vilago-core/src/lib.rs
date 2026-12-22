@@ -64,6 +64,7 @@ pub mod models;
 pub mod naming;
 pub mod next_steps;
 pub mod observe;
+pub mod openai_key;
 pub mod outbox;
 pub mod parsed;
 pub mod pass;
@@ -140,8 +141,9 @@ pub use results::{check_links, Opens, PathView, Place, Shown, LINKS_MAX, LINK_MA
 pub use rotation::{Incoming, Plan, Ring, Rings, Why};
 pub use runtime::{
     Answer, Ask, Came, Continuity, Exchange, Fake, LoginRefused, NoTools, Repeats, Runtime, Seen,
-    Told, TooMuchContext, ToolDef, ToolReach, ToolSurface, Window, Withheld,
-    RESERVED_FOR_RECORDING, THIRD_IDENTICAL_CALL, WITHHELD_RECORD,
+    Told, TooMuchContext, ToolDef, ToolReach, ToolSurface, WebSearch, Window, Withheld,
+    RESERVED_FOR_RECORDING, THIRD_IDENTICAL_CALL, WEB_SEARCH, WEB_SEARCHES_PER_REQUEST,
+    WEB_SEARCHES_PER_TURN, WITHHELD_RECORD,
 };
 pub use schedule::{
     check_prompt as check_job_prompt, describe as describe_cron, fires_in_the_next_week,

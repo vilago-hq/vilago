@@ -58,6 +58,15 @@ impl TurnId {
     /// A turn no message started. `what` names the kind, so a log or a store
     /// can say which.
     pub fn generated(what: &str) -> Self {
+        Self::unique(&format!("g:{what}"))
+    }
+
+    /// A live call or its separate turn to raise tasks after hangup (#2308).
+    pub fn call() -> Self {
+        Self::unique("c")
+    }
+
+    fn unique(prefix: &str) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
@@ -65,7 +74,7 @@ impl TurnId {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        TurnId(format!("g:{what}:{t}:{n}"))
+        TurnId(format!("{prefix}:{t}:{n}"))
     }
 
     /// **The Message-ID of the message that started this turn**, if one did
@@ -116,6 +125,16 @@ impl TurnId {
     /// this.
     pub fn is_message_or_ring(&self) -> bool {
         self.is_message() || self.is_pebble()
+    }
+
+    pub fn is_call(&self) -> bool {
+        self.0.starts_with("c:")
+    }
+
+    /// Only for recording what prompted a task hand-off. A call gives
+    /// none of the other permissions a message or ring note would.
+    pub fn is_their_words(&self) -> bool {
+        self.is_message_or_ring() || self.is_call()
     }
 
     /// The job a fired turn is for, when this is one.
@@ -982,6 +1001,21 @@ mod tests {
         assert_eq!(t.schedule(), Some(crate::ScheduleId("s23".into())));
         assert_eq!(TurnId::message("x@y").schedule(), None);
         assert_eq!(TurnId::generated("boot").schedule(), None);
+    }
+
+    #[test]
+    fn a_call_identifies_their_words_only_for_task_hands() {
+        let live = TurnId::call();
+        let rows = TurnId::call();
+        assert_ne!(live, rows);
+        assert!(!TurnId::generated("call").is_their_words());
+        assert!(!TurnId::message("c:").is_call());
+        for turn in [live, rows] {
+            assert!(turn.is_call());
+            assert!(turn.is_their_words());
+            assert!(!turn.is_message_or_ring());
+            assert!(turn.schedule().is_none());
+        }
     }
 
     /// **A ring note is its person's word, not a message** (#1023): the

@@ -260,6 +260,11 @@ function wireSetup(list, sc) {
     go("setup-ponto-new");
   };
   for (const b of all("[data-go]")) b.onclick = () => go(b.dataset.go);
+  for (const b of all("[data-facts-again]")) b.onclick = () => askFacts("tap");
+  for (const b of all("[data-pictures-from]")) b.onclick = () => {
+    const from = b.dataset.picturesFrom;
+    if (ownChat() && ACS.facts && from !== ACS.facts.pictures_from) send({ v: 1, kind: "agentconfig.prefs", pictures_from: from });
+  };
   for (const b of all("[data-setup-open]")) b.onclick = () => go("setup-" + b.dataset.setupOpen);
   for (const b of all("[data-disconnect]")) b.onclick = () => {
     const kind = b.dataset.disconnect;
@@ -344,6 +349,38 @@ function wireAgents(list, a) {
     go(b.dataset.go);
   };
   if (!a) return;
+  // **Pause, Resume** (#2214): asked, and shown paused (or not) at once; the
+  // facts the harness posts next say the same.
+  for (const b of list.querySelectorAll("[data-pause]")) b.onclick = () => {
+    const agent = b.dataset.agent;
+    const was = b.dataset.pause === "resume";
+    PAUSE_SAID.delete(agent);
+    if (was) send({ v: 1, kind: "agentconfig.resume", agent });
+    else send({ v: 1, kind: "agentconfig.pause", agent });
+    const mine = AGENTS && (AGENTS.agents || []).find((x) => x.agent === agent);
+    if (mine) mine.paused = !was;
+    render();
+  };
+  // **Remove** (#2214): the name typed, and a button that waits for it.
+  const typedName = list.querySelectorAll("[data-remove-typed]")[0];
+  const removeGo = list.querySelectorAll("[data-remove-go]")[0];
+  if (typedName && removeGo) {
+    const may = () => {
+      const n = REMOVAL_COUNTS.get(a.agent);
+      return typedName.value === a.agent && !!n && !n.last;
+    };
+    typedName.oninput = () => {
+      REMOVAL.set(a.agent, { ...(REMOVAL.get(a.agent) || {}), typed: typedName.value, said: null });
+      // The page draws the button from the draft: its `disabled` is its.
+      render();
+    };
+    removeGo.onclick = () => {
+      if (!may()) return;
+      send({ v: 1, kind: "agentconfig.remove", agent: a.agent, typed: typedName.value });
+      REMOVAL.set(a.agent, { ...(REMOVAL.get(a.agent) || {}), said: null, sent: true });
+      render();
+    };
+  }
   // Array.from: a browser's NodeList has no `find`.
   const field = (k) => Array.from(list.querySelectorAll("[data-job]")).find((n) => n.dataset.job === k);
   const title = field("title");

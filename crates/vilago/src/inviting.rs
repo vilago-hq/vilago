@@ -15,7 +15,7 @@
 //!   whoever completed it as the person invited, unless their key is already
 //!   somebody's, under the name their own Delta Chat profile gives
 //!   ([`joining_name`]; else the invite's name or the Board's label), which
-//!   decides their id and letter (#966). Their agent, "Unu" until then, is
+//!   decides their id and letter (#966). Their agent, "Ariel" until then, is
 //!   renamed and given its profile note before its hello. An invite made
 //!   before #966 keeps the id and prefix it fixed.
 //! - [`end_invites`], on each tick: removes the account of an invite the
@@ -67,7 +67,7 @@ pub(crate) struct Plan {
     pub(crate) prefix: String,
     /// Their first agent's serial, `o1`.
     pub(crate) serial: String,
-    /// And its name, "Unu - o1".
+    /// And its name, "Ariel - o1".
     pub(crate) display: String,
     /// The inviting agent's provider and model (D4b), until they add their
     /// own.
@@ -166,7 +166,7 @@ pub(crate) fn plan(
     }
     let (id, prefix) = person_for(&st.registry, &store.reserved()?, name);
     let serial = vilago_core::serial(&prefix, 1);
-    let display = vilago_core::display_name(&serial, 1);
+    let display = vilago_core::naming::compose(&serial, &unnamed());
 
     // **The inviting agent's provider** (D4b), and its model when it
     // overrides the provider's own. Recorded for the new agent when they
@@ -229,12 +229,13 @@ pub(crate) fn question(
         let or_else = format!(" ({name}, if it gives none they can go by)");
         (name.clone(), name, or_else)
     };
-    // **What a yes makes, as it is** (#966): the agent is Unu until they
+    // **What a yes makes, as it is** (#966): the agent is Ariel until they
     // join, and they join under their own Delta Chat name.
+    let first = unnamed();
     format!(
         "{} asks to invite {whom} to this install.\n\
          They get their own first agent, on {on} -- the provider {} runs on -- until \
-         they add their own. It is called Unu until they join, then takes its name and \
+         they add their own. It is called {first} until they join, then takes its name and \
          number from theirs. I post a link here for you to send them, and the first \
          person to open it within 24 hours joins under their own Delta Chat \
          name{or_else}.\n\n\
@@ -371,8 +372,9 @@ pub(crate) async fn invite_pending(
                 } else {
                     (format!("{}'s invite", p.name), p.name.clone())
                 };
+                let first = unnamed();
                 let said = format!(
-                    "Here is {whose}. Send it to {to}: it connects them with Unu, their first \
+                    "Here is {whose}. Send it to {to}: it connects them with {first}, their first \
                      agent, which takes their name when they join. It's in your chat too, with a \
                      QR code."
                 );
@@ -398,13 +400,12 @@ pub(crate) async fn invite_pending(
     Ok(())
 }
 
-/// **A new invite's agent is plain "Unu" until its person joins** (#966):
-/// its letter and number are theirs, and nobody knows their name yet. The
-/// link and the handshake say this.
-fn unnamed() -> String {
-    crate::approvals::capitalized(
-        &vilago_core::naming::esperanto(1).unwrap_or_else(|| "unu".into()),
-    )
+/// **A new invite's agent is plain "Ariel" until its person joins** (#966,
+/// #2222): the first name on the list, which every person's first agent
+/// gets. Its letter and number are theirs, and nobody knows their name yet.
+/// The link and the handshake say this.
+pub(crate) fn unnamed() -> String {
+    vilago_core::naming::LIST[0].to_string()
 }
 
 /// **One invite**: the provider asked, then the account, recorded before
@@ -513,9 +514,10 @@ async fn post_link(
             format!("{}'s invite", p.name),
         )
     };
+    let first = unnamed();
     let text = format!(
         "{opening}. Send it to {to}: when they open it in Delta Chat they are connected \
-         with Unu, their first agent, which takes their name and says hello. It admits the \
+         with {first}, their first agent, which takes their name and says hello. It admits the \
          first person who opens it, once, until {}. Ask me to cancel it before then if you \
          need to.\n\n{link}",
         until(
@@ -525,7 +527,7 @@ async fn post_link(
     );
     let chat = open_seat(&actx, &st.registry, &asker).await?;
     let mut msg = Message::new(Viewtype::Image);
-    msg.set_file_from_bytes(&actx, "invite.png", &qr_png(&link)?, Some("image/png"))?;
+    msg.set_file_from_bytes(&actx, "invite.png", &qr_png(&link)?)?;
     msg.set_text(text);
     crate::dc::send(&actx, chat, &mut msg).await?;
     if let Some(seat) = seat_of(&st.registry, &asker) {
@@ -760,6 +762,9 @@ pub(crate) async fn on_handshake(
     let first = InstanceKey::new(&id.0, &serial);
     next.registry
         .add_instance(&id, &serial, made.account, &agent_address);
+    // **Its list name, stored** (#2222): the first on the list, as every
+    // person's first agent has it, and the same the invite said it would be.
+    next.registry.give_list_name(&first);
     next.registry.set_instance_key(&first, &agent_key);
     remember_provider(
         &mut next,
@@ -805,9 +810,9 @@ pub(crate) async fn on_handshake(
             .await;
     }
     // **Renamed before the hello** (#966): Delta Chat takes a contact's name
-    // from each message's sender, so the welcome renames "Unu" on their side.
+    // from each message's sender, so the welcome renames "Ariel" on their side.
     // And whose it is, in its profile note (Yuki, 2026-10-10).
-    let shown = vilago_core::display_name(&serial, 1);
+    let shown = st.registry.shown(&first.agent);
     let renamed = match st.registry.instances.iter().find(|i| i.key() == first) {
         Some(inst) => crate::names::name_account(&ctx, &st.registry, inst).await,
         None => Err(anyhow::anyhow!("{first} is not registered")),
@@ -1072,7 +1077,7 @@ fn stop_key(ctx: &Context) -> PathBuf {
 /// **Whether `ctx`'s IO has stopped**, starting a task to stop it the first
 /// time it is asked. The pass that asks never waits: it ends the invite on
 /// a later pass, once this says `true`.
-fn io_stopped(home: &Path, ctx: &Context) -> bool {
+pub(crate) fn io_stopped(home: &Path, ctx: &Context) -> bool {
     let db = stop_key(ctx);
     let all = stops(home);
     let mut m = all.lock().unwrap_or_else(|e| e.into_inner());
@@ -1090,6 +1095,36 @@ fn io_stopped(home: &Path, ctx: &Context) -> bool {
             false
         }
     }
+}
+
+/// **Remove `account` from `accounts` once its IO has stopped** ([`io_stopped`])
+/// (#2214): under the same deadline as an invite's, and its entry in the
+/// stopped list forgotten. `Ok(false)` while the IO has not stopped yet, to
+/// be asked again on a later pass; never waited on in the loop.
+pub(crate) async fn remove_when_stopped(
+    home: &Path,
+    accounts: &mut Accounts,
+    account: u32,
+) -> Result<bool> {
+    let Some(ctx) = accounts.get_account(account) else {
+        return Ok(true);
+    };
+    if !io_stopped(home, &ctx) {
+        return Ok(false);
+    }
+    match tokio::time::timeout(REMOVE_WITHIN, accounts.remove_account(account)).await {
+        Ok(removed) => removed.with_context(|| format!("removing account {account}"))?,
+        Err(_) => eprintln!(
+            "vilago: removing account {account} took over {}s; it is out of the account \
+             list, and its directory may remain until the next start removes it",
+            REMOVE_WITHIN.as_secs()
+        ),
+    }
+    stops(home)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&stop_key(&ctx));
+    Ok(true)
 }
 
 /// **What an agent's turn is told about invites it asked for that are
@@ -1907,7 +1942,7 @@ mod tests {
         );
     }
 
-    /// **Invited as Oswald, joined as Sam** (#966): "Unu" until the join;
+    /// **Invited as Oswald, joined as Sam** (#966): "Ariel" until the join;
     /// then registered under the profile's name and letter, the agent renamed
     /// before its hello, and the founder told both names.
     #[tokio::test(flavor = "multi_thread")]
@@ -1923,8 +1958,8 @@ mod tests {
                     .await
                     .unwrap()
                     .as_deref(),
-                Some("Unu"),
-                "Unu until they join"
+                Some("Ariel"),
+                "Ariel until they join"
             );
         }
         i.add_stranger("oswald").await;
@@ -1962,7 +1997,7 @@ mod tests {
                     .await
                     .unwrap()
                     .as_deref(),
-                Some("Unu - s1"),
+                Some("Ariel - s1"),
                 "renamed before the hello"
             );
             assert_eq!(
@@ -2170,7 +2205,7 @@ mod tests {
             id: HumanId("oswald".into()),
             prefix: "o".into(),
             serial: "o1".into(),
-            display: "Unu - o1".into(),
+            display: "Ariel - o1".into(),
             runs_on: Assignment {
                 provider: "cc".into(),
                 model: Some("sonnet".into()),
@@ -2183,13 +2218,13 @@ mod tests {
         let q = question(&AgentId("j1".into()), &named("Oswald"), &plan);
         assert!(q.starts_with("j1 asks to invite Oswald"), "{q}");
         // **What a yes makes, as it is now** (#966, the final review's
-        // Important 4): the agent is Unu until they join, and they join under
-        // their own Delta Chat name -- never "joins as Oswald", "Unu - o1".
+        // Important 4): the agent is Ariel until they join, and they join under
+        // their own Delta Chat name -- never "joins as Oswald", "Ariel - o1".
         assert!(q.contains("their own first agent, on cc (sonnet)"), "{q}");
-        assert!(q.contains("called Unu until they join"), "{q}");
+        assert!(q.contains("called Ariel until they join"), "{q}");
         assert!(q.contains("joins under their own Delta Chat name"), "{q}");
         assert!(
-            !q.contains("Unu - o1") && !q.contains("joins as Oswald"),
+            !q.contains("Ariel - o1") && !q.contains("joins as Oswald"),
             "{q}"
         );
         assert!(q.ends_with("1 - Invite Oswald\n2 - Don't"), "{q}");
@@ -2261,11 +2296,11 @@ mod tests {
             .agents_manager()
             .get_account(m.account)
             .expect("o1's account");
-        // **Unu until they join** (#966): their letter and number come from
+        // **Ariel until they join** (#966): their letter and number come from
         // their own name, at the join.
         assert_eq!(
             o1.get_config(Config::Displayname).await.unwrap().as_deref(),
-            Some("Unu")
+            Some("Ariel")
         );
         let posted: Vec<Message> = in_yukis_chat(&i)
             .await
@@ -2280,13 +2315,13 @@ mod tests {
             .find(|l| l.starts_with("https://i.delta.chat/#"))
             .unwrap_or_else(|| panic!("no link: {text}"))
             .to_string();
-        // **Unu until they join** (#966), in the text and in the link's own
+        // **Ariel until they join** (#966), in the text and in the link's own
         // name, which their Delta Chat shows while it connects.
         assert!(
-            text.contains("Send it to Oswald") && text.contains("connected with Unu"),
+            text.contains("Send it to Oswald") && text.contains("connected with Ariel"),
             "{text}"
         );
-        assert!(link.ends_with("&n=Unu"), "{link}");
+        assert!(link.ends_with("&n=Ariel"), "{link}");
 
         // Every phase is recorded; the answer is told the invite is open.
         let answer = Arc::new(Says::new("noted"));

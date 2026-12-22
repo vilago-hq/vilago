@@ -1348,10 +1348,14 @@ mod tests {
         );
         let home = home("ponto-refresh-operators-secret");
         let mut c = connection();
-        c.description.id = Id::parse("gmail").unwrap();
-        c.description.origin = Origin::Catalog;
+        c.description = ponto::catalog::google_gmail_mcp()
+            .describe_code_signed_in(&Default::default())
+            .unwrap()
+            .unwrap()
+            .0;
         let whose = |c: &ponto::Connection| {
-            crate::ponto_device::refresh_secret(&home, c).map(|s| s.expose().to_string())
+            crate::ponto_device::refresh_secret_with_google(&home, c)
+                .map(|s| s.expose().to_string())
         };
         assert_eq!(whose(&c), None, "no app on this install yet");
         std::fs::write(
@@ -1363,6 +1367,10 @@ mod tests {
         let kept = crate::ponto_device::app_secret(&home, "google-workspace");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, "op-secret-do-not-print\n").unwrap();
+        assert!(
+            crate::ponto_device::refresh_secret(&home, &c).is_none(),
+            "off the service list"
+        );
         assert_eq!(whose(&c).as_deref(), Some("op-secret-do-not-print"));
         let mut pasted = c.clone();
         pasted.description.engine = Engine::Token;
@@ -1370,8 +1378,8 @@ mod tests {
         let mut by_hand = c.clone();
         by_hand.description.origin = Origin::ByHand;
         assert_eq!(whose(&by_hand), None, "not the catalog's");
-        let mut linear = c.clone();
-        linear.description.id = Id::parse("linear").unwrap();
+        let mut linear = connection();
+        linear.description.origin = Origin::Catalog;
         assert_eq!(whose(&linear), None, "on vilago's own client");
     }
 

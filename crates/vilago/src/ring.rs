@@ -1283,6 +1283,13 @@ async fn one_candidates_turns(
     // **Not while an update waits** (#1637): a walk begun before the hold
     // starts no further turn until it is over.
     crate::updating::wait_out(home).await;
+    // **Not an agent its person paused** (#2214): left out of the ring as it
+    // is made, so this is one paused after, and the room's lane is not held
+    // for as long as a pause lasts.
+    if crate::paused::holds_off(home, &key) {
+        println!("vilago: {key} was paused or removed: it takes no turn in {conv_name}");
+        return Ok(Then::Next);
+    }
     // In flight, for the deploy check, from here until this candidate's
     // turn ends, however it ends -- the guard drops on every `continue` out
     // of this loop body.
@@ -2278,7 +2285,7 @@ pub(crate) async fn say_to_room(s: Saying<'_>, reply: &str) -> Result<String> {
                 }
             };
             m.set_text(vilago_core::event::lead_to(reply, &name));
-            m.set_file_from_bytes(ctx, &name, reply.as_bytes(), None)?;
+            m.set_file_from_bytes(ctx, &name, reply.as_bytes())?;
         } else {
             m.set_text(reply.to_string());
         }
@@ -2582,6 +2589,10 @@ pub(crate) async fn answer_in_chorus(
     let left_before = LeftBefore::now(home, &key.agent);
     // **Not while an update waits** (#1637), as the ring's own turn.
     crate::updating::wait_out(home).await;
+    if crate::paused::holds_off(home, &key) {
+        println!("vilago: {key} was paused or removed: it takes no turn in {conv_name}");
+        return Sung::default();
+    }
     let _in_flight = InFlight::mark(home, &answerer.agent);
     println!("vilago: turn for {key} in {conv_name} (with the others)");
 
@@ -3148,11 +3159,13 @@ mod a_work_turn_that_stopped {
             ended_at: 0,
             handed_by: None,
             handed_at: 0,
+            handed_seq: 0,
             stopped: None,
             waiting: None,
             answered: None,
             mark: None,
             paused: None,
+            held: None,
             after: Vec::new(),
             parent: None,
             titled_by: None,

@@ -119,10 +119,12 @@ test('Day: a month to tap a day in, Set keeps it, and No date clears it', () => 
   let t = pickOpen(run, 'day');
   assert.ok(t.includes('data-picker="day"') && t.includes('October 2026'), t);
   assert.ok(t.includes('No date · Someday'), t);
-  assert.ok(/class="cday today[^"]*" data-cal-day="2026-10-14"/.test(t), 'today outlined: ' + t);
+  assert.ok(/class="cday on" data-cal-day="2026-10-14"/.test(t), 'today starts selected');
+  assert.ok(t.includes('data-quick-day="2026-10-14" aria-pressed="true"'), 'Today is pressed');
   pressNew(run, 'cal-day', 'calDay', '2026-10-16');
   t = run.text();
   assert.ok(/class="cday on[^"]*" data-cal-day="2026-10-16"/.test(t), 'the pick filled: ' + t);
+  assert.ok(/class="cday today[^"]*" data-cal-day="2026-10-14"/.test(t), 'today outlined: ' + t);
   assert.deepEqual(values(run)[0], ['day', 'Fri 16'], 'its chip says what Set would keep (#1333)');
   setPick(run);
   assert.ok(!run.text().includes('data-picker'), 'Set closes it');
@@ -134,12 +136,88 @@ test('Day: a month to tap a day in, Set keeps it, and No date clears it', () => 
   assert.ok(!run.text().includes('data-picker'), 'No date closes it');
   assert.deepEqual(values(run)[0], ['day', 'Day']);
 });
+// Five minutes into Thursday in the person's zone, still Wednesday on the device (#2335).
+const tokyoSeat = { ...utcSeat, zone: 'Asia/Tokyo' };
+const justAfterMidnight = { now: Date.UTC(2026, 9, 14, 15, 5), deviceZone: 'UTC' };
+test('Day defaults to today on New task and Set keeps it even if the title changes', () => {
+  const run = newDraft([facts([], tokyoSeat)], justAfterMidnight);
+  pickOpen(run, 'day');
+  leaveNew(run);
+  assert.equal(run.ev('NEW.day'), '');
+  typeNew(run, 'Friday');
+  assert.equal(run.ev('NEW.day'), '2026-10-16');
+  assert.ok(pickOpen(run, 'day').includes('class="cday on" data-cal-day="2026-10-16"'));
+  setPick(run);
+  typeNew(run, '');
+  assert.equal(run.ev('NEW.day'), '');
+  pickOpen(run, 'day');
+  setPick(run);
+  assert.equal(run.ev('NEW.day'), '2026-10-15');
+  assert.equal(run.ev('NEW.dayPicked'), true);
+  typeNew(run, 'Friday');
+  assert.equal(run.ev('NEW.day'), '2026-10-15');
+});
+test('Day on a task keeps its date or sends today on Set', () => {
+  const rows = [mineAt('r1', { due: dueOn('2026-10-20') }), mineAt('r2')];
+  const run = loadCard([facts(rows, tokyoSeat)], { ...asYuki, ...justAfterMidnight });
+  const w = whenOn(run);
+  openPage(run, 'r1');
+  assert.ok(w.open('day').includes('class="cday on" data-cal-day="2026-10-20"'));
+  w.save();
+  assert.equal(w.sent().length, 0);
+  openPage(run, 'r2');
+  w.open('day');
+  keyDown(run, 'Escape');
+  assert.equal(w.sent().length, 0);
+  w.open('day');
+  w.save();
+  assert.deepEqual(w.sent().map((p) => [p.id, p.due]), [['r2', { day: '2026-10-15' }]]);
+});
+// An hour from the instant, rounded to the nearest five minutes (#2337).
+for (const [zone, now, day, at] of [
+  ['UTC', Date.UTC(2026, 9, 14, 9, 58), '2026-10-14', '11:00'],
+  ['UTC', Date.UTC(2026, 9, 14, 9, 52), '2026-10-14', '10:50'],
+  // Rounding alone can move the suggestion into tomorrow.
+  ['UTC', Date.UTC(2026, 9, 14, 22, 58), '2026-10-15', '00:00'],
+  // 01:40 just before the clocks jump to 03:00.
+  ['America/New_York', Date.UTC(2026, 2, 8, 6, 40), '2026-03-08', '03:40'],
+  // 00:07:30 on Thursday, still Wednesday on the device.
+  ['Asia/Kathmandu', Date.UTC(2026, 9, 14, 18, 22, 30), '2026-10-15', '01:10'],
+]) {
+  test('Time opens an hour ahead in ' + zone + ' and Set keeps ' + at, () => {
+    const run = newDraft([facts([], { ...utcSeat, zone })], { now, deviceZone: 'UTC' });
+    pickOpen(run, 'time');
+    const pressed = onScreen(run, '[data-wheel]').filter((b) => b.attrs['aria-pressed'] === 'true');
+    const [h, m] = at.split(':').map(Number);
+    assert.deepEqual(pressed.map((b) => b.dataset.wheel), ['h:' + (h % 12 || 12), 'm:' + m, h < 12 ? 'p:AM' : 'p:PM']);
+    setPick(run);
+    assert.equal(run.ev('NEW.at'), at);
+    assert.equal(run.ev('NEW.day'), day);
+  });
+}
+test('Time on a task keeps its own time or sends the suggestion only on Set', () => {
+  const rows = [mineAt('r1', { due: dueOn('2026-10-20', '16:35') }), mineAt('r2')];
+  const run = loadCard([facts(rows, tokyoSeat)], { ...asYuki, ...justAfterMidnight });
+  const w = whenOn(run);
+  openPage(run, 'r1');
+  w.open('time');
+  assert.equal(run.ev('PICKED.at'), '16:35');
+  w.save();
+  assert.equal(w.sent().length, 0);
+  openPage(run, 'r2');
+  w.open('time');
+  keyDown(run, 'Escape');
+  assert.equal(w.sent().length, 0);
+  w.open('time');
+  w.save();
+  assert.deepEqual(w.sent().map((p) => [p.id, p.due]), [['r2', { day: '2026-10-15', at: '01:05' }]]);
+});
 test('Time: three columns to tap, Set keeps the time, and No time clears it', () => {
-  const run = newDraft();
+  const run = newDraft([], { now: Date.UTC(2026, 9, 14, 11, 58) });
   let t = pickOpen(run, 'time');
   assert.ok(t.includes('data-picker="time"') && t.includes('No time'), t);
-  // Opened with no time: the next whole hour (now is 12:00 UTC).
-  assert.ok(t.includes('class="wcell w0" data-wheel="h:1"') && t.includes('data-wheel="p:PM"'), t);
+  // 11:58 rounds up across noon to 1 PM.
+  assert.ok(t.includes('class="wcell w0" data-wheel="h:1"') && t.includes('class="wcell w0" data-wheel="p:PM"'));
   pressNew(run, 'wheel', 'wheel', 'h:3');
   // Two either side are shown: 30 is three taps from 00.
   assert.equal(onScreen(run, '[data-wheel]').filter((b) => b.dataset.wheel === 'm:30').length, 0);
@@ -332,18 +410,37 @@ test('the focus stays on the control that had it when the card is drawn again', 
   page.text();
   assert.ok(page.focused() && page.focused().dataset.pageBack, JSON.stringify(page.focused() && page.focused().dataset));
 });
-test('late at night, a time dialled for tonight stays tonight; midnight is tomorrow', () => {
+// 23:30 in Tokyo, 14:30 on the device.
+for (const [word, day] of [['today', '2026-10-15'], ['Friday', '2026-10-16']]) {
+  test('Time past midnight with ' + word + ' in the title gives ' + day, () => {
+    const run = newDraft([facts([], tokyoSeat)], { now: Date.UTC(2026, 9, 14, 14, 30), deviceZone: 'UTC' });
+    typeNew(run, word);
+    pickOpen(run, 'time');
+    assert.equal(run.ev('PICKED.day'), day);
+    setPick(run);
+    assert.equal(run.ev('NEW.at'), '00:30');
+    assert.equal(run.ev('NEW.day'), day);
+    if (word === 'today') {
+      typeNew(run, 'today!');
+      assert.equal(run.ev('NEW.day'), day);
+      assert.equal(run.ev('NEW.dayPicked'), true);
+      assert.equal(run.ev('NEW.wordDay'), false);
+    }
+  });
+}
+test('late at night, a time dialled for tonight stays tonight', () => {
   const run = newDraft([], { now: Date.UTC(2026, 9, 14, 23, 10) });
   pickOpen(run, 'time');
-  // The columns show five values round the one picked: 45 comes into view at 50.
-  for (const v of ['h:11', 'm:50', 'm:45', 'p:PM']) pressNew(run, 'wheel', 'wheel', v);
+  // From 00:10, step through 00 and 50 to bring 45 into view.
+  for (const v of ['h:11', 'm:0', 'm:50', 'm:45', 'p:PM']) pressNew(run, 'wheel', 'wheel', v);
   setPick(run);
   assert.deepEqual(values(run).slice(0, 2), [['day', 'Wed 14'], ['time', '11:45 PM']]);
 });
 test('midnight moved to tomorrow stays there as the title is typed', () => {
-  const run = newDraft([], { now: Date.UTC(2026, 9, 14, 23, 30) });
+  const run = newDraft([], { now: Date.UTC(2026, 9, 14, 22, 0) });
   typeNew(run, 'call mum today');
   pickOpen(run, 'time');
+  for (const v of ['h:12', 'p:AM']) pressNew(run, 'wheel', 'wheel', v);
   setPick(run);
   typeNew(run, 'call mum today!');
   addNew(run);

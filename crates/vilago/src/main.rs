@@ -34,6 +34,7 @@ mod boot;
 // **Moved to `vilago-integrations`** (#1633), and kept at these paths.
 pub(crate) use vilago_integrations::calendar;
 mod call_api;
+mod call_video;
 mod calls;
 // **Moved to `vilago-integrations`** (#1633), and kept at these paths.
 pub(crate) use vilago_integrations::captools;
@@ -98,6 +99,7 @@ mod ladders;
 mod latefiles;
 mod live_checks;
 mod observing;
+mod paused;
 mod watching;
 // **Moved to `vilago-integrations`** (#1633), and kept at these paths.
 pub(crate) use vilago_integrations::mail_read;
@@ -108,6 +110,7 @@ mod mcp_local;
 mod mcp_remote;
 mod mcp_stdio;
 mod media;
+mod memory_lock;
 mod names;
 mod next_steps;
 mod onboarding;
@@ -161,6 +164,7 @@ mod ssh_setup;
 mod statics_tests;
 // **Moved to `vilago-home`** (#1641), and kept at these paths.
 pub(crate) use vilago_home::state;
+mod removing;
 mod stops;
 mod tick;
 mod tools_facts;
@@ -911,6 +915,37 @@ mod a_real_dc_core_account {
         let id = accounts.add_account().await.expect("account");
         let ctx = accounts.get_account(id).expect("context");
         (accounts, ctx)
+    }
+
+    /// **A key-contact for `addr` on `ctx`**: dc-core 2.70 took ad-hoc groups
+    /// out, so a group admits only contacts with a key. Another account with
+    /// that address makes its card, which holds its key, and `ctx` imports it.
+    /// Importing a card needs `ctx`'s own key, which needs an address, so an
+    /// account with none is given `me@example.org`.
+    pub(super) async fn key_contact(
+        ctx: &Context,
+        name: &str,
+        addr: &str,
+    ) -> deltachat::contact::ContactId {
+        if ctx.get_primary_self_addr().await.is_err() {
+            crate::dc::give_test_address(ctx, "me@example.org")
+                .await
+                .expect("an address");
+        }
+        let (_accounts, other) = one().await;
+        crate::dc::give_test_address(&other, addr)
+            .await
+            .expect("an address");
+        other
+            .set_config(crate::dc::Config::Displayname, Some(name))
+            .await
+            .expect("a name");
+        let card = deltachat::contact::make_vcard(&other, &[deltachat::contact::ContactId::SELF])
+            .await
+            .expect("the card");
+        deltachat::contact::import_vcard(ctx, &card)
+            .await
+            .expect("the card imported")[0]
     }
 }
 

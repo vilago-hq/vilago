@@ -1,0 +1,11 @@
+{
+    "as_of": "2026-12-20",
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "usd_per_minute": {
+        "gpt-live-1.2": {"audio": 0.05, "additional_video": 0.02}
+    },
+    "usd_per_million_tokens": {
+        "gpt-6-luna": {"input": 0.10, "cached_input": 0.01, "output": 0.50},
+        "gpt-6-sol": {"input": 2.00, "cached_input": 0.20, "output": 10.00}
+    }
+}

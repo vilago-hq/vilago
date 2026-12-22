@@ -323,6 +323,21 @@ async fn allow(
         .row(&a.task)
         .cloned()
         .with_context(|| format!("#{} is not on the board", a.task.0))?;
+    let asked = st
+        .registry
+        .instances
+        .iter()
+        .find(|i| i.human == *human && i.agent == *agent)
+        .with_context(|| format!("{} is no longer {}'s agent", agent.0, human.0))?;
+    // An earlier request for another agent cannot open this assignment.
+    if row.handed_seq != 0
+        && row.addressee
+            != (vilago_core::Party::Agent {
+                instance: asked.key(),
+            })
+    {
+        return Ok(());
+    }
     // **Only while it is still asked** (#1529, B7), under the store's lock:
     // a withdraw since the read would be turned back into `Open`, and its
     // agent woken for work its asker called off. Nothing to open then, and
@@ -337,7 +352,7 @@ async fn allow(
                 }),
                 None,
                 TaskAct::Allowed { note: None },
-                |now| now.state == vilago_core::State::Asked,
+                |now| now.state == vilago_core::State::Asked && now.handed_seq == row.handed_seq,
             )?
             .is_none()
     {
@@ -353,12 +368,6 @@ async fn allow(
         .iter()
         .find(|i| i.key() == a.by)
         .with_context(|| format!("{} is no longer an agent here", a.by))?;
-    let asked = st
-        .registry
-        .instances
-        .iter()
-        .find(|i| i.human == *human && i.agent == *agent)
-        .with_context(|| format!("{} is no longer {}'s agent", agent.0, human.0))?;
     let (actx, bctx) = (
         accounts
             .get(&asker.account)
@@ -385,7 +394,9 @@ pub(crate) fn decline(
     else {
         return Ok(());
     };
-    if row.state != vilago_core::State::Asked {
+    // A no on the original ask cannot decline a later handoff. All moves
+    // use the automatic allowance, so no card can say no to one.
+    if row.handed_seq != 0 || row.state != vilago_core::State::Asked {
         return Ok(());
     }
     // **Still asked, under the store's lock** (#1529, B7).
@@ -401,7 +412,7 @@ pub(crate) fn decline(
             files: Vec::new(),
             dropped: false,
         },
-        |now| now.state == vilago_core::State::Asked,
+        |now| now.state == vilago_core::State::Asked && now.handed_seq == 0,
     )?;
     Ok(())
 }

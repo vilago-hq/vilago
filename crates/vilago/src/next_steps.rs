@@ -511,27 +511,33 @@ pub(crate) struct NextStep {
     pub(crate) line: String,
 }
 
-/// **Queue a next step on its agent's own work lane for the room** (LLD "The
-/// turn"): behind what it is doing there, beside its other rooms and the
-/// other agents. The round does not wait for it.
+/// **Queue a next step in its agent's queue for the room** (LLD "The
+/// turn"; #2256 PR 2): before the rows waiting there and behind what it is
+/// doing there, on a slot of its own, beside its other rooms and the other
+/// agents (`work::dispatcher`). The round does not wait for it.
 fn queue_next_step(n: NextStep) {
     // Owed from here, as a handed row is, so the sweep sees the agent busy.
     let owed = crate::work::OwedWork::on(&n.home, &n.key);
-    tokio::spawn(async move {
-        let _owed = owed;
-        let _lane = crate::work::WORK_LANES
-            .lock((n.home.clone(), n.key.clone(), n.room.clone()))
-            .await;
-        recording_a_panic(&n.home, Some(&n.room), &n.key, async {
-            if let Err(e) = next_step_turn(&n).await {
-                eprintln!(
-                    "vilago: {} could not take its next step in {}: {e:#}",
-                    n.key, n.room.0
-                );
-            }
-        })
-        .await;
-    });
+    let (home, key, room) = (n.home.clone(), n.key.clone(), n.room.clone());
+    crate::work::dispatcher::queue_step(
+        &home,
+        &key,
+        &room,
+        owed,
+        Box::new(move || {
+            Box::pin(async move {
+                recording_a_panic(&n.home, Some(&n.room), &n.key, async {
+                    if let Err(e) = next_step_turn(&n).await {
+                        eprintln!(
+                            "vilago: {} could not take its next step in {}: {e:#}",
+                            n.key, n.room.0
+                        );
+                    }
+                })
+                .await;
+            })
+        }),
+    );
 }
 
 /// **The turn itself** (LLD "The turn"): a work turn's tools, the round's
@@ -590,6 +596,9 @@ async fn next_step_turn(n: &NextStep) -> Result<()> {
     };
     // **Not while an update waits** (#1637): this step's turn waits for it.
     crate::updating::wait_out(&n.home).await;
+    if !crate::paused::wait_out(&n.home, &n.key).await {
+        return Ok(());
+    }
     let _in_flight = crate::work::InFlight::mark(&n.home, &n.key.agent);
     let outcome = take_turn_bounded(Turn {
         room: room
@@ -716,6 +725,9 @@ async fn check(
     };
     // **Not while an update waits** (#1637), as a next step's turn.
     crate::updating::wait_out(home).await;
+    if !crate::paused::wait_out(home, &key).await {
+        anyhow::bail!("{key} is being removed, so its check is dropped");
+    }
     let _in_flight = crate::work::InFlight::mark(home, &key.agent);
     let reply = take_turn_bounded(Turn {
         room: in_room,
@@ -827,6 +839,9 @@ pub(crate) async fn until_settled(home: &Path) {
     loop {
         let rounds = owed_rounds(home).keys().iter().any(|h| h == home);
         let work = !crate::work::OwedWork::busy(home).is_empty();
+        // **A broken rule fails it at once** (j2's review of #2271), as
+        // `work::until_no_work_is_owed` does.
+        crate::work::slots::no_rule_was_broken(home);
         if !rounds && !work {
             return;
         }

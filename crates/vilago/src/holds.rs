@@ -51,6 +51,147 @@ pub(crate) struct Standing {
     /// rate limit is said, not held again. An answered turn clears it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) after_rate: bool,
+    /// **Near a plan limit** (#2256 D9): each `rateLimitType` whose last
+    /// event said `allowed_warning`, with its `resetsAt` (Unix seconds), or
+    /// an hour on when it gave none. Work backs off to one turn at a time on
+    /// the entry while any is still ahead. An older build that loads the
+    /// file ignores the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) near: BTreeMap<String, u64>,
+}
+
+/// What a Claude turn's `rate_limit_event` said of its plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// `allowed`: not near anything.
+    Allowed,
+    /// `allowed_warning`: near a limit, whatever `overageStatus` says.
+    Warning,
+    /// Anything else (`rejected` is `claude_refusal`'s): near says nothing.
+    Other,
+}
+
+/// **A `rate_limit_info`, reduced to what is kept of it** (#2256 D9): its
+/// status, its type and its reset, and nothing else of the event (#905).
+/// Read from the fields only, never the CLI's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rate {
+    pub(crate) level: Level,
+    /// `rateLimitType` ("five_hour"), cut short; empty when there is none.
+    pub(crate) kind: String,
+    pub(crate) resets_at: Option<u64>,
+}
+
+impl Rate {
+    /// A turn's `rate_limit_info`; `None` when it has no `status`.
+    pub(crate) fn of(info: &serde_json::Value) -> Option<Rate> {
+        let level = match info.get("status")?.as_str()? {
+            "allowed" => Level::Allowed,
+            "allowed_warning" => Level::Warning,
+            _ => Level::Other,
+        };
+        Some(Rate {
+            level,
+            kind: info
+                .get("rateLimitType")
+                .and_then(|k| k.as_str())
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(32)
+                .collect(),
+            resets_at: info.get("resetsAt").and_then(|t| t.as_u64()),
+        })
+    }
+}
+
+/// **What a turn's CLI saw of the plan**, handed up out of the blocking ask
+/// to `take_turn` (set as `turn::RATE_SEEN`): each event in the order it came.
+pub(crate) type Seen = std::sync::Arc<std::sync::Mutex<Vec<Rate>>>;
+
+/// **Collects a turn's events and hands them up** when the ask ends,
+/// however it ends: success, failure or an early return.
+pub(crate) struct Noting<'a> {
+    pub(crate) cell: Option<&'a Seen>,
+    pub(crate) rates: Vec<Rate>,
+}
+
+impl Drop for Noting<'_> {
+    fn drop(&mut self) {
+        if let (Some(c), false) = (self.cell, self.rates.is_empty()) {
+            c.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(&mut self.rates);
+        }
+    }
+}
+
+/// **A standing after one event** (pure; #2256 D9): a warning marks its type
+/// near until its reset (an hour on with none), an `allowed` for the same
+/// type clears it, and anything else changes nothing. Types that have passed
+/// their reset are dropped.
+pub(crate) fn after_rate(was: &Standing, r: &Rate, now: u64) -> Standing {
+    let mut s = was.clone();
+    s.near.retain(|_, until| *until > now);
+    match r.level {
+        Level::Warning => {
+            let until = r
+                .resets_at
+                .filter(|u| *u > now)
+                .unwrap_or(now + LIMIT_WITHOUT_A_TIME);
+            s.near.insert(r.kind.clone(), until);
+        }
+        Level::Allowed => {
+            s.near.remove(&r.kind);
+        }
+        Level::Other => {}
+    }
+    s
+}
+
+/// **Record what a turn's CLI saw of the plan on its entry** (#2256 D9):
+/// work and answer turns alike, whether the turn went well or not. Nothing
+/// fails its caller: a store that cannot be written is said once.
+pub(crate) fn note_rates(home: &Path, entry: &Entry, rates: &[Rate], now: u64) {
+    if rates.is_empty() {
+        return;
+    }
+    let was = Refusals::load(home)
+        .standing(entry.whose(), &entry.name)
+        .cloned()
+        .unwrap_or_default();
+    let next = rates
+        .iter()
+        .fold(was.clone(), |s, r| after_rate(&s, r, now));
+    if next.near == was.near {
+        return;
+    }
+    let written = store(home).update(|r| {
+        let s = r.standing_mut(entry.whose(), &entry.name);
+        *s = rates.iter().fold(s.clone(), |s, r| after_rate(&s, r, now));
+        r.tidy();
+    });
+    if let Err(e) = written {
+        say_once(
+            home,
+            format!(
+                "vilago: how near {} is to its limit was not recorded: {e:#}",
+                entry.name
+            ),
+        );
+    }
+}
+
+/// **When `entry` is near a plan limit until**, or `None` (#2256 D9): the
+/// latest reset among its types still ahead.
+pub(crate) fn near_until(home: &Path, entry: &Entry, now: u64) -> Option<u64> {
+    Refusals::load(home)
+        .standing(entry.whose(), &entry.name)?
+        .near
+        .values()
+        .copied()
+        .filter(|u| *u > now)
+        .max()
 }
 
 /// Which limit holds an entry.
@@ -228,8 +369,10 @@ pub(crate) fn after_turn(was: &Standing, turned: Result<(), &Refused>, now: u64)
         Ok(()) => {
             return Standing {
                 hold: s.hold,
+                // Near is the turn's events' to change (`after_rate`).
+                near: s.near,
                 ..Standing::default()
-            }
+            };
         }
         Err(r) => r,
     };
@@ -921,5 +1064,242 @@ mod tests {
         assert!(record(&home, &install("cc"), Err(&r), NOW).is_some());
         assert!(take_due(&home, NOW + 601).is_empty());
         release_now(&home, Whose::Install, &["cc".to_string()]);
+    }
+
+    fn info(status: &str, kind: &str, resets: Option<u64>) -> serde_json::Value {
+        let mut v = serde_json::json!({"status": status, "rateLimitType": kind,
+            "overageStatus": "allowed", "isUsingOverage": false, "extra": "never kept"});
+        if let Some(r) = resets {
+            v["resetsAt"] = r.into();
+        }
+        v
+    }
+
+    fn rate(status: &str, kind: &str, resets: Option<u64>) -> Rate {
+        Rate::of(&info(status, kind, resets)).unwrap()
+    }
+
+    /// **The event is read by its fields, and nothing else of it is kept**
+    /// (#2256 D9; #905): status, type and reset.
+    #[test]
+    fn a_rate_event_is_read_by_its_fields_only() {
+        let r = rate("allowed_warning", "five_hour", Some(NOW + 60));
+        assert_eq!(
+            r,
+            Rate {
+                level: Level::Warning,
+                kind: "five_hour".into(),
+                resets_at: Some(NOW + 60)
+            }
+        );
+        assert_eq!(rate("allowed", "five_hour", None).level, Level::Allowed);
+        assert_eq!(rate("rejected", "five_hour", None).level, Level::Other);
+        assert_eq!(rate("something new", "", None).level, Level::Other);
+        assert!(Rate::of(&serde_json::json!({"resetsAt": 1})).is_none());
+        // A type is cut to letters, digits and `_`, and short.
+        let odd = rate("allowed", "a b/c\n<x>", None);
+        assert_eq!(odd.kind, "abcx");
+        assert_eq!(rate("allowed", &"k".repeat(99), None).kind.len(), 32);
+    }
+
+    /// **A warning puts the entry near until its reset** (#2256 D9), with
+    /// `overageStatus` whatever it says, and an hour on when there is no
+    /// reset.
+    #[test]
+    fn a_warning_puts_the_entry_near_until_its_reset_or_an_hour() {
+        let home = vilago_core::test_support::scratch("holds-near");
+        let e = install("claude");
+        assert_eq!(near_until(&home, &e, NOW), None);
+        note_rates(
+            &home,
+            &e,
+            &[rate("allowed_warning", "five_hour", Some(NOW + 600))],
+            NOW,
+        );
+        assert_eq!(near_until(&home, &e, NOW), Some(NOW + 600));
+        assert_eq!(near_until(&home, &e, NOW + 600), None, "past its reset");
+        note_rates(
+            &home,
+            &e,
+            &[rate("allowed_warning", "seven_day", None)],
+            NOW,
+        );
+        assert_eq!(
+            near_until(&home, &e, NOW),
+            Some(NOW + LIMIT_WITHOUT_A_TIME),
+            "no reset: an hour, the latest of its types"
+        );
+        // A reset that has passed is no reset.
+        note_rates(
+            &home,
+            &install("other"),
+            &[rate("allowed_warning", "five_hour", Some(NOW - 5))],
+            NOW,
+        );
+        assert_eq!(
+            near_until(&home, &install("other"), NOW),
+            Some(NOW + LIMIT_WITHOUT_A_TIME)
+        );
+    }
+
+    /// **An `allowed` for the same type clears it, and for another does
+    /// not** (#2256 D9).
+    #[test]
+    fn an_allowed_for_the_same_type_clears_it() {
+        let home = vilago_core::test_support::scratch("holds-near-clears");
+        let e = install("claude");
+        note_rates(
+            &home,
+            &e,
+            &[
+                rate("allowed_warning", "five_hour", Some(NOW + 600)),
+                rate("allowed_warning", "seven_day", Some(NOW + 900)),
+            ],
+            NOW,
+        );
+        note_rates(&home, &e, &[rate("allowed", "five_hour", None)], NOW);
+        assert_eq!(
+            near_until(&home, &e, NOW),
+            Some(NOW + 900),
+            "the other stays"
+        );
+        note_rates(&home, &e, &[rate("allowed", "seven_day", None)], NOW);
+        assert_eq!(near_until(&home, &e, NOW), None);
+        assert_eq!(
+            Refusals::load(&home),
+            Refusals::default(),
+            "nothing left in the file"
+        );
+        // In one turn, in order: a warning then an allowed leaves none.
+        note_rates(
+            &home,
+            &e,
+            &[
+                rate("allowed_warning", "five_hour", Some(NOW + 600)),
+                rate("allowed", "five_hour", None),
+            ],
+            NOW,
+        );
+        assert_eq!(near_until(&home, &e, NOW), None);
+    }
+
+    /// **A turn that answers keeps near, and a limit still holds beside
+    /// it** (#2256 D9): `after_turn` rebuilt the standing from nothing on
+    /// success.
+    #[test]
+    fn an_answered_turn_keeps_near_and_a_hold_comes_beside_it() {
+        let home = vilago_core::test_support::scratch("holds-near-kept");
+        let e = install("claude");
+        note_rates(
+            &home,
+            &e,
+            &[rate("allowed_warning", "five_hour", Some(NOW + 600))],
+            NOW,
+        );
+        assert!(record(&home, &e, Ok(()), NOW + 1).is_none());
+        assert_eq!(near_until(&home, &e, NOW + 1), Some(NOW + 600), "answered");
+        let held = record(
+            &home,
+            &e,
+            Err(&refused(Kind::UsageLimit, Some(NOW + 600))),
+            NOW + 2,
+        );
+        assert!(held.is_some());
+        assert_eq!(near_until(&home, &e, NOW + 2), Some(NOW + 600));
+        assert!(held_now(&home, &e, NOW + 2).is_some());
+    }
+
+    /// **Only that entry is near** (#2256 D9, must 1): another person's
+    /// entry of the same name, and another name, are not.
+    #[test]
+    fn only_that_entry_is_near() {
+        let home = vilago_core::test_support::scratch("holds-near-apart");
+        note_rates(
+            &home,
+            &yukis("claude"),
+            &[rate("allowed_warning", "five_hour", Some(NOW + 600))],
+            NOW,
+        );
+        assert_eq!(near_until(&home, &yukis("claude"), NOW), Some(NOW + 600));
+        assert_eq!(near_until(&home, &install("claude"), NOW), None);
+        assert_eq!(near_until(&home, &yukis("codex"), NOW), None);
+        assert_eq!(
+            near_until(
+                &home,
+                &Entry {
+                    paid_by: Some(HumanId("kai".into())),
+                    name: "claude".into()
+                },
+                NOW
+            ),
+            None
+        );
+    }
+
+    /// **An older build ignores the field, and a file without it loads**
+    /// (#2256 D9).
+    #[test]
+    fn the_near_field_is_one_an_older_build_ignores() {
+        #[derive(Deserialize, Default, Debug)]
+        struct Old {
+            #[serde(default)]
+            install: BTreeMap<String, OldStanding>,
+        }
+        #[derive(Deserialize, Default, Debug)]
+        struct OldStanding {
+            #[serde(default)]
+            after_rate: bool,
+        }
+        let home = vilago_core::test_support::scratch("holds-near-old");
+        note_rates(
+            &home,
+            &install("claude"),
+            &[rate("allowed_warning", "five_hour", Some(NOW + 600))],
+            NOW,
+        );
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert!(text.contains("near"), "{text}");
+        let old: Old = serde_json::from_str(&text).unwrap();
+        assert!(!old.install["claude"].after_rate);
+        let without: Refusals = serde_json::from_str(r#"{"install":{"claude":{}}}"#).unwrap();
+        assert!(without
+            .standing(Whose::Install, "claude")
+            .unwrap()
+            .near
+            .is_empty());
+    }
+
+    /// **A store that cannot be written is said, not raised**, for near too.
+    #[test]
+    fn near_in_a_store_that_cannot_be_written_is_said_not_raised() {
+        let home = vilago_core::test_support::scratch("holds-near-unwritable");
+        std::fs::create_dir_all(home.join(FILE)).unwrap();
+        note_rates(
+            &home,
+            &install("cc"),
+            &[rate("allowed_warning", "five_hour", Some(NOW + 600))],
+            NOW,
+        );
+        assert_eq!(near_until(&home, &install("cc"), NOW), None);
+    }
+
+    /// **The events a turn saw are handed up however the ask ends**
+    /// (#2256 D9): on an early return too.
+    #[test]
+    fn what_a_turn_saw_is_handed_up_when_the_ask_ends() {
+        let cell: Seen = Default::default();
+        {
+            let mut n = Noting {
+                cell: Some(&cell),
+                rates: Vec::new(),
+            };
+            n.rates.push(rate("allowed_warning", "five_hour", None));
+            n.rates.push(rate("allowed", "seven_day", None));
+        }
+        assert_eq!(cell.lock().unwrap().len(), 2);
+        drop(Noting {
+            cell: None,
+            rates: vec![rate("allowed", "x", None)],
+        });
     }
 }

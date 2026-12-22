@@ -62,6 +62,10 @@ pub use protocol::{
 };
 pub use server::Proxy;
 
+/// Bump when the meaning of a paste approval changes. Old cards cannot
+/// accept a key and old grants cannot authorize a send.
+pub const PASTE_POLICY: u32 = 1;
+
 use anyhow::{bail, ensure, Context as _, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;

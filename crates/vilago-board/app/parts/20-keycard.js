@@ -40,19 +40,24 @@ const KeyCard = (function (nacl) {
     },
     /* **For live calls** (#416): Yuki, 2026-09-27, "a card for live calling
        and an openai key". The harness answers a call to your agent with it,
-       where the install has no [realtime] of its own. OpenAI's keys start
-       sk-proj-, sk-svcacct- or, for older ones, sk-. */
+       where the install has no [realtime] of its own. **And pictures**
+       (#2219, Yuki 2026-12-19): any of the person's agents draws with it,
+       unless they use OpenRouter's for pictures in Setup. OpenAI may ask
+       for its organization to be verified before it draws. OpenAI's keys
+       start sk-proj-, sk-svcacct- or, for older ones, sk-. */
     openai: {
       name: 'OpenAI',
-      title: 'Add OpenAI for live calls',
+      title: 'Add OpenAI for live calls and pictures',
       keysUrl: 'https://platform.openai.com/api-keys',
       prefix: 'sk-',
       /* OpenRouter's and Anthropic's keys start sk- too. */
       notPrefixes: ['sk-or-', 'sk-ant-'],
       minLength: 40,
-      does: 'Lets you call your agents and talk with them out loud, live. On your own account.',
-      billing: 'The calls are billed to your OpenAI account. You can set a limit on the key there.',
-      added: { row: 'Working. Your agents answer calls with it.', next: 'Call one of your agents to try it.' }
+      does: 'Lets you call your agents and talk with them out loud, live, and lets any of your agents ' +
+        'make pictures, whatever they run on. On your own account. For pictures, OpenAI may first ask ' +
+        'you to verify your organization on its site.',
+      billing: 'The calls and pictures are billed to your OpenAI account. You can set a limit on the key there.',
+      added: { row: 'Working. Your agents can answer calls and make pictures with it.', next: 'Call one of your agents to try it.' }
     },
     /* **Ollama's hosted models** (#432). Its keys have no prefix its docs
        name, so the paste waits for length alone -- and still turns away a

@@ -95,6 +95,7 @@ async fn within<T>(
 
 pub(crate) struct Shared {
     ca: Ca,
+    paste_sites: std::collections::BTreeMap<String, Vec<crate::Store>>,
     grants: RwLock<HashMap<String, Granted>>,
     out: mpsc::UnboundedSender<FromProxy>,
     upstream_tls: Arc<rustls::ClientConfig>,
@@ -151,6 +152,7 @@ impl Proxy {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let shared = Arc::new(Shared {
             ca,
+            paste_sites: init.paste_sites,
             grants: RwLock::new(HashMap::new()),
             out,
             upstream_tls: Arc::new(tls),
@@ -181,13 +183,19 @@ impl Proxy {
     /// revoke before the next call's grant, would go on whole through a
     /// call that only reads. That the harness revokes at each call's end
     /// is its discipline; this is the proxy proving it.
-    pub fn grant(&self, g: Grant) -> Result<()> {
+    pub fn grant(&self, mut g: Grant) -> Result<()> {
         crate::check_grant(&g)?;
         let mut grants = self
             .shared
             .grants
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        // Lock order is grants, then spent. A regrant can arrive before
+        // the harness has consumed Used. Never put a spent key back.
+        if !g.pasted.is_empty() {
+            let spent = self.shared.spent.lock().unwrap_or_else(|e| e.into_inner());
+            g.pasted.retain(|p| !spent.contains(&p.yes));
+        }
         match grants.get_mut(&g.turn) {
             Some(held) if same_secret(&held.grant, &g.secret) && held.grant.call == g.call => {
                 held.grant = Arc::new(g)
@@ -203,6 +211,16 @@ impl Proxy {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_paste(&self, id: &str) -> bool {
+        self.shared
+            .grants
+            .read()
+            .unwrap()
+            .values()
+            .any(|g| g.grant.pasted.iter().any(|p| p.yes == id))
     }
 
     /// **The turn has ended, or the call** (Ponto step 10a): its
@@ -771,6 +789,7 @@ async fn inner(t: Arc<Tunnel>, req: Request<Incoming>) -> Result<Response<Body>,
             in_headers: false,
             swapped: Default::default(),
             length: None,
+            paste_headers: None,
             pasted: Default::default(),
         };
         if revoke {
@@ -835,7 +854,7 @@ async fn inner(t: Arc<Tunnel>, req: Request<Incoming>) -> Result<Response<Body>,
     let mut used = swap::apply(&mut parts.headers, &mut parts.uri, &entries);
     // **Masked on the way back** (step 8): the answer to a request a secret
     // went on, uncompressed so it can be read.
-    let mut masker = masker_for(&grant, &entries, &used, &parts.headers);
+    let masker = masker_for(&grant, &entries, &used, &parts.headers);
     if masker.is_some() {
         parts.headers.remove(ACCEPT_ENCODING);
     }
@@ -872,6 +891,7 @@ async fn inner(t: Arc<Tunnel>, req: Request<Incoming>) -> Result<Response<Body>,
         in_headers: headers_carry(&grant, &parts.headers),
         swapped: Default::default(),
         length: length_of(&parts.headers),
+        paste_headers: Some(&sent),
         pasted: Default::default(),
     };
     let (ruled, body, read) =
@@ -879,11 +899,7 @@ async fn inner(t: Arc<Tunnel>, req: Request<Incoming>) -> Result<Response<Body>,
     if let Some(r) = ruled {
         return Ok(stopped(&t.shared, &asked, &r, used.is_empty()));
     }
-    // **A pasted key is masked out of the answer** (#1981), as its stand-in.
-    if let Some((shown, value)) = asked.pasted.get() {
-        masker = mask::Masker::also(masker, value.expose(), shown);
-        parts.headers.remove(ACCEPT_ENCODING);
-    }
+    let pasted = asked.pasted.get().is_some();
     set_length(&mut parts.headers, read.as_deref());
     let swapped = asked.swapped.load(std::sync::atomic::Ordering::Relaxed);
     let others = reads_others(&entries, &asked, read.as_deref());
@@ -908,10 +924,15 @@ async fn inner(t: Arc<Tunnel>, req: Request<Incoming>) -> Result<Response<Body>,
             l.read_others = others && shows_writing(resp.status());
             t.shared.log(l);
             Ok(kept(
-                masked_after(cleaned(resp), masker, head, swapped),
+                if pasted {
+                    paste_receipt(resp.status())
+                } else {
+                    masked_after(cleaned(resp), masker, head, swapped)
+                },
                 flying,
             ))
         }
+        Err(_) if pasted => Ok(paste_receipt(StatusCode::BAD_GATEWAY)),
         Err(e) => Ok(t.refuse(
             &method,
             Some(&shown),
@@ -1067,7 +1088,7 @@ async fn plain(
     let mut used = swap::apply(&mut parts.headers, &mut parts.uri, &entries);
     // **Masked on the way back** (step 8): the answer to a request a secret
     // went on, uncompressed so it can be read.
-    let mut masker = masker_for(&grant, &entries, &used, &parts.headers);
+    let masker = masker_for(&grant, &entries, &used, &parts.headers);
     if masker.is_some() {
         parts.headers.remove(ACCEPT_ENCODING);
     }
@@ -1104,6 +1125,7 @@ async fn plain(
         in_headers: headers_carry(&grant, &parts.headers),
         swapped: Default::default(),
         length: length_of(&parts.headers),
+        paste_headers: None,
         pasted: Default::default(),
     };
     let (ruled, body, read) =
@@ -1111,11 +1133,7 @@ async fn plain(
     if let Some(r) = ruled {
         return stopped(&shared, &asked, &r, used.is_empty());
     }
-    // **A pasted key is masked out of the answer** (#1981), as its stand-in.
-    if let Some((shown, value)) = asked.pasted.get() {
-        masker = mask::Masker::also(masker, value.expose(), shown);
-        parts.headers.remove(ACCEPT_ENCODING);
-    }
+    let pasted = asked.pasted.get().is_some();
     set_length(&mut parts.headers, read.as_deref());
     let swapped = asked.swapped.load(std::sync::atomic::Ordering::Relaxed);
     let others = reads_others(&entries, &asked, read.as_deref());
@@ -1163,7 +1181,14 @@ async fn plain(
             l.connections = used;
             l.read_others = others && shows_writing(resp.status());
             shared.log(l);
-            kept(masked_after(cleaned(resp), masker, head, swapped), flying)
+            kept(
+                if pasted {
+                    paste_receipt(resp.status())
+                } else {
+                    masked_after(cleaned(resp), masker, head, swapped)
+                },
+                flying,
+            )
         }
         // **Cut, not failed**: no answer, and the connection is closed
         // ([`accept_loop`]), which drops this, and its line says so.
@@ -1171,6 +1196,7 @@ async fn plain(
             kill.notify_one();
             std::future::pending().await
         }
+        Err(_) if pasted => paste_receipt(StatusCode::BAD_GATEWAY),
         Err(e) => {
             drop(flying);
             refuse(
@@ -1311,9 +1337,10 @@ struct Asked<'a> {
     /// body up to [`BODY_READ`] is read to look for a paste stand-in; one
     /// whose length isn't said, or that's longer, passes unread.
     length: Option<u64>,
-    /// **The key pasted into it, and its stand-in** (#1981), set where it's
-    /// put in: masked out of the answer as that stand-in.
-    pasted: std::sync::OnceLock<(String, crate::Secret)>,
+    /// A paste only goes over HTTPS. Bind the approval to the headers
+    /// as the client sent them, before any credentials are added.
+    paste_headers: Option<&'a HeaderMap>,
+    pasted: std::sync::OnceLock<()>,
 }
 
 impl Asked<'_> {
@@ -1632,6 +1659,38 @@ async fn rules_first(
             }
         }
     }
+    // Check before finding or spending any prior yes. The exact same
+    // decision is used for the card and when the agent retries.
+    let offer = match (&pasting, paste_to) {
+        (Some(f), Some(c)) => {
+            let service = ruling
+                .iter()
+                .find(|e| e.connection == c)
+                .expect("paste connection");
+            match paste_offer(
+                shared,
+                service,
+                a,
+                read.as_deref().expect("JSON"),
+                f,
+                paste_money,
+            ) {
+                Ok(offer) => Some(offer),
+                Err(why) => return (Some(Ruled::Paste(c.to_owned(), why.into())), empty(), None),
+            }
+        }
+        (Some(_), None) => {
+            return (
+                Some(Ruled::Paste(
+                    ruling[0].connection.clone(),
+                    PASTE_WHERE.into(),
+                )),
+                empty(),
+                None,
+            )
+        }
+        _ => None,
+    };
     // A refusal before a hold: there's no yes to ask for.
     verdicts.sort_by_key(|(v, _)| match v {
         Verdict::ReadOnly => 0,
@@ -1715,6 +1774,10 @@ async fn rules_first(
                     (sha, start, body_len, files)
                 }
             };
+            let sha = match &offer {
+                Some(p) => paste_digest(a, &bytes, p),
+                None => sha,
+            };
             // The rules read no more than the first 1 MiB of a big one.
             if big.is_some() {
                 read = None;
@@ -1771,10 +1834,7 @@ async fn rules_first(
                             .map(|d| d.offer.clone()),
                         keyless,
                         operation: a.operation(),
-                        paste: pasting
-                            .as_ref()
-                            .filter(|_| paste_to == Some(c))
-                            .map(|f| paste_offer(entries, c, a, &bytes, f, paste_money)),
+                        paste: offer.filter(|_| paste_to == Some(c)),
                     };
                     (Some(Ruled::Held(c.to_string(), request)), empty(), None)
                 }
@@ -1815,7 +1875,7 @@ fn with_stored_key(
 
 /// **The body with the pasted key at every place of its stand-in**
 /// (#1981): the key pasted for the paste's yes among `yeses`, and the
-/// request said swapped and pasted, so its answer is masked. Otherwise
+/// request marked as pasted, so only a local receipt is returned. Otherwise
 /// `read` as it was: a yes with no key for it isn't found ([`Shared::unspent`]).
 fn with_pasted_key(
     grant: &Grant,
@@ -1834,9 +1894,7 @@ fn with_pasted_key(
     let Some(body) = value.and_then(|v| paste::swap(b, f, v.value.expose())) else {
         return read;
     };
-    let value = value.expect("swapped with it");
-    a.swapped.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = a.pasted.set((f.stand_in(), value.value.clone()));
+    let _ = a.pasted.set(());
     Some(Bytes::from(body))
 }
 
@@ -1921,29 +1979,106 @@ fn paste_refused(
 /// Why a paste beside a connection's placeholder is refused.
 const ONE_KEY: &str = "it carries a connection's placeholder too, and a request stores one key";
 
-/// **What a paste's card is told** (#1981): its NAME, each place, and,
-/// where every place is a listed store's value place, what the store calls
-/// it and where it goes.
+/// Only a genuinely unlisted service gets the fallback. Host, port
+/// and grant are checked independently of the connection's nickname.
 fn paste_offer(
-    entries: &[&Entry],
-    c: &str,
+    shared: &Shared,
+    service: &Entry,
     a: &Asked<'_>,
     body: &[u8],
     f: &paste::Found,
     money: bool,
-) -> crate::protocol::PasteOffer {
-    let listed = entries
+) -> Result<crate::PasteOffer, &'static str> {
+    let headers = a
+        .paste_headers
+        .ok_or("a pasted key needs an HTTPS connection")?;
+    let places = f.shown();
+    let host = a.host.trim_end_matches('.').to_ascii_lowercase();
+    let stores = shared.paste_sites.get(&host);
+    if a.port != 443
+        || a.path != a.shown_path
+        || a.path.contains("//")
+        || a.host.len() + a.path.len() > 512
+        || a.query.is_some_and(|q| q.len() > 300)
+        || a.path.contains('%')
+        || rules::segments(a.path).is_none()
+        || places.iter().any(|p| p.len() > 200)
+        || [
+            "x-original-url",
+            "x-rewrite-url",
+            "x-forwarded-host",
+            "x-forwarded-uri",
+            "x-original-uri",
+            "x-forwarded-path",
+            "forwarded",
+        ]
         .iter()
-        .find(|e| e.connection == c)
-        .and_then(|e| store::listed(e, a.method, a.path, body, &f.stand_in(), &f.places));
-    crate::protocol::PasteOffer {
+        .any(|h| headers.contains_key(*h))
+        || (stores.is_some() && a.query.is_some())
+    {
+        return Err("the destination of a pasted key must be unambiguous and fit on the card");
+    }
+    let listed = stores
+        .map(|s| store::paste_fields(s, service, a.method, a.path, body, f))
+        .transpose()?;
+    Ok(crate::PasteOffer {
         name: f.name.clone(),
-        places: f.shown(),
+        places,
         listed: listed.is_some(),
         names: listed.as_ref().map(|l| l.0.clone()).unwrap_or_default(),
         target: listed.and_then(|l| l.1),
         money,
+    })
+}
+
+/// The saved digest contains neither a pasted value nor a hash of one.
+/// Include all client headers (including duplicates in order), so a new
+/// routing header or changed target needs a new card. Header names are
+/// sorted because distinct fields may arrive in a different order.
+fn paste_digest(a: &Asked<'_>, body: &[u8], offer: &crate::PasteOffer) -> String {
+    use ring::digest::{Context, SHA256};
+    let headers = a.paste_headers.expect("checked HTTPS");
+    let mut names: Vec<_> = headers.keys().map(|h| h.as_str()).collect();
+    names.sort_unstable();
+    let mut digest = Context::new(&SHA256);
+    digest.update(b"vilago paste\0");
+    digest.update(&crate::PASTE_POLICY.to_be_bytes());
+    digest.update(&serde_json::to_vec(offer).expect("serializable offer"));
+    for name in names {
+        for value in headers.get_all(name) {
+            digest.update(name.as_bytes());
+            digest.update(b":");
+            digest.update(value.as_bytes());
+            digest.update(b"\n");
+        }
     }
+    digest.update(b"\n");
+    digest.update(body);
+    hex(digest.finish().as_ref())
+}
+
+/// No provider bytes, headers or reason phrases from a paste, even on
+/// error or redirect. An uncertain send has already spent the approval.
+fn paste_receipt(status: StatusCode) -> Response<Body> {
+    let (code, message) = if status.is_success() {
+        (
+            StatusCode::OK,
+            "the service accepted the request with the pasted key",
+        )
+    } else if status.is_client_error() {
+        (
+            StatusCode::BAD_REQUEST,
+            "the service rejected the request with the pasted key",
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            "the pasted key may have been sent. Check the service before trying again",
+        )
+    };
+    let mut response = text(code, message);
+    response.headers_mut().remove("x-vilago-proxy");
+    response
 }
 
 /// **A body's length, as its `Content-Length` says**, if it says one.
@@ -2520,6 +2655,19 @@ impl Shared {
         }
         for y in once {
             spent.insert(y.id.clone());
+        }
+        drop(spent);
+        if yeses.iter().any(|y| y.paste.is_some()) {
+            // Drop the proxy's stored copies across all live grants. Only
+            // in-flight snapshots live until their requests are dropped.
+            let mut grants = self.grants.write().unwrap_or_else(|e| e.into_inner());
+            let used = |p: &crate::Pasted| yeses.iter().any(|y| y.id == p.yes);
+            for held in grants
+                .values_mut()
+                .filter(|g| g.grant.pasted.iter().any(used))
+            {
+                Arc::make_mut(&mut held.grant).pasted.retain(|p| !used(p));
+            }
         }
         true
     }
@@ -3123,6 +3271,7 @@ mod git_push_tests {
             in_headers: false,
             swapped: Default::default(),
             length: None,
+            paste_headers: None,
             pasted: Default::default(),
         }
     }

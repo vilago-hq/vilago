@@ -516,6 +516,9 @@ pub(crate) async fn presence(
                 // (#1987): the ring is its second site, beside ingestion and
                 // its sends, and all three read `observing::watching`.
                 !crate::observing::watching_instance(&home, a, &conv.0)
+                    // **Nor one its person paused** (#2214): left out of the
+                    // ring, so nobody else is told to wait for its answer.
+                    && !crate::paused::is_paused_in(&home, registry, &a.key())
                     && crate::envoy_group::takes_turns_here(
                         &home, registry, a, me, &conv.0, &members,
                     )
@@ -871,10 +874,10 @@ pub(crate) fn strangers_among(members: &[Member], registry: &vilago_core::Humans
 /// them.
 ///
 /// Tested against a real chat through [`members_of_chat`] rather than through
-/// a `ConvId`: a *test* group must be unencrypted to admit address-contacts,
-/// and an unencrypted chat has an empty grpid by construction, so it is
-/// unreachable by the lookup a real room uses. The rule under test depends on
-/// neither.
+/// a `ConvId`. (Before dc-core 2.70 a test group had to be unencrypted to admit
+/// address-contacts, and an unencrypted chat has an empty grpid by
+/// construction, so it was unreachable by the lookup a real room uses; every
+/// group is encrypted now.) The rule under test depends on neither.
 pub(crate) fn audience_among(members: &[Member], registry: &vilago_core::Humans) -> Vec<String> {
     use vilago_core::crossing::{person_of, Person};
     normalise_audience(
@@ -1562,20 +1565,26 @@ mod what_a_memory_is_labelled_with {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_observing_agent_is_not_in_its_own_audience() {
         let (_accounts, ctx) = an_account().await;
-        // Unencrypted, because an encrypted group admits only key-contacts and
-        // there are no keys to exchange offline. The SELF rule is the same
-        // either way -- see `audience_among`.
-        let chat_id = chat::create_group_unencrypted(&ctx, "a room")
-            .await
-            .expect("group");
+        // Key-contacts, because a group admits only those since dc-core 2.70
+        // (ad-hoc groups are gone).
+        let chat_id = chat::create_group(&ctx, "a room").await.expect("group");
+        let mut expected = Vec::new();
         for (name, addr) in [("Yuki", "yuki@example.org"), ("Sam", "sam@example.org")] {
-            let c = deltachat::contact::Contact::create(&ctx, name, addr)
+            let c = crate::a_real_dc_core_account::key_contact(&ctx, name, addr).await;
+            // A stranger with a key is named by that key (see `audience_among`).
+            let fp = deltachat::contact::Contact::get_by_id(&ctx, c)
                 .await
-                .expect("contact");
+                .expect("the contact")
+                .fingerprint()
+                .expect("a key-contact has a key")
+                .hex()
+                .to_lowercase();
+            expected.push(format!("key:{fp}"));
             chat::add_contact_to_chat(&ctx, chat_id, c)
                 .await
                 .expect("add");
         }
+        expected.sort();
 
         let members = members_of_chat(&ctx, chat_id)
             .await
@@ -1583,12 +1592,8 @@ mod what_a_memory_is_labelled_with {
         let audience = audience_among(&members, &vilago_core::Humans::default());
 
         assert_eq!(
-            audience,
-            vec![
-                "sam@example.org".to_string(),
-                "yuki@example.org".to_string()
-            ],
-            "everyone else, lowercased and sorted"
+            audience, expected,
+            "everyone else, by their keys, lowercased and sorted"
         );
         // The positive control for the assertion above: dc-core really does put
         // SELF in a group's list, so the filter is doing something rather than
@@ -1690,11 +1695,13 @@ mod where_a_party_is_reached {
             ended_at: 0,
             handed_by: None,
             handed_at: 0,
+            handed_seq: 0,
             stopped: None,
             waiting: None,
             answered: None,
             mark: None,
             paused: None,
+            held: None,
             after: Vec::new(),
             parent: None,
             titled_by: None,

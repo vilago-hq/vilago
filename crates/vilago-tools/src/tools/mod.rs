@@ -14,6 +14,7 @@ pub(crate) mod files;
 pub(crate) mod groups;
 pub(crate) mod images;
 pub(crate) mod jot;
+pub(crate) mod mail_attachments;
 pub(crate) mod memory;
 pub(crate) mod personal;
 pub(crate) mod room;

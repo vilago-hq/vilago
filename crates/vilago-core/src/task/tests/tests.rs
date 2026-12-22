@@ -84,6 +84,7 @@ fn created(to: Party) -> TaskAct {
         parent: None,
         titled_by: None,
         raised_from: None,
+        from_their_words: false,
         tags: Vec::new(),
     }
 }
@@ -160,7 +161,7 @@ fn completion_wakes_the_poster_and_claiming_wakes_nobody() {
     // answerable message. Claiming is visible when looked at, and costs
     // nobody's attention now.
     assert_eq!(created(j2()).wakes(), Wakes::Addressee);
-    assert_eq!(TaskAct::Reassigned { to: j1() }.wakes(), Wakes::Addressee);
+    assert_eq!(TaskAct::reassigned(j1()).wakes(), Wakes::Addressee);
     assert_eq!(
         TaskAct::Closed {
             decided: false,
@@ -261,13 +262,7 @@ fn reassignment_moves_the_addressee_and_reopens_the_row() {
     let id = TaskId("t2".into());
     let ts = [
         at_seq("t2", 1, 1_700_000_000, yuki(), created(j2())),
-        at_seq(
-            "t2",
-            2,
-            1_700_000_100,
-            yuki(),
-            TaskAct::Reassigned { to: j1() },
-        ),
+        at_seq("t2", 2, 1_700_000_100, yuki(), TaskAct::reassigned(j1())),
     ];
     let row = Row::fold(ts.iter(), &id).unwrap();
     assert_eq!(row.addressee, j1());
@@ -305,6 +300,7 @@ fn a_human_is_a_valid_addressee() {
             parent: None,
             titled_by: None,
             raised_from: None,
+            from_their_words: false,
             tags: Vec::new(),
         },
     )];
@@ -359,7 +355,7 @@ fn every_act_has_a_state_and_a_wake() {
     let acts = [
         created(j2()),
         TaskAct::Claimed,
-        TaskAct::Reassigned { to: j1() },
+        TaskAct::reassigned(j1()),
         TaskAct::Closed {
             decided: false,
             note: None,
@@ -601,7 +597,7 @@ fn a_row_says_who_ended_it_and_who_handed_it_on() {
             &made.id,
             &made.conv,
             Some(yuki()),
-            TaskAct::Reassigned { to: j1() },
+            TaskAct::reassigned(j1()),
         )
         .unwrap();
     t.append(
@@ -636,7 +632,7 @@ fn a_row_says_who_ended_it_and_who_handed_it_on() {
         &made.id,
         &made.conv,
         Some(yuki()),
-        TaskAct::Reassigned { to: j2() },
+        TaskAct::reassigned(j2()),
     )
     .unwrap();
     assert_eq!(row().state, State::Open);
@@ -713,4 +709,47 @@ fn lines_are_the_last_ones() {
         (l.len(), l[0].text.as_str(), l[19].text.as_str()),
         (20, "n5", "n24")
     );
+}
+
+#[test]
+fn agent_move_authority_and_old_log() {
+    let id = TaskId("t2".into());
+    let other = Party::Agent {
+        instance: InstanceKey::new("mia", "m3"),
+    };
+    let old: TaskAct =
+        serde_json::from_value(serde_json::json!({"act":"reassigned","to":j1()})).unwrap();
+    let ts = [
+        at_seq("t2", 1, 100, other.clone(), created(j2())),
+        at_seq("t2", 2, 200, yuki(), old),
+    ];
+    let mut row = Row::fold(ts.iter(), &id).unwrap();
+    assert_eq!(row.addressee, j1());
+    assert_eq!(row.handed_by, Some(yuki()));
+    assert_eq!(row.handed_at, 200);
+    assert_eq!(row.state, State::Open);
+    assert_eq!(
+        row.notes.len(),
+        Row::fold(ts[..1].iter(), &id).unwrap().notes.len()
+    );
+    for state in [State::Open, State::Claimed, State::Declined] {
+        row.state = state;
+        for who in [yuki(), other.clone()] {
+            authorize(&row, &who, "move").unwrap();
+        }
+        assert_eq!(
+            authorize(&row, &j1(), "move").is_ok(),
+            state != State::Declined
+        );
+        assert!(authorize(&row, &j2(), "move").is_err());
+    }
+    for state in [State::Closed, State::Cancelled, State::Failed] {
+        row.state = state;
+        assert!(authorize(&row, &other, "move")
+            .unwrap_err()
+            .to_lowercase()
+            .contains("reopen it first"));
+    }
+    row.state = State::Asked;
+    assert!(authorize(&row, &other, "move").is_err());
 }

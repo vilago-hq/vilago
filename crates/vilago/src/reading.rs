@@ -1334,6 +1334,29 @@ mod telling_them_how_to_address_each_other {
         assert_eq!(to("j1 was right about the manifest"), Vec::<String>::new());
     }
 
+    /// **An old name is not an address** (#2299): `@du` reaches nobody, with
+    /// the notice owed or told, and `@j2` still reaches j2.
+    #[test]
+    fn an_old_name_after_an_at_addresses_nobody() {
+        let mut reg = vilago_core::Humans::default();
+        let h = reg.add_human("yuki", "Yuki", "yuki@x");
+        reg.add_instance(&h, "j1", 3, "j1@x");
+        reg.add_instance(&h, "j2", 4, "j2@x");
+        reg.rename_defaults(1);
+        let to = |reg: &vilago_core::Humans, text: &str| {
+            addressed(text, reg)
+                .iter()
+                .map(|a| a.0.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(to(&reg, "@du are you there").is_empty());
+        assert!(to(&reg, "@unu are you there").is_empty());
+        assert_eq!(to(&reg, "@j2 are you there"), ["j2"]);
+        let key = reg.instances[1].key();
+        reg.notice_told(&key);
+        assert!(to(&reg, "@du are you there").is_empty());
+    }
+
     /// Naming two is two requests, which the prompt says out loud -- one
     /// message costing N replies is what ADR 0002 exists to prevent, and this
     /// is the one shape where the room asked for it deliberately.

@@ -404,7 +404,7 @@ mod tests {
         let others = [
             TaskAct::Claimed,
             TaskAct::Reopened { note: None },
-            TaskAct::Reassigned { to: agent("j3") },
+            TaskAct::reassigned(agent("j3")),
             TaskAct::Allowed { note: None },
         ];
         let made = created(1, yuki(), agent("j1"), &[], NewRow::default());
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn an_end_handed_on_before_its_round_is_dropped() {
         for after in [
-            TaskAct::Reassigned { to: agent("j2") },
+            TaskAct::reassigned(agent("j2")),
             TaskAct::Allowed { note: None },
             TaskAct::Claimed,
             TaskAct::cancelled(None),

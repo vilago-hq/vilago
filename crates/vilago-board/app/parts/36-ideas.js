@@ -288,16 +288,22 @@ function renderTabs(sc) {
       // **An icon goes to its tab's top** (#1105): a task's page closes,
       // and New task's draft is kept for the next + (Yuki, 2026-10-18).
       // Without its open picker or its words (the final review's I1, M4).
-      if (NEW) KEPT_NEW = { ...NEW, pick: null, said: "" };
-      NEW = null;
-      PAGE = null;
-      PMENU = null;
-      WHEN = null;
-      EDIT = null;
-      PICKED = null;
+      leaveWork();
       go(b.dataset.tab);
     };
   }
+}
+
+// A tab or a new info link leaves any previous task and its pickers.
+function leaveWork() {
+  if (NEW) KEPT_NEW = { ...NEW, pick: null, said: "" };
+  NEW = null;
+  PAGE = null;
+  PMENU = null;
+  WHEN = null;
+  EDIT = null;
+  PICKED = null;
+  TAGSHEET = null;
 }
 
 // **The Agents tab** (#802): the list, an agent's page, its pages, and New
@@ -306,7 +312,7 @@ function renderTabs(sc) {
 // and step. A page drawn afresh -- from another page, agent or tab, not
 // redrawn -- starts knowing nothing of its fields or choices (`agentPageFresh`).
 let AGENT_VIEW = null;
-const AGENT_PAGES = { "": AgentView, icon: IconView, job: JobView, model: ModelFlowView, effort: EffortView, soul: SoulView };
+const AGENT_PAGES = { "": AgentView, icon: IconView, job: JobView, model: ModelFlowView, effort: EffortView, soul: SoulView, remove: RemoveView };
 function agentPageFresh(view, a) {
   if (view === IconView) openIcon(a);
   if (view === ModelFlowView) FLOW = null;
@@ -320,6 +326,8 @@ function agentPageFresh(view, a) {
     SOUL_OPENED_AT = LAST_SERIAL;
   }
   if (view === JobView) [JOB_TYPED, JOB_SAVING, JOB_SAID].forEach((m) => m.delete(a.agent));
+  // The Remove page starts with nothing typed, and counts asked for again.
+  if (view === RemoveView) { REMOVAL.delete(a.agent); ASKED.delete("removal|" + a.agent); }
 }
 function renderAgents(sc) {
   showTasksParts(false);
@@ -332,7 +340,7 @@ function renderAgents(sc) {
   if (view && a && (AGENT_VIEW !== drawn || !VIEWS.has(list))) agentPageFresh(view, a);
   AGENT_VIEW = drawn;
   if (!view) {
-    showView(list, !AGENTS ? html`<div class="empty" key="waiting">waiting for the harness…</div>`
+    showView(list, !AGENTS ? html`<div class="empty" key="waiting">${waitingText()}</div>`
       : html`<button class="back" data-go="agents">‹ Agents</button><div class="empty">That is not one of your agents.</div>`);
     wireAgents(list, null);
     return;
@@ -376,7 +384,10 @@ function focusAfter(list, typing) {
     ? typeof document !== "undefined" && document.getElementById("row-" + f.row)
     : list.querySelectorAll && Array.from(list.querySelectorAll(f.sel)).find((x) => !f.key || (x.dataset && x.dataset[f.key] === f.value));
   if (!n || !n.focus) return;
-  n.focus();
+  // **Without scrolling** (#2338): a new screen stays at its top and a
+  // redraw where it was. The row Back came from is put in view on purpose.
+  focusStill(n);
+  if (f.row) placeInView(n, "center");
   // At the end of what is written (#1333): a kept draft goes on where it stopped.
   if (f.end) {
     try {
@@ -395,12 +406,16 @@ function refocus(list, t) {
   // **A field Preact kept is as it was** (#1869 PR 7c): its focus, caret and
   // an input method's word in progress are left alone.
   if (!f || !f.focus || f === document.activeElement) return;
-  try {
-    f.focus({ preventScroll: true });
-  } catch (e) {
-    f.focus();
-  }
+  focusStill(f);
   try { f.setSelectionRange(t.start, t.end); } catch (e) { /* not a text field */ }
   if (typeof t.top === "number") f.scrollTop = t.top;
+}
+// The focus to `n`, the window left where it is.
+function focusStill(n) {
+  try {
+    n.focus({ preventScroll: true });
+  } catch (e) {
+    n.focus();
+  }
 }
 

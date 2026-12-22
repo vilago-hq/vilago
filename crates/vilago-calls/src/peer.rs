@@ -38,7 +38,7 @@
 //! fixed 20 ms, so a gap the caller's encoder left out (Opus DTX stops sending
 //! during silence) stays a gap instead of being closed up.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_OPUS};
@@ -50,9 +50,24 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
+
+use crate::backend::{Backend, Heard, Leg, Listener, Opening, Say, Session, Turn, Who};
+use glow::PhoneVideo;
+
+pub(crate) mod glow;
+mod grouper;
+mod openai;
+pub(crate) mod openai_live;
+/// **OpenAI's realtime API, the first backend behind the seam** (#2216 PR 2).
+pub(crate) mod openai_realtime;
+#[cfg(test)]
+mod stand_in;
+pub(crate) mod video;
+#[cfg(test)]
+mod video_tests;
 
 /// Opus as both legs negotiate it. Stated once: if these ever differ between
 /// the legs the payload type has to be rewritten per packet, and the forwarding
@@ -70,6 +85,13 @@ fn opus() -> RTCRtpCodecCapability {
 async fn peer_connection(ice: Vec<RTCIceServer>) -> Result<Arc<RTCPeerConnection>> {
     let mut m = MediaEngine::default();
     m.register_default_codecs()?;
+    peer_with_engine(ice, m).await
+}
+
+async fn peer_with_engine(
+    ice: Vec<RTCIceServer>,
+    mut m: MediaEngine,
+) -> Result<Arc<RTCPeerConnection>> {
     // **Not `register_default_interceptors`.** That registers NACK, the RTCP
     // reports, and `configure_twcc_receiver_only` -- which, despite the name,
     // is the half that GENERATES feedback for media we receive. The half it
@@ -101,6 +123,10 @@ async fn peer_connection(ice: Vec<RTCIceServer>) -> Result<Arc<RTCPeerConnection
         Some(Duration::from_secs(120)),
         Some(Duration::from_secs(2)),
     );
+    // **Tests only:** the in-process peers of `a_phone_leg_takes_audio_only`
+    // meet on the loopback, which ICE leaves out unless asked.
+    #[cfg(test)]
+    se.set_include_loopback_candidate(true);
     let api = APIBuilder::new()
         .with_media_engine(m)
         .with_interceptor_registry(registry)
@@ -119,7 +145,11 @@ async fn peer_connection(ice: Vec<RTCIceServer>) -> Result<Arc<RTCPeerConnection
 /// `negotiated: true` and fixed ids and never announces them in band, so a peer
 /// that waits to be told about them waits for ever. Ids read from the shipped
 /// desktop bundle, 2026-09-18; see ADR 0007 §1.
-async fn delta_chat_channels(pc: &Arc<RTCPeerConnection>) -> Result<Arc<RTCDataChannel>> {
+async fn delta_chat_channels(
+    pc: &Arc<RTCPeerConnection>,
+    camera: Option<Arc<video::Camera>>,
+    mut state: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Arc<RTCDataChannel>> {
     let ice_trickling = pc
         .create_data_channel(
             "iceTrickling",
@@ -132,12 +162,9 @@ async fn delta_chat_channels(pc: &Arc<RTCPeerConnection>) -> Result<Arc<RTCDataC
     ice_trickling.on_message(Box::new(|msg| {
         // The caller's late candidates. Adding them is what the relay design
         // could never do, and what Android reacts to when it is missing.
-        let text = String::from_utf8_lossy(&msg.data).to_string();
+        let bytes = msg.data.len();
         Box::pin(async move {
-            crate::call_trace!(
-                "  peer: remote ICE candidate over iceTrickling: {}",
-                &text[..text.floor_char_boundary(90)]
-            );
+            crate::call_trace!("  peer: remote ICE candidate, {bytes} bytes");
         })
     }));
 
@@ -150,25 +177,41 @@ async fn delta_chat_channels(pc: &Arc<RTCPeerConnection>) -> Result<Arc<RTCDataC
             }),
         )
         .await?;
-    let m2 = Arc::clone(&muted);
+    #[cfg(test)]
+    let phone_ready = video_tests::wait_for_phone();
+    let channel = Arc::downgrade(&muted);
     muted.on_open(Box::new(move || {
-        let m2 = Arc::clone(&m2);
         Box::pin(async move {
-            // Say what we are, once. Delta Chat sends this and logs a complaint
-            // rather than failing when it is malformed, so the shape matters
-            // more than the timing.
-            let _ = m2
-                .send_text(r#"{"audioEnabled":true,"videoEnabled":false}"#.to_string())
-                .await;
-            crate::call_trace!("  peer: mutedState open, sent our state");
+            #[cfg(test)]
+            phone_ready.await;
+            // One writer. A keyframe may have gone out before channel 3
+            // opened, or a state change may race the initial send.
+            tokio::spawn(async move {
+                loop {
+                    let enabled = state.as_mut().is_some_and(|s| *s.borrow_and_update());
+                    let Some(dc) = channel.upgrade() else { return };
+                    let text = format!(r#"{{"audioEnabled":true,"videoEnabled":{enabled}}}"#);
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(1), dc.send_text(text)).await,
+                        Ok(Ok(_))
+                    ) {
+                        return;
+                    }
+                    drop(dc);
+                    let Some(next) = state.as_mut() else { return };
+                    if next.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
         })
     }));
-    muted.on_message(Box::new(|msg| {
-        let text = String::from_utf8_lossy(&msg.data).to_string();
-        Box::pin(async move {
-            crate::call_trace!("  peer: remote mutedState: {text}");
-        })
-    }));
+    if let Some(camera) = camera {
+        muted.on_message(Box::new(move |msg| {
+            camera.muted(&msg.data);
+            Box::pin(async {})
+        }));
+    }
     Ok(ice_trickling)
 }
 
@@ -342,10 +385,18 @@ fn forward(
 /// outlived it. MEASURED on base 2026-10-09: a heartbeat still logging 72
 /// minutes after its call.
 struct Legs {
+    _glow: Option<glow::Sending>,
     _phone: Closing,
-    _vendor: Closing,
+    /// The backend's leg, whatever it is (#2216 PR 2).
+    vendor: Leg,
 }
-impl vilago_core::Hold for Legs {}
+impl vilago_core::Hold for Legs {
+    fn finish(&self) -> Option<vilago_core::calls::Finishing<'_>> {
+        self.vendor.finish()
+    }
+}
+
+impl vilago_core::Hold for Closing {}
 
 /// **A peer connection that is closed when this is dropped** (#951).
 ///
@@ -403,11 +454,41 @@ impl Drop for Closing {
 struct Tracks {
     to_phone: Arc<TrackLocalStaticSample>,
     to_vendor: Arc<TrackLocalStaticSample>,
+    camera: Option<Arc<video::Camera>>,
+    to_phone_video: Option<PhoneVideo>,
 }
 
 impl Tracks {
+    async fn pin_phone(&mut self, pc: &RTCPeerConnection, answering: bool) -> Result<()> {
+        if self.to_phone_video.is_some() {
+            let t = PhoneVideo::transceiver(pc).await?;
+            if !PhoneVideo::pin(&t, answering).await? {
+                PhoneVideo::detach(pc, "no compatible negotiated codecs").await?;
+                self.to_phone_video = None;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_glow(
+        &mut self,
+        pc: &Arc<RTCPeerConnection>,
+        fallback: bool,
+    ) -> Result<Option<glow::Sending>> {
+        match self.to_phone_video.take() {
+            Some(video) => video.start(pc, fallback).await,
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_video(&[])
+    }
+    fn with_video(codecs: &[&str]) -> Self {
         Self {
+            camera: video::Camera::new(codecs),
+            to_phone_video: None,
             to_phone: Arc::new(TrackLocalStaticSample::new(
                 opus(),
                 "audio".to_owned(),
@@ -648,6 +729,188 @@ pub(crate) fn candidate_kinds(sdp: &str) -> String {
     tally(&kinds)
 }
 
+/// **An SDP's video line, by codec, never an address** (#2216 PR 1): what the
+/// phone offers or answers for video, so the first real call from each
+/// platform says whether H.264 is there and in which profiles. "video: VP8,
+/// VP9, H264 [42e01f pm1, 640c1f pm1], AV1 (sendrecv)", or why there is none.
+/// Codec names, H.264 profile ids and packetization modes, and the line's
+/// direction: nothing else is read out of the SDP, so no address or
+/// fingerprint can get into the line.
+pub(crate) fn video_codecs(sdp: &str) -> String {
+    let mut in_video = false;
+    let mut seen = false;
+    let mut rejected = false;
+    let mut order: Vec<String> = Vec::new();
+    let mut names: std::collections::BTreeMap<String, String> = Default::default();
+    let mut fmtp: std::collections::BTreeMap<String, String> = Default::default();
+    let mut direction = "";
+    for l in sdp.lines().map(str::trim) {
+        if let Some(m) = l.strip_prefix("m=") {
+            let mut w = m.split_whitespace();
+            in_video = w.next() == Some("video");
+            if in_video && !seen {
+                seen = true;
+                rejected = w.next() == Some("0");
+                // After the port come the protocol and the payload types.
+                order = w.skip(1).map(str::to_string).collect();
+            } else if in_video {
+                // A second video line is not looked at.
+                in_video = false;
+            }
+        } else if in_video {
+            if let Some(r) = l.strip_prefix("a=rtpmap:") {
+                if let Some((pt, rest)) = r.split_once(' ') {
+                    let name = rest.split('/').next().unwrap_or("");
+                    names.insert(pt.to_string(), name.to_ascii_uppercase());
+                }
+            } else if let Some(f) = l.strip_prefix("a=fmtp:") {
+                if let Some((pt, rest)) = f.split_once(' ') {
+                    fmtp.insert(pt.to_string(), rest.to_string());
+                }
+            } else if matches!(l, "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive") {
+                direction = &l[2..];
+            }
+        }
+    }
+    if !seen {
+        return "video: no video line".into();
+    }
+    if rejected {
+        return "video: line declined".into();
+    }
+    // Real codecs only: retransmission and redundancy ride beside them.
+    let mut codecs: Vec<(String, Vec<String>)> = Vec::new();
+    for pt in &order {
+        let Some(name) = names.get(pt) else { continue };
+        if !matches!(
+            name.as_str(),
+            "VP8" | "VP9" | "H264" | "H265" | "AV1" | "AV1X"
+        ) {
+            continue;
+        }
+        let mut profile = None;
+        if name == "H264" {
+            let f = fmtp.get(pt).map(String::as_str).unwrap_or("");
+            let get = |k: &str| {
+                f.split(';')
+                    .find_map(|p| p.trim().strip_prefix(k))
+                    .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric()))
+            };
+            profile = Some(format!(
+                "{} pm{}",
+                get("profile-level-id=")
+                    .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .unwrap_or("?"),
+                get("packetization-mode=")
+                    .filter(|s| matches!(*s, "0" | "1" | "2"))
+                    .unwrap_or("0")
+            ));
+        }
+        match codecs.iter_mut().find(|c| &c.0 == name) {
+            Some(c) => {
+                if let Some(p) = profile {
+                    if !c.1.contains(&p) {
+                        c.1.push(p);
+                    }
+                }
+            }
+            None => codecs.push((name.clone(), profile.into_iter().collect())),
+        }
+    }
+    if codecs.is_empty() {
+        return "video: a line with no codec".into();
+    }
+    let list: Vec<String> = codecs
+        .iter()
+        .map(|(n, p)| {
+            if p.is_empty() {
+                n.clone()
+            } else {
+                format!("{n} [{}]", p.join(", "))
+            }
+        })
+        .collect();
+    let dir = if direction.is_empty() {
+        String::new()
+    } else {
+        format!(" ({direction})")
+    };
+    format!("video: {}{dir}", list.join(", "))
+}
+
+/// **What a response cost, in tokens, never in words** (#2216 PR 1): from a
+/// `response.done`'s `usage`. `None` when it carries none. This is the old
+/// path's detailed breakdown for the GPT-Live comparison. Numbers only:
+/// `usage` holds counts, and nothing the call said is read from the response.
+pub(crate) fn usage_line(response: &serde_json::Value) -> Option<(String, u64, u64)> {
+    let u = response.get("usage").filter(|u| u.is_object())?;
+    let n = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64());
+    let part = |d: &serde_json::Value, keys: &[(&str, &str)]| -> String {
+        let bits: Vec<String> = keys
+            .iter()
+            .filter_map(|(k, label)| n(d, k).map(|x| format!("{label} {x}")))
+            .collect();
+        if bits.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", bits.join(", "))
+        }
+    };
+    let (i, o) = (n(u, "input_tokens")?, n(u, "output_tokens")?);
+    let empty = serde_json::Value::Null;
+    let id = u.get("input_token_details").unwrap_or(&empty);
+    let od = u.get("output_token_details").unwrap_or(&empty);
+    let line = format!(
+        "in {i}{}, out {o}{}",
+        part(
+            id,
+            &[
+                ("audio_tokens", "audio"),
+                ("text_tokens", "text"),
+                ("cached_tokens", "cached")
+            ]
+        ),
+        part(od, &[("audio_tokens", "audio"), ("text_tokens", "text")]),
+    );
+    Some((line, i, o))
+}
+
+/// **What the vendor is sent as the call's brief, by size** (#2216 PR 1):
+/// the instructions, the opening, the prior lines and the tools, in
+/// characters and counts, and the session body. GPT-Live takes 16,384
+/// tokens of instructions and 128 messages / 8,192 tokens of prior lines;
+/// nobody has seen how big a real agent's are. Never the words.
+pub(crate) fn sent_line(
+    instructions: &str,
+    opening: Option<&str>,
+    seed: &[vilago_core::Prior],
+    tools: &[vilago_core::ToolDef],
+    session_json: &str,
+) -> String {
+    let chars = |s: &str| s.chars().count();
+    let prior: usize = seed
+        .iter()
+        .map(|p| match p {
+            vilago_core::Prior::Person(t)
+            | vilago_core::Prior::Agent(t)
+            | vilago_core::Prior::Note(t) => chars(t),
+        })
+        .sum();
+    let tool_bytes: usize = tools
+        .iter()
+        .map(|t| t.description.len() + t.schema.to_string().len())
+        .sum();
+    format!(
+        "instructions {} chars + opening {} chars; {} prior item(s), {prior} chars; {} tool(s), \
+         {tool_bytes} bytes; session body {} bytes",
+        chars(instructions),
+        opening.map(chars).unwrap_or(0),
+        seed.len(),
+        tools.len(),
+        session_json.len()
+    )
+}
+
 /// "2 host, 1 srflx": how many of each, in the order each first comes.
 fn tally(items: &[String]) -> String {
     let mut by: Vec<(&str, usize)> = Vec::new();
@@ -721,12 +984,11 @@ fn ice_of(ringing: &vilago_core::Ringing) -> Vec<RTCIceServer> {
 }
 
 /// Answer the person's call: the vendor's leg first, then ours to the phone.
-pub async fn bridge(
+pub(crate) async fn bridge(
     ringing: vilago_core::Ringing,
     tools: Arc<dyn vilago_core::ToolSurface>,
-    base_url: &str,
-    key: &str,
-    model: &str,
+    backend: &dyn Backend,
+    icon: Option<Arc<glow::Glow>>,
 ) -> Result<vilago_core::Taken> {
     // **What the caller has been handed but cannot have heard yet.** Made here
     // rather than beside the track because the oai-events handler reads it at
@@ -734,20 +996,24 @@ pub async fn bridge(
     let playout = Playout::new();
     let (said, said_rx) = tokio::sync::mpsc::unbounded_channel::<vilago_core::Utterance>();
     let said = Arc::new(said);
-    let tracks = Tracks::new();
+    let mut tracks = Tracks::with_video(backend.capabilities().video);
+    tracks.to_phone_video = PhoneVideo::reserve(icon, tracks.camera.clone(), Some(&ringing.offer));
+    if let Some(camera) = &tracks.camera {
+        camera.phone_sdp(&ringing.offer, tracks.to_phone_video.is_some());
+    }
     let hearing = Hearing::new();
     // ---- leg B first: the vendor, because leg A's answer must not wait on it.
-    let (vendor, events) = vendor_leg(
-        &ringing, tools, base_url, key, model, &tracks, &playout, &said, &hearing,
-    )
-    .await?;
+    let (vendor, session, voice_fallback) =
+        vendor_leg(&ringing, tools, backend, &tracks, &playout, &said, &hearing).await?;
     // ---- leg A: the phone.
+    tracks.to_phone_video = tracks.to_phone_video.filter(|v| v.live(voice_fallback));
     let phone = phone_leg(ice_of(&ringing), &tracks).await?;
-    watch(phone.pc(), vendor.pc(), &events, &hearing, &said);
+    watch(phone.pc(), &*session, &hearing, &said);
 
     let pc = phone.pc();
     pc.set_remote_description(RTCSessionDescription::offer(ringing.offer.clone())?)
         .await?;
+    tracks.pin_phone(pc, true).await?;
     let answer = pc.create_answer(None).await?;
     let mut gather = pc.gathering_complete_promise().await;
     pc.set_local_description(answer).await?;
@@ -763,12 +1029,21 @@ pub async fn bridge(
         candidate_kinds(&ringing.offer),
         candidate_kinds(&a.sdp)
     );
+    // **And what each side said of video** (#2216 PR 1): codecs, never an
+    // address.
+    println!(
+        "  peer: the caller's offer, {}; our answer, {}",
+        video_codecs(&ringing.offer),
+        video_codecs(&a.sdp)
+    );
     Ok(vilago_core::Taken {
+        voice_fallback,
         answer: a.sdp,
         said: said_rx,
         hold: Box::new(Legs {
+            _glow: tracks.start_glow(phone.pc(), voice_fallback).await?,
             _phone: phone,
-            _vendor: vendor,
+            vendor,
         }),
         heard: hearing.subscribe(),
     })
@@ -781,16 +1056,17 @@ pub async fn bridge(
 /// offer before anything else can happen, and the answer comes back by mail
 /// after up to two minutes of ringing -- a voice session opened now would
 /// greet a phone nobody has picked up, and be billed for the ringing.
-pub async fn dial(
+pub(crate) async fn dial(
     ringing: vilago_core::Ringing,
     tools: Arc<dyn vilago_core::ToolSurface>,
-    base_url: String,
-    key: vilago_core::Secret,
-    model: String,
+    backend: Arc<dyn Backend>,
+    icon: Option<Arc<glow::Glow>>,
 ) -> Result<vilago_core::Dialled> {
-    let tracks = Tracks::new();
+    let mut tracks = Tracks::with_video(backend.capabilities().video);
+    tracks.to_phone_video = PhoneVideo::reserve(icon, tracks.camera.clone(), None);
     let phone = phone_leg(ice_of(&ringing), &tracks).await?;
     let pc = phone.pc();
+    tracks.pin_phone(pc, false).await?;
     let offer = pc.create_offer(None).await?;
     let mut gather = pc.gathering_complete_promise().await;
     pc.set_local_description(offer).await?;
@@ -802,11 +1078,22 @@ pub async fn dial(
         o.sdp.len(),
         candidate_kinds(&o.sdp)
     );
+    println!("  peer: our offer to the phone, {}", video_codecs(&o.sdp));
     Ok(vilago_core::Dialled {
         offer: o.sdp,
         answered: Box::new(move |answer: String| {
             Box::pin(async move {
                 println!("  peer: the phone's answer: {}", candidate_kinds(&answer));
+                println!("  peer: the phone's answer, {}", video_codecs(&answer));
+                if let Some(camera) = &tracks.camera {
+                    if tracks.to_phone_video.is_some() {
+                        if let Err(reason) = glow::compatible(&answer, true) {
+                            PhoneVideo::detach(phone.pc(), reason).await?;
+                            tracks.to_phone_video = None;
+                        }
+                    }
+                    camera.phone_sdp(&answer, tracks.to_phone_video.is_some());
+                }
                 phone
                     .pc()
                     .set_remote_description(RTCSessionDescription::answer(answer)?)
@@ -816,26 +1103,20 @@ pub async fn dial(
                     tokio::sync::mpsc::unbounded_channel::<vilago_core::Utterance>();
                 let said = Arc::new(said);
                 let hearing = Hearing::new();
-                let (vendor, events) = vendor_leg(
-                    &ringing,
-                    tools,
-                    &base_url,
-                    key.expose(),
-                    &model,
-                    &tracks,
-                    &playout,
-                    &said,
-                    &hearing,
+                let (vendor, session, voice_fallback) = vendor_leg(
+                    &ringing, tools, &*backend, &tracks, &playout, &said, &hearing,
                 )
                 .await?;
                 // The phone's leg may be up already: `watch` checks.
-                watch(phone.pc(), vendor.pc(), &events, &hearing, &said);
+                watch(phone.pc(), &*session, &hearing, &said);
                 Ok(vilago_core::Taken {
+                    voice_fallback,
                     answer: String::new(),
                     said: said_rx,
                     hold: Box::new(Legs {
+                        _glow: tracks.start_glow(phone.pc(), voice_fallback).await?,
                         _phone: phone,
-                        _vendor: vendor,
+                        vendor,
                     }),
                     heard: hearing.subscribe(),
                 })
@@ -850,359 +1131,402 @@ const WRAP_UP: &str = "(A note from the phone system, not something anybody \
                        said: this call ends in one minute. Say what still \
                        matters in a sentence, then say goodbye.)";
 
-/// The leg to the voice vendor: the session, its control channel, our offer
-/// and its answer, and the vendor's audio forwarded to the phone.
-#[allow(clippy::too_many_arguments)]
+/// **The backend's leg, opened, and the harness's side of it** (#2216 PR 2):
+/// the backend opens its side and reports what it hears ([`OnTheCall`]);
+/// once ready, we send any opening history still pending, schedule the
+/// wrap-up warning and wait for the phone before asking for the greeting.
 async fn vendor_leg(
     ringing: &vilago_core::Ringing,
     tools: Arc<dyn vilago_core::ToolSurface>,
-    base_url: &str,
-    key: &str,
-    model: &str,
+    backend: &dyn Backend,
     tracks: &Tracks,
     playout: &Playout,
     said: &Arc<tokio::sync::mpsc::UnboundedSender<vilago_core::Utterance>>,
     hearing: &Arc<Hearing>,
-) -> Result<(Closing, Arc<RTCDataChannel>)> {
-    use vilago_core::Utterance;
-    let voice = voice_for(&ringing.agent);
-    println!(
-        "  peer: {} {} in {voice}",
-        ringing.agent,
-        if ringing.outgoing { "calls" } else { "answers" }
-    );
-    let session_json = session(
-        &ringing.instructions,
-        ringing.opening.as_deref(),
-        model,
-        voice,
-        tools.list(),
-    );
-    let vendor = peer_connection(vec![]).await?;
-    // Closed on every way out from here, and handed on in `Legs` (#951).
-    let closing = Closing::new(&vendor);
-    let vendor_sender = vendor
-        .add_track(Arc::clone(&tracks.to_vendor) as Arc<dyn TrackLocal + Send + Sync>)
+) -> Result<(Leg, Arc<dyn Session>, bool)> {
+    let listener = Arc::new(OnTheCall::new(
+        Arc::clone(&tools),
+        playout.clone(),
+        Arc::clone(said),
+        tracks.camera.clone(),
+    ));
+    let opened = backend
+        .open(crate::backend::Setup {
+            ringing,
+            tools: tools.list(),
+            media: crate::backend::MediaIo::OpusPassThrough {
+                camera: tracks.camera.clone(),
+                audio: crate::backend::Audio {
+                    from_caller: Arc::clone(&tracks.to_vendor),
+                    to_caller: Arc::clone(&tracks.to_phone),
+                    sent_us: Arc::clone(&playout.sent_us),
+                },
+            },
+            listener: listener.clone(),
+        })
         .await?;
-    drain_rtcp(vendor_sender, "vendor-rtcp");
-    // The vendor's control channel, created BEFORE the offer so the m-line
-    // exists. This replaces the sideband, which the vendor resets the moment a
-    // peer connects -- measured every time, all day, on 2026-09-18.
-    let events = vendor
-        .create_data_channel("oai-events", None)
-        .await
-        .context("oai-events")?;
-    // The session travels in the POST below, so nothing is sent here to
-    // configure it -- only the instruction to speak first.
-    let seed = ringing.seed.clone();
-    let outgoing = ringing.outgoing;
+    let session = Arc::clone(&opened.session);
+    let ready = opened.ready;
+    let pending_opening = opened.pending_opening;
+    let camera = tracks.camera.clone();
     let limit = ringing.limit;
-    let ev2 = Arc::clone(&events);
     let hearing = Arc::clone(hearing);
     let ends = Arc::clone(said);
-    events.on_open(Box::new(move || {
-        let ev2 = Arc::clone(&ev2);
-        let seed = seed.clone();
-        let hearing = Arc::clone(&hearing);
-        let ends = Arc::clone(&ends);
-        Box::pin(async move {
-            crate::call_trace!("  peer: oai-events open");
-            // **What was already going on, as real turns.** MEASURED
-            // 2026-09-19: assistant-role items are accepted before the first
-            // response, so prior context alternates rather than being pasted
-            // into the instructions -- which would read to the model as
-            // something it was told rather than something it said.
-            //
-            // Before `response.create`, or the first reply is composed without
-            // any of it.
-            // **Every item or say so.** Breaking out quietly and then logging
-            // success is how the exact bug this marker exists to fix would
-            // reappear silently: the marker is the LAST item, so a send that
-            // fails part way leaves the room's history as the most recent
-            // thing the model saw and the agent answers the last message
-            // again -- with a log line claiming it was told the call started.
-            let items = opening_items(&seed, outgoing);
-            let want = items.len();
-            let mut sent = 0usize;
-            for item in items {
-                if ev2.send_text(item.to_string()).await.is_err() {
-                    break;
-                }
-                sent += 1;
-            }
-            if sent == want {
-                println!(
-                    "  peer: seeded {} prior line(s) and marked the call as starting",
-                    seed.len()
-                );
-            } else {
-                eprintln!(
-                    "  peer: only {sent} of {want} opening item(s) reached the vendor; \
-                     the agent may answer the room instead of greeting the caller"
-                );
-            }
-            // **A minute's warning on a capped call** (#935), so the agent
-            // finishes its sentence and says goodbye rather than being cut
-            // off by the harness's hang-up. Counted from here, before the
-            // greeting waits, as it always was.
-            if let Some(warn_at) = limit.and_then(|l| l.checked_sub(Duration::from_secs(60))) {
-                let ev2 = Arc::clone(&ev2);
-                tokio::spawn(async move {
-                    tokio::time::sleep(warn_at).await;
-                    let _ = ev2.send_text(framed_note(WRAP_UP).to_string()).await;
-                    let _ = ev2
-                        .send_text(r#"{"type":"response.create"}"#.to_string())
-                        .await;
-                    crate::call_trace!("  peer: told the agent the call ends in a minute");
-                });
-            }
-            // The agent speaks first, **once the caller can hear it** (#1157):
-            // the phone's leg connected, and a pause for the phone's audio to
-            // settle. What it says is in the session instructions, so this
-            // only has to ask for a response -- an override here would be a
-            // turn without the persona. **And never into a leg that isn't
-            // up** (#1322): it waits, and one that never connects is never
-            // spoken into -- and ends the call (#1344's review, N2).
-            if !heard_or_hung_up(
-                &hearing,
-                &ends,
-                GREET_PAUSE,
-                GREET_AT_LATEST,
-                GREET_GIVES_UP,
-            )
-            .await
-            {
-                return;
-            }
-            let _ = ev2
-                .send_text(r#"{"type":"response.create"}"#.to_string())
-                .await;
-            // Always logged, on the clock the phone's `connected` line uses,
-            // so a call's log shows how far apart the two were.
-            println!("  [{:>5.1}s] peer: asked the vendor to speak", hearing.at());
-        })
-    }));
-    // **Both halves or neither.** Half a transcript is worse than none: it
-    // reads as a record and is confidently one-sided. The caller's half only
-    // exists because the session asks for input transcription -- it is off by
-    // default, MEASURED on this account, and without it a call leaves behind
-    // what the agent said and no sign of what it was answering.
-    {
-        let say = Arc::clone(said);
-        let tools = Arc::clone(&tools);
-        let back = Arc::clone(&events);
-        let playout = playout.clone();
-        // **Set when the agent says goodbye, acted on when the audio is done.**
-        // Two events apart, because the transcript is finished well before the
-        // caller has heard it: tearing the leg down at transcript time cuts the
-        // agent off mid-farewell.
-        let leaving = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        events.on_message(Box::new(move |msg| {
-            let text = String::from_utf8_lossy(&msg.data).to_string();
-            let say = say.clone();
-            let tools = Arc::clone(&tools);
-            let back = Arc::clone(&back);
-            let leaving = Arc::clone(&leaving);
-            let playout = playout.clone();
-            Box::pin(async move {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-                    return;
-                };
-                let of = |k: &str| v[k].as_str().unwrap_or("").to_string();
-                match v["type"].as_str().unwrap_or("?") {
-                    "response.output_audio_transcript.done" => {
-                        let t = of("transcript");
-                        if says_goodbye(&t) {
-                            leaving.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let _ = say.send(Utterance::Agent(t));
-                    }
-                    // **The agent hangs up by finishing its goodbye, not by
-                    // calling something.** A tool returns a result to the model
-                    // and the model then speaks again, which is backwards for
-                    // this: the last line has to be said and THEN the line
-                    // closes. So the adapter watches for the farewell and ends
-                    // the call once the audio for it is done.
-                    //
-                    // `response.done` rather than the transcript event: the
-                    // transcript completes while the audio is still going out,
-                    // and the caller would hear the agent cut off mid-word.
-                    "response.done" => {
-                        // **A reply after jotting, only when nothing was said**
-                        // (#1882 §1): see `asks_after_jotting`. A jot's output
-                        // went out before this, because `run_tool` is awaited
-                        // inline here and the data channel hands this handler
-                        // one message at a time (webrtc 0.17.2); a `run_tool`
-                        // moved off this handler would break that order.
-                        if asks_after_jotting(&v["response"]) {
-                            let _ = back
-                                .send_text(r#"{"type":"response.create"}"#.to_string())
-                                .await;
-                        }
-                        if leaving.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                            // **Wait for the audio to be heard, not for a
-                            // guess.** This was a flat 900ms and it cut an
-                            // agent off mid-farewell: the call ended one second
-                            // after a line that takes about three to say.
-                            //
-                            // `response.done` means generation finished, not
-                            // that the caller heard it, and the vendor's RTP
-                            // runs at a constant rate including silence -- so
-                            // neither says when the words land. What we do know
-                            // is how much audio we have handed over against how
-                            // much time has passed. See `Playout`.
-                            //
-                            // Bounded, because this is arithmetic on a counter
-                            // a misbehaving peer also feeds: a leg that claims
-                            // to be minutes behind holds the call open, and the
-                            // ceiling is the only thing that would end it.
-                            let owed = playout.owed().min(MOST_TO_WAIT);
-                            if owed > Duration::ZERO {
-                                crate::call_trace!("  peer: letting {owed:?} of goodbye play out");
-                                tokio::time::sleep(owed).await;
-                            }
-                            let _ = say.send(Utterance::Ended("the agent said goodbye".into()));
-                        }
-                    }
-                    "conversation.item.input_audio_transcription.completed" => {
-                        let _ = say.send(Utterance::Caller(of("transcript")));
-                    }
-                    "response.function_call_arguments.done" => {
-                        run_tool(tools, back, of("call_id"), of("name"), of("arguments")).await;
-                    }
-                    "error" => {
-                        eprintln!("vilago-calls: vendor error: {text}");
-                    }
-                    _ => {}
-                }
-            })
-        }));
-    }
-
-    // The vendor's audio, forwarded to the phone as it arrives. Registered
-    // before the offer, so no track can arrive ahead of its handler.
-    let playout_us = Arc::clone(&playout.sent_us);
-    let tp = Arc::clone(&tracks.to_phone);
-    // The newest sequence number seen from the vendor, for the receiver reports
-    // below. A report that claims to have received nothing is worse than none.
-    let seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let seq_rr = Arc::clone(&seq);
-    let vendor_rr = Arc::clone(&vendor);
-    vendor.on_track(Box::new(move |track, _, _| {
-        let tp = Arc::clone(&tp);
-        let playout_us = Arc::clone(&playout_us);
-        let seq = Arc::clone(&seq);
-        let seq_rr = Arc::clone(&seq_rr);
-        let pc = Arc::clone(&vendor_rr);
-        Box::pin(async move {
-            crate::call_trace!("  peer: vendor track {} arrived", track.kind());
-            let their_ssrc = track.ssrc();
-            forward(
-                track,
-                tp,
-                "vendor->phone",
-                Some(Arc::clone(&seq)),
-                Some(Arc::clone(&playout_us)),
-            );
-
-            // **Tell the vendor we are still listening, every second.**
-            //
-            // MEASURED 2026-09-19, four calls: the vendor sends an SCTP ABORT
-            // with cause `User Initiated Abort` at ~30s, mid-conversation,
-            // straight after a `response.created`. Nothing is refused and
-            // nothing errors -- it is the far end's application deciding the
-            // session is over. Thirty seconds of silence from a receiver is
-            // what an RTP sender times out on, and a browser talking to the
-            // same endpoint held for minutes.
-            //
-            // So this sends what a browser sends: a compound RTCP packet, a
-            // receiver report followed by an SDES carrying our CNAME, on the
-            // wall clock rather than as a side effect of anything else.
+    tokio::spawn(async move {
+        // Each backend decides when the session can accept commands.
+        tokio::select! {
+            _ = ends.closed() => return,
+            r = ready => if r.is_err() { return },
+        }
+        if let Some(camera) = camera {
+            let session = Arc::clone(&session);
+            let ends = Arc::clone(&ends);
             tokio::spawn(async move {
-                use webrtc::rtcp::receiver_report::ReceiverReport;
-                use webrtc::rtcp::reception_report::ReceptionReport;
-                use webrtc::rtcp::source_description::{
-                    SdesType, SourceDescription, SourceDescriptionChunk, SourceDescriptionItem,
-                };
-                let our_ssrc = 0xdeadbeefu32;
-                let mut sent: u64 = 0;
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let rr = ReceiverReport {
-                        ssrc: our_ssrc,
-                        reports: vec![ReceptionReport {
-                            ssrc: their_ssrc,
-                            last_sequence_number: seq_rr.load(std::sync::atomic::Ordering::Relaxed),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    };
-                    let sdes = SourceDescription {
-                        chunks: vec![SourceDescriptionChunk {
-                            source: our_ssrc,
-                            items: vec![SourceDescriptionItem {
-                                sdes_type: SdesType::SdesCname,
-                                text: "vilago-caller".to_string().into(),
-                            }],
-                        }],
-                    };
-                    match pc.write_rtcp(&[Box::new(rr), Box::new(sdes)]).await {
-                        Ok(_) => {
-                            sent += 1;
-                            if sent == 1 || sent.is_multiple_of(15) {
-                                crate::call_trace!("  vendor-rr: {sent} receiver reports sent");
-                            }
-                        }
-                        Err(e) => {
-                            println!("  vendor-rr: stopped after {sent}: {e}");
-                            return;
-                        }
-                    }
+                tokio::select! {
+                    _ = ends.closed() => {},
+                    _ = camera.watch(&*session) => {},
                 }
             });
-        })
-    }));
-
-    let v_offer = vendor.create_offer(None).await?;
-    let mut gather = vendor.gathering_complete_promise().await;
-    vendor.set_local_description(v_offer).await?;
-    let _ = gather.recv().await;
-    let v_local = vendor.local_description().await.context("vendor offer")?;
-    crate::call_trace!(
-        "  peer: our offer to the vendor: {} bytes, {} candidates",
-        v_local.sdp.len(),
-        v_local.sdp.matches("a=candidate:").count()
-    );
-    let (status, call_id, v_answer) =
-        post_offer(base_url, key, &v_local.sdp, &session_json).await?;
-    if !(200..300).contains(&status) || !v_answer.starts_with("v=0") {
-        bail!(
-            "vendor refused our offer (HTTP {status}): {}",
-            &v_answer[..v_answer.floor_char_boundary(200)]
-        );
+        }
+        // **What was already going on, as real turns**, before the greeting,
+        // or the first reply is composed without any of it. See `opening`.
+        if let Some(context) = pending_opening {
+            session.say(Say::Opening(context)).await;
+        }
+        // **A minute's warning on a capped call** (#935), so the agent
+        // finishes its sentence and says goodbye rather than being cut off
+        // by the harness's hang-up. Counted from here, before the greeting
+        // waits, as it always was.
+        if let Some(warn_at) = limit.and_then(|l| l.checked_sub(Duration::from_secs(60))) {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                tokio::time::sleep(warn_at).await;
+                if session.say(Say::Now(Some(WRAP_UP.to_string()))).await {
+                    crate::call_trace!("  peer: told the agent the call ends in a minute");
+                }
+            });
+        }
+        // The agent speaks first, **once the caller can hear it** (#1157):
+        // the phone's leg connected, and a pause for the phone's audio to
+        // settle. **And never into a leg that isn't up** (#1322): it waits,
+        // and one that never connects is never spoken into -- and ends the
+        // call (#1344's review, N2).
+        if !heard_or_hung_up(
+            &hearing,
+            &ends,
+            GREET_PAUSE,
+            GREET_AT_LATEST,
+            GREET_GIVES_UP,
+        )
+        .await
+        {
+            return;
+        }
+        if !session.say(Say::Now(None)).await {
+            return;
+        }
+        // Always logged, on the clock the phone's `connected` line uses, so a
+        // call's log shows how far apart the two were.
+        println!("  [{:>5.1}s] peer: asked the vendor to speak", hearing.at());
+    });
+    {
+        let mut spent = listener.spent.lock().unwrap();
+        spent.model = opened.model;
+        spent.backend_model = opened.backend_model;
     }
-    println!(
-        "  peer: vendor call {}",
-        call_id.clone().unwrap_or_else(|| "?".into())
-    );
-    vendor
-        .set_remote_description(RTCSessionDescription::answer(v_answer)?)
-        .await?;
-    Ok((closing, events))
+    let metered = Metered {
+        leg: opened.leg,
+        listener: Arc::downgrade(&listener),
+    };
+    Ok((Box::new(metered), opened.session, opened.voice_fallback))
+}
+
+/// Sample camera time at hangup, before waiting for a final voice reading.
+/// Both directions and both hangup paths come through here once.
+struct Metered {
+    leg: Leg,
+    // Keeping a sender alive here would mask the backend going away.
+    listener: std::sync::Weak<OnTheCall>,
+}
+
+impl vilago_core::Hold for Metered {
+    fn finish(&self) -> Option<vilago_core::calls::Finishing<'_>> {
+        Some(Box::pin(async move {
+            let listener = self.listener.upgrade();
+            if let Some(call) = &listener {
+                call.stop_video_clock();
+            }
+            if let Some(done) = self.leg.finish() {
+                done.await;
+            }
+            if let Some(call) = listener {
+                call.report();
+            }
+        }))
+    }
+}
+
+/// **What the harness does with what a backend hears** (#2216 PR 2): the
+/// record, the goodbye, the tools and the cost lines, the same for every
+/// backend.
+struct OnTheCall {
+    tools: Arc<dyn vilago_core::ToolSurface>,
+    playout: Playout,
+    said: Arc<tokio::sync::mpsc::UnboundedSender<vilago_core::Utterance>>,
+    /// **Set when the agent says goodbye, acted on when its reply is done.**
+    /// Two events apart, because the transcript is finished well before the
+    /// caller has heard it: tearing the leg down at transcript time cuts the
+    /// agent off mid-farewell.
+    leaving: std::sync::atomic::AtomicBool,
+    fragments: Arc<std::sync::Mutex<grouper::Grouper>>,
+    /// A consistent snapshot even if the vendor drops mid-response.
+    spent: std::sync::Mutex<vilago_core::calls::CallUsage>,
+    camera: Option<Arc<video::Camera>>,
+    video_seconds: std::sync::OnceLock<f64>,
+    reported: std::sync::Once,
+}
+
+impl OnTheCall {
+    fn new(
+        tools: Arc<dyn vilago_core::ToolSurface>,
+        playout: Playout,
+        said: Arc<tokio::sync::mpsc::UnboundedSender<vilago_core::Utterance>>,
+        camera: Option<Arc<video::Camera>>,
+    ) -> Self {
+        Self {
+            tools,
+            playout,
+            said,
+            leaving: Default::default(),
+            fragments: Arc::new(std::sync::Mutex::new(grouper::Grouper::new(None))),
+            camera,
+            video_seconds: Default::default(),
+            reported: Default::default(),
+            spent: std::sync::Mutex::new(vilago_core::calls::CallUsage {
+                unconfirmed: true,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Freeze at the first end, whichever side hung up.
+    fn stop_video_clock(&self) -> f64 {
+        *self
+            .video_seconds
+            .get_or_init(|| self.camera.as_ref().map_or(0.0, |c| c.video_seconds()))
+    }
+
+    fn report(&self) {
+        self.reported.call_once(|| {
+            if let Ok(spent) = self.spent.lock() {
+                let mut bill = spent.clone();
+                bill.video_seconds = self.stop_video_clock();
+                let _ = self.said.send(vilago_core::Utterance::Usage(bill));
+            }
+        });
+    }
+}
+
+impl Drop for OnTheCall {
+    fn drop(&mut self) {
+        // A service can vanish without an Ended event. Send its last
+        // snapshot before the channel closes and wakes the harness.
+        self.report();
+    }
+}
+
+type Said = tokio::sync::mpsc::UnboundedSender<vilago_core::Utterance>;
+
+/// Either a whole line from a backend or one assembled from fragments.
+fn record(said: &Said, who: Who, text: String) -> bool {
+    use vilago_core::Utterance;
+    let farewell = who == Who::Agent && says_goodbye(&text);
+    let _ = said.send(match who {
+        Who::Caller => Utterance::Caller(text),
+        Who::Agent => Utterance::Agent(text),
+    });
+    farewell
+}
+
+async fn goodbye(playout: &Playout, said: &Said) {
+    use vilago_core::Utterance;
+    // **Wait for the audio to be heard, not for a
+    // guess.** This was a flat 900ms and it cut an agent
+    // off mid-farewell: the call ended one second after a
+    // line that takes about three to say.
+    //
+    // A reply done means generation finished, not that
+    // the caller heard it, and the vendor's RTP runs at a
+    // constant rate including silence -- so neither says
+    // when the words land. What we do know is how much
+    // audio we have handed over against how much time has
+    // passed. See `Playout`.
+    //
+    // Bounded, because this is arithmetic on a counter a
+    // misbehaving peer also feeds: a leg that claims to be
+    // minutes behind holds the call open, and the ceiling
+    // is the only thing that would end it.
+    let owed = playout.owed().min(MOST_TO_WAIT);
+    if owed > Duration::ZERO {
+        crate::call_trace!("  peer: letting {owed:?} of goodbye play out");
+        tokio::time::sleep(owed).await;
+    }
+    let _ = said.send(Utterance::Ended("the agent said goodbye".into()));
+}
+
+/// Send while still holding the queue lock so an idle flush can't race
+/// the final lines past Ended. Never wait for playout under that lock.
+fn drain_lines(
+    g: &mut grouper::Grouper,
+    until: Option<tokio::time::Instant>,
+    said: &Arc<Said>,
+    playout: &Playout,
+) {
+    let mut farewell = false;
+    while let Some(Heard::Utterance { who, text, .. }) = g.pop(until) {
+        farewell |= record(said, who, text);
+    }
+    if farewell && until.is_some() {
+        let said = Arc::clone(said);
+        let playout = playout.clone();
+        tokio::spawn(async move {
+            goodbye(&playout, &said).await;
+        });
+    }
+}
+
+impl OnTheCall {
+    fn fragment(&self, who: Who, text: String, start_ms: u64, end_ms: u64) {
+        let now = tokio::time::Instant::now();
+        let mut g = self.fragments.lock().unwrap();
+        let idle = g.next().is_none();
+        g.push(now, who, text, start_ms, end_ms);
+        drain_lines(&mut g, Some(now), &self.said, &self.playout);
+        if !idle {
+            return;
+        }
+        // One sleeper for a nonempty queue. More deltas may extend the
+        // deadline, and a timestamp gap is handled immediately above.
+        let fragments = Arc::clone(&self.fragments);
+        let said = Arc::clone(&self.said);
+        let playout = self.playout.clone();
+        let mut at = g.next().expect("a fresh fragment");
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep_until(at).await;
+                let mut g = fragments.lock().unwrap();
+                drain_lines(&mut g, Some(tokio::time::Instant::now()), &said, &playout);
+                let Some(next) = g.next() else { return };
+                at = next;
+            }
+        });
+    }
+}
+
+impl Listener for OnTheCall {
+    fn heard(&self, e: Heard) -> crate::backend::Boxed<'_, Vec<Say>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use vilago_core::Utterance;
+        Box::pin(async move {
+            match e {
+                Heard::Utterance { who, text, .. } => {
+                    if record(&self.said, who, text) {
+                        self.leaving.store(true, Relaxed);
+                    }
+                }
+                Heard::Fragment {
+                    who,
+                    text,
+                    start_ms,
+                    end_ms,
+                } => self.fragment(who, text, start_ms, end_ms),
+                Heard::ToolCall { id, name, args } => {
+                    return vec![run_tool(Arc::clone(&self.tools), id, name, args).await];
+                }
+                // Voice seconds are snapshots. Token counts are deltas.
+                Heard::Usage(u) => {
+                    let mut spent = self.spent.lock().unwrap();
+                    if u.voice_seconds.is_some() {
+                        spent.voice_seconds = u.voice_seconds;
+                        spent.unconfirmed = !u.final_snapshot;
+                    } else if u.incomplete {
+                        spent.incomplete = true;
+                    } else {
+                        spent.input_tokens = spent.input_tokens.saturating_add(u.tokens_in);
+                        spent.cached_tokens = spent.cached_tokens.saturating_add(u.cached_tokens);
+                        spent.output_tokens = spent.output_tokens.saturating_add(u.tokens_out);
+                        spent.responses += 1;
+                        if !u.detail.is_empty() {
+                            println!(
+                                "  peer: response usage: {}; the call so far: in {}, out {} over {} response(s)",
+                                u.detail, spent.input_tokens, spent.output_tokens, spent.responses
+                            );
+                        }
+                    }
+                }
+                // **The agent hangs up by finishing its goodbye, not by
+                // calling something.** A tool returns a result to the model
+                // and the model then speaks again, which is backwards for
+                // this: the last line has to be said and THEN the line
+                // closes. So the harness watches for the farewell and ends
+                // the call once the audio for it is done.
+                Heard::ReplyDone => {
+                    if self.leaving.swap(false, Relaxed) {
+                        goodbye(&self.playout, &self.said).await;
+                    }
+                }
+                Heard::Closed { reason } => {
+                    self.stop_video_clock();
+                    drain_lines(
+                        &mut self.fragments.lock().unwrap(),
+                        None,
+                        &self.said,
+                        &self.playout,
+                    );
+                    if let Some(seconds) = self.spent.lock().unwrap().voice_seconds {
+                        println!("  peer: voice usage {seconds}s ({reason})");
+                    }
+                    let _ = self.said.send(Utterance::Ended(format!(
+                        "the call's backend closed it ({reason})"
+                    )));
+                }
+                Heard::Error(text) => {
+                    eprintln!("vilago-calls: vendor error: {text}");
+                }
+            }
+            Vec::new()
+        })
+    }
 }
 
 /// The leg to the phone: our audio track, Delta Chat's two negotiated
 /// channels, and the caller's audio forwarded to the vendor's track -- which
 /// is a no-op until the vendor's leg exists, on a call this side placed.
 async fn phone_leg(ice: Vec<RTCIceServer>, tracks: &Tracks) -> Result<Closing> {
-    let phone = peer_connection(ice).await?;
+    let phone = match &tracks.camera {
+        Some(camera) => {
+            camera
+                .phone_leg(ice, tracks.to_phone_video.is_some())
+                .await?
+        }
+        // Keep Realtime's original audio codecs and accept Delta Chat's
+        // video line. The track handler below drains that video locally.
+        None => peer_connection(ice).await?,
+    };
     // Closed on every way out from here, and handed on in `Legs` (#951).
     let closing = Closing::new(&phone).saying_its_ice();
     let phone_sender = phone
         .add_track(Arc::clone(&tracks.to_phone) as Arc<dyn TrackLocal + Send + Sync>)
         .await?;
     drain_rtcp(phone_sender, "phone-rtcp");
-    delta_chat_channels(&phone).await?;
+    let state = if let Some(video) = &tracks.to_phone_video {
+        phone.add_track(video.track.clone()).await?;
+        Some(video.enabled.subscribe())
+    } else {
+        None
+    };
+    let camera = tracks.camera.clone();
+    delta_chat_channels(&phone, camera.clone(), state).await?;
     // **A switch, for one experiment.** The browser control sent the vendor no
     // audio at all and the call lived 48s; our peer forwards the caller's audio
     // and the vendor ends the call at ~30s. So the question is whether what we
@@ -1213,9 +1537,19 @@ async fn phone_leg(ice: Vec<RTCIceServer>, tracks: &Tracks) -> Result<Closing> {
     let tv = Arc::clone(&tracks.to_vendor);
     phone.on_track(Box::new(move |track, _, _| {
         let tv = Arc::clone(&tv);
+        let camera = camera.clone();
         Box::pin(async move {
             crate::call_trace!("  peer: phone track {} arrived", track.kind());
-            if mute_upstream {
+            // Only audio reaches the Opus writer, even on a mixed call.
+            if !goes_to_opus(track.kind()) {
+                if let (RTPCodecType::Video, Some(camera)) = (track.kind(), camera) {
+                    tokio::spawn(async move {
+                        camera.forward(track).await;
+                    });
+                } else {
+                    tokio::spawn(async move { while track.read_rtp().await.is_ok() {} });
+                }
+            } else if mute_upstream {
                 println!("  peer: NOT forwarding the caller upstream (experiment)");
                 tokio::spawn(async move { while track.read_rtp().await.is_ok() {} });
             } else {
@@ -1224,6 +1558,11 @@ async fn phone_leg(ice: Vec<RTCIceServer>, tracks: &Tracks) -> Result<Closing> {
         })
     }));
     Ok(closing)
+}
+
+/// The audio forwarder treats every payload as Opus (#2216 PR 1).
+fn goes_to_opus(kind: RTPCodecType) -> bool {
+    kind == RTPCodecType::Audio
 }
 
 /// How often a live call's heartbeat says how it is.
@@ -1245,28 +1584,18 @@ const PHONE_GONE_AFTER: Duration = Duration::from_secs(20);
 /// The phone's leg connecting is also what the greeting waits on (#1157).
 fn watch(
     phone: &Arc<RTCPeerConnection>,
-    vendor: &Arc<RTCPeerConnection>,
-    events: &Arc<RTCDataChannel>,
+    vendor: &dyn Session,
     hearing: &Arc<Hearing>,
     said: &Arc<tokio::sync::mpsc::UnboundedSender<vilago_core::Utterance>>,
 ) -> tokio::task::JoinHandle<()> {
-    watch_every(
-        phone,
-        vendor,
-        events,
-        hearing,
-        said,
-        HEARTBEAT,
-        PHONE_GONE_AFTER,
-    )
+    watch_every(phone, vendor, hearing, said, HEARTBEAT, PHONE_GONE_AFTER)
 }
 
 /// [`watch`], every `every`, and a phone leg gone after `gone_after`: a
 /// test cannot wait ten seconds a beat.
 fn watch_every(
     phone: &Arc<RTCPeerConnection>,
-    vendor: &Arc<RTCPeerConnection>,
-    events: &Arc<RTCDataChannel>,
+    vendor: &dyn Session,
     hearing: &Arc<Hearing>,
     said: &Arc<tokio::sync::mpsc::UnboundedSender<vilago_core::Utterance>>,
     every: Duration,
@@ -1278,32 +1607,28 @@ fn watch_every(
     // goes `disconnected` first, which would say consent checks stopped being
     // answered, or whether the connection state moves on its own.
     let t0 = hearing.t0;
-    for (pc, name) in [(phone, "phone"), (vendor, "vendor")] {
-        let name = name.to_string();
-        let n2 = name.clone();
-        let heard = (name == "phone").then(|| Arc::clone(hearing));
-        pc.on_peer_connection_state_change(Box::new(move |s| {
-            let name = name.clone();
-            if let Some(h) = &heard {
-                h.saw(s);
-            }
+    {
+        let heard = Arc::clone(hearing);
+        phone.on_peer_connection_state_change(Box::new(move |s| {
+            heard.saw(s);
             Box::pin(async move {
                 println!(
-                    "  [{:>5.1}s] peer: {name} connection {s}",
+                    "  [{:>5.1}s] peer: phone connection {s}",
                     t0.elapsed().as_secs_f32()
                 )
             })
         }));
-        pc.on_ice_connection_state_change(Box::new(move |s| {
-            let n2 = n2.clone();
+        phone.on_ice_connection_state_change(Box::new(move |s| {
             Box::pin(async move {
                 println!(
-                    "  [{:>5.1}s] peer: {n2} ICE {s}",
+                    "  [{:>5.1}s] peer: phone ICE {s}",
                     t0.elapsed().as_secs_f32()
                 )
             })
         }));
     }
+    // The backend's leg, as it logs its own (#2216 PR 2).
+    vendor.watch_states(t0);
     // **A phone leg already up** before its handler was set: a placed call's
     // connects while the vendor's leg is still being built.
     hearing.saw(phone.connection_state());
@@ -1321,52 +1646,32 @@ fn watch_every(
     // minutes after its call. It ends when the legs are gone, or once both
     // have closed or failed.
     let phone = Arc::downgrade(phone);
-    let vendor = Arc::downgrade(vendor);
-    let events = Arc::downgrade(events);
+    let vendor = vendor.pulse();
     tokio::spawn(async move {
         use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as S;
         let t = Instant::now();
         loop {
             tokio::time::sleep(every).await;
-            let (Some(phone), Some(vendor), Some(events)) =
-                (phone.upgrade(), vendor.upgrade(), events.upgrade())
-            else {
+            let (Some(phone), Some(vendor_ended)) = (phone.upgrade(), vendor.ended()) else {
                 break;
             };
             let ended = |s: S| matches!(s, S::Closed | S::Failed);
-            if ended(phone.connection_state()) && ended(vendor.connection_state()) {
+            if ended(phone.connection_state()) && vendor_ended {
                 println!(
                     "  [{:>5.1}s] peer: both legs ended, so the heartbeat stops",
                     t.elapsed().as_secs_f32()
                 );
                 break;
             }
-            // **Bytes RECEIVED on the vendor leg is the number that
-            // matters.** Everything from that side -- media, transcription
-            // and the data channel -- went quiet together at ~30s while we
-            // kept sending, which is what a one-way path looks like. If
-            // received stops climbing while sent does not, the path is
-            // dead; if both climb and the vendor is still silent, it is the
-            // vendor.
-            // **Not filtered on `nominated`.** That filter matched
-            // nothing and printed `rx 0 tx 0` all through the calls this
-            // heartbeat existed to explain. The busiest pair is the one
-            // carrying the call.
-            let (mut rx, mut tx) = (0u64, 0u64);
-            for (_, s) in vendor.get_stats().await.reports {
-                if let webrtc::stats::StatsReportType::CandidatePair(p) = s {
-                    if p.bytes_received + p.bytes_sent > rx + tx {
-                        rx = p.bytes_received;
-                        tx = p.bytes_sent;
-                    }
-                }
-            }
+            // The backend's leg, as it says itself: for the realtime one,
+            // its state, bytes each way and its control channel.
+            let Some(line) = vendor.line().await else {
+                break;
+            };
             println!(
-                "  [{:>5.1}s] still: phone {} / vendor {} | vendor leg rx {rx} tx {tx} | oai-events {:?}",
+                "  [{:>5.1}s] still: phone {} / {line}",
                 t.elapsed().as_secs_f32(),
                 phone.connection_state(),
-                vendor.connection_state(),
-                events.ready_state()
             );
             // **And the phone leg's ICE while it isn't up** (#1322): the
             // vendor leg's counters say nothing about why the phone's never
@@ -1408,45 +1713,32 @@ fn watch_every(
 /// still what the agent needs to know; what changes is that they are now
 /// explicitly *earlier* than the call.
 ///
-/// A `user` item, because `user` and `assistant` are the two roles measured to
-/// be accepted here. `system` may well work and was not tried.
-fn opening_items(seed: &[vilago_core::Prior], outgoing: bool) -> Vec<serde_json::Value> {
-    let mut items: Vec<serde_json::Value> = seed
+/// **Built above the seam** (#2216 PR 2): what is said, and whose it reads
+/// as, is the same for every backend; each says it in its own form
+/// (`openai_realtime::items` as `conversation.item.create`s).
+fn opening(seed: &[vilago_core::Prior], outgoing: bool) -> Opening {
+    let prior = seed
         .iter()
-        .map(|p| {
+        .map(|p| match p {
+            vilago_core::Prior::Person(t) => Turn::Person(t.clone()),
+            vilago_core::Prior::Agent(t) => Turn::Agent(t.clone()),
             // **A note is framed, not spoken.** It is a document this agent
-            // wrote after an earlier call, so it arrives as a `user` item
-            // saying what it is -- the same shape as the call-start marker
-            // below, and for the same reason. Handed over as `assistant` the
-            // agent would read its own summary back as something it said and
-            // quote it aloud; as `user` with no frame the caller would appear
+            // wrote after an earlier call, so it arrives as a note saying
+            // what it is -- the same shape as the call-start marker below,
+            // and for the same reason. Handed over as the agent's the agent
+            // would read its own summary back as something it said and quote
+            // it aloud; as the person's with no frame the caller would appear
             // to have said it.
-            let framed;
-            let (role, kind, text) = match p {
-                vilago_core::Prior::Person(t) => ("user", "input_text", t),
-                vilago_core::Prior::Agent(t) => ("assistant", "output_text", t),
-                vilago_core::Prior::Note(t) => {
-                    framed = format!(
-                        "(Your own notes from an earlier call, for reference. \
-                         Nobody is saying this to you now:)\n\n{t}"
-                    );
-                    ("user", "input_text", &framed)
-                }
-            };
-            serde_json::json!({
-                "type": "conversation.item.create",
-                "item": {
-                    "type": "message",
-                    "role": role,
-                    "content": [{ "type": kind, "text": text }],
-                },
-            })
+            vilago_core::Prior::Note(t) => Turn::Note(format!(
+                "(Your own notes from an earlier call, for reference. \
+                 Nobody is saying this to you now:)\n\n{t}"
+            )),
         })
         .collect();
     // **Which side rang** (#935). "You are picking it up" is false of a call
     // the agent placed, and an agent reasoning from it asks what they need --
     // the wrong first line for a call made to tell them something.
-    items.push(framed_note(if outgoing {
+    let marker = if outgoing {
         "(Everything above happened earlier, in the chat room. It is \
          background. You rang your person and they have picked up: this is \
          the start of a new call that you placed, and nobody has said anything \
@@ -1455,8 +1747,14 @@ fn opening_items(seed: &[vilago_core::Prior], outgoing: bool) -> Vec<serde_json:
         "(Everything above happened earlier, in the chat room. It is \
          background. The phone is ringing now and you are picking it up: this \
          is the start of a new call, and nobody has said anything on it yet.)"
-    }));
-    items
+    };
+    Opening { prior, marker }
+}
+
+/// [`opening`], as the realtime backend sends it: what the tests read.
+#[cfg(test)]
+fn opening_items(seed: &[vilago_core::Prior], outgoing: bool) -> Vec<serde_json::Value> {
+    openai_realtime::items(&opening(seed, outgoing))
 }
 
 /// A `user` item that nobody said, framed so it reads as what it is: the
@@ -1488,6 +1786,7 @@ fn framed_note(text: &str) -> serde_json::Value {
 /// **OpenAI's realtime voices, in the order OpenAI lists them.** Fetched from
 /// the Realtime API guide 2026-09-19, not recalled: `alloy`, `ash`, `ballad`,
 /// `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin`, `cedar`.
+/// These are also the first ten entries in [`LIVE_VOICES`].
 ///
 /// **This is a fact about one vendor and it lives in that vendor's adapter.**
 /// [`vilago_core::Calls`] exists so the harness can answer a phone through
@@ -1503,6 +1802,72 @@ const VOICES: [&str; 10] = [
     // The two OpenAI recommends, first. See `BEST` below.
     "marin", "cedar", //
     "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
+];
+
+/// GPT-Live's built-in voices, checked on 2026-12-21 against the
+/// [Live create-session reference](https://developers.openai.com/api/reference/resources/live/methods/create)
+/// and the [voice table](https://developers.openai.com/api/docs/guides/live-conversations#voice-options).
+///
+/// Keep the original ten first in [`VOICES`] order. The next 13 are English
+/// voices, followed by the other 25, each group in the guide's table order.
+/// Position determines the agent's voice. Never sort this list. Append new
+/// voices and replace a retired voice in place so no other entry moves.
+///
+/// An October 2026 forum report described temporary 403 refusals for brise,
+/// flitz, harema, juni, nira, noeul, nuri, shida and sillage. A 403 here
+/// sends the call to voice-only Realtime with its own ten-voice rotation.
+const LIVE_VOICES: [&str; 48] = [
+    // Original Realtime voices.
+    "marin",
+    "cedar",
+    "alloy",
+    "ash",
+    "ballad",
+    "coral",
+    "echo",
+    "sage",
+    "shimmer",
+    "verse",
+    // Additional English voices.
+    "pearl",
+    "quartz",
+    "ripple",
+    "halo",
+    "vesper",
+    "aabha",
+    "willow",
+    "stone",
+    "gleam",
+    "meridian",
+    "beacon",
+    "delta",
+    "cinder",
+    // Remaining voices.
+    "yomna",
+    "nader",
+    "bossa",
+    "tempo",
+    "calandria",
+    "compas",
+    "hornero",
+    "luciernaga",
+    "destello",
+    "senda",
+    "lino",
+    "nuri",
+    "juni",
+    "flitz",
+    "brise",
+    "sillage",
+    "nira",
+    "harema",
+    "shida",
+    "noeul",
+    "sandeul",
+    "bailin",
+    "tanyang",
+    "yaz",
+    "orkun",
 ];
 
 /// The voices OpenAI recommends, in front of the rest.
@@ -1525,7 +1890,7 @@ const BEST: [&str; 2] = ["marin", "cedar"];
 /// the vendor recommends and cannot drift from the list it is drawn from.
 ///
 /// **It is also the FIRST agent's voice**, which is a real collision and not an
-/// oversight: `pa` and `j1` now sound the same. With ten voices and a default
+/// oversight: `pa` and `j1` sound the same. With ten Realtime voices and a default
 /// drawn from them, some pair always collides; the alternative is a default
 /// outside the rotation, which means a chosen-name agent gets a voice nobody
 /// picked for quality. Worth revisiting if two agents in one room turn out to
@@ -1533,7 +1898,17 @@ const BEST: [&str; 2] = ["marin", "cedar"];
 /// not been.
 const DEFAULT_VOICE: &str = BEST[0];
 
-/// Which voice this agent answers in.
+/// Live numbers the voices from one. Zero wraps to the last voice.
+/// Widen the serial before adding the offset so even u32::MAX wraps correctly.
+fn live_voice_for(agent: &str) -> &'static str {
+    let Some(n) = vilago_core::serial_number(agent) else {
+        return DEFAULT_VOICE;
+    };
+    let count = LIVE_VOICES.len() as u64;
+    LIVE_VOICES[((u64::from(n) + count - 1) % count) as usize]
+}
+
+/// Which voice this agent answers in on Realtime.
 ///
 /// **The ones digit of the serial picks it** (owner, 2026-09-19), so `j1` and
 /// `a1` share the first voice and `b3` gets the third. Two people's agents
@@ -1543,7 +1918,7 @@ const DEFAULT_VOICE: &str = BEST[0];
 /// exhaust the list anyway.
 ///
 /// `0` takes the tenth, which is what makes all ten reachable -- `1` through
-/// `9` cover the first nine and nothing else would ever select `cedar`.
+/// `9` cover the first nine and nothing else would ever select `verse`.
 ///
 /// A chosen name has no number and gets [`DEFAULT_VOICE`]. `scout` is not
 /// `scout0`.
@@ -1593,33 +1968,83 @@ fn says_goodbye(line: &str) -> bool {
     if l.chars().count() > 140 {
         return false;
     }
-    [
-        "goodbye",
-        "bye for now",
-        "bye now",
-        "bye,",
-        "bye.",
-        "bye!",
-        "talk to you later",
-        "talk soon",
-        "speak to you later",
-        "take care",
-        "have a good",
-        "have a great",
-        "see you",
-    ]
-    .iter()
-    .any(|f| l.contains(f))
-        || l == "bye"
-        || l.ends_with(" bye")
-        // **A salutation, so position decides.** "Later, Yuki." is a farewell;
-        // "I'll do it later." is a plan. The comma and the front of the line
-        // are what tell them apart, and the difference is not rhetorical --
-        // the second is a sentence an agent says in the middle of a call.
-        // MEASURED: "Later, Yuki. I'll put the Asteroids WebXDC app on the
-        // board after the call." ended a real call and this missed it.
-        || l.starts_with("later,")
-        || l.starts_with("cheers,")
+    // Measured calls opened with a direct salutation and then a promise
+    // about work after the call. Keep those even with a second sentence.
+    let salutation = |s: &str| {
+        ["bye,", "later,", "cheers,"]
+            .iter()
+            .any(|p| s.starts_with(p))
+    };
+    if salutation(&l) {
+        return true;
+    }
+
+    let Some(last) = l
+        .rsplit(['.', '!', '…', '。', '！', '\n'])
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let last = ["okay,", "ok,", "alright,", "all right,", "well,"]
+        .iter()
+        .find_map(|lead| last.strip_prefix(lead))
+        .unwrap_or(last)
+        .trim_start();
+    // An apostrophe is part of a word here ("see you've", "see you're").
+    let opens = |phrase: &str| {
+        last.strip_prefix(phrase)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ',', '—', '–']))
+    };
+    // The same farewells after a short lead clause and a comma or dash:
+    // "Thanks, have a good day." or "Great talking to you, take care."
+    let after_lead = |phrase: &str| {
+        last.match_indices(phrase).any(|(i, _)| {
+            let tail = &last[i + phrase.len()..];
+            last[..i].trim_end().ends_with([',', '—', '–'])
+                && (tail.is_empty() || tail.starts_with([' ', ',', '—', '–']))
+        })
+    };
+    let farewell = |phrase: &str| opens(phrase) || after_lead(phrase);
+    if salutation(last)
+        || farewell("have a good")
+        || farewell("have a great")
+        || farewell("talk soon")
+        || (farewell("take care") && !last.contains("take care of"))
+        || opens("see you")
+    {
+        return true;
+    }
+    // Also allow "I'll see you tomorrow" or "Sounds good — see you soon".
+    // A camera description like "I can see you then" is neither.
+    if let Some((before, after)) = last.rsplit_once("see you ") {
+        let farewell = after.split(',').next().unwrap_or_default().trim();
+        let lead = before.trim_end().ends_with([',', '—', '–'])
+            || matches!(
+                before.split_whitespace().next_back(),
+                Some("i'll" | "i’ll" | "we'll" | "we’ll" | "will")
+            );
+        if lead
+            && matches!(
+                farewell,
+                "later" | "soon" | "tomorrow" | "then" | "next time"
+            )
+        {
+            return true;
+        }
+    }
+    last == "bye"
+        || last.ends_with(" bye")
+        || [
+            "goodbye",
+            "bye for now",
+            "bye now",
+            "bye,",
+            "talk to you later",
+            "speak to you later",
+        ]
+        .iter()
+        .any(|phrase| last.contains(phrase))
 }
 
 /// **The language the caller's side is transcribed as** (#1882 §5, Yuki's
@@ -1628,13 +2053,7 @@ fn says_goodbye(line: &str) -> bool {
 /// them. It changes only the transcript: the voice model hears the audio.
 pub(crate) const TRANSCRIBED_IN: &str = "en";
 
-fn session(
-    instructions: &str,
-    opening: Option<&str>,
-    model: &str,
-    voice: &str,
-    tools: &[vilago_core::ToolDef],
-) -> String {
+fn phone_instructions(instructions: &str, opening: Option<&str>) -> String {
     // **What is true, rather than an instruction to disregard an instruction.**
     // `prompts/system.md` tells every agent to put work on the board with
     // `assign_task` -- three times -- and ADR 0007 §3 hands that prompt to the
@@ -1687,6 +2106,25 @@ fn session(
                   \"let me check the board\" -- and then look. Looking takes a \
                   moment and the caller hears silence, which on a phone sounds \
                   like the line has dropped.";
+    // **The greeting belongs here, with everything else the agent is.** It was
+    // a `response.instructions` override on the first response, which REPLACES
+    // the session's instructions for that response -- so the opening turn had
+    // no persona, no phone manner and no seeded context. That was tolerable
+    // while an opening existed only on a first call; it is not now that every
+    // call has one.
+    match opening {
+        Some(o) => format!("{instructions}\n\n{manner}\n\n{o}"),
+        None => format!("{instructions}\n\n{manner}"),
+    }
+}
+
+fn session(
+    instructions: &str,
+    opening: Option<&str>,
+    model: &str,
+    voice: &str,
+    tools: &[vilago_core::ToolDef],
+) -> String {
     let tools: Vec<serde_json::Value> = tools
         .iter()
         .map(|t| {
@@ -1698,16 +2136,7 @@ fn session(
             })
         })
         .collect();
-    // **The greeting belongs here, with everything else the agent is.** It was
-    // a `response.instructions` override on the first response, which REPLACES
-    // the session's instructions for that response -- so the opening turn had
-    // no persona, no phone manner and no seeded context. That was tolerable
-    // while an opening existed only on a first call; it is not now that every
-    // call has one.
-    let full = match opening {
-        Some(o) => format!("{instructions}\n\n{manner}\n\n{o}"),
-        None => format!("{instructions}\n\n{manner}"),
-    };
+    let full = phone_instructions(instructions, opening);
     serde_json::json!({
         "type": "realtime",
         "model": model,
@@ -1765,7 +2194,7 @@ async fn post_offer(
     key: &str,
     sdp: &str,
     session_json: &str,
-) -> Result<(u32, Option<String>, String)> {
+) -> Result<(u16, Option<String>, String)> {
     post_offer_within(base_url, key, sdp, session_json, OFFER_WITHIN).await
 }
 
@@ -1777,7 +2206,7 @@ async fn post_offer_within(
     sdp: &str,
     session_json: &str,
     within: Duration,
-) -> Result<(u32, Option<String>, String)> {
+) -> Result<(u16, Option<String>, String)> {
     // Built from the configured endpoint rather than a constant, so an install
     // can point this at a compatible gateway without a rebuild.
     let url = format!("{base_url}/realtime/calls");
@@ -1808,7 +2237,7 @@ async fn post_offer_within(
         .await
         .map_err(late)
         .context("posting our offer to the vendor")?;
-    let status = res.status().as_u16() as u32;
+    let status = res.status().as_u16();
     let call_id = res
         .headers()
         .get("location")
@@ -1836,17 +2265,20 @@ async fn post_offer_within(
 /// with its reason, and the model is told what happened so it can say so out
 /// loud -- ADR 0007 §3's "I've raised that, it'll be in the chat" is only
 /// possible if the refusal comes back as words.
+///
+/// **The result goes back through the backend** (#2216 PR 2), as
+/// [`Say::ToolResult`]: `resume` false for a `jot`.
 async fn run_tool(
     tools: Arc<dyn vilago_core::ToolSurface>,
-    back: Arc<RTCDataChannel>,
     call_id: String,
     name: String,
     arguments: String,
-) {
+) -> Say {
     let args: serde_json::Value =
         serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
-    // **A jot asks for no reply of its own** (#1882 §1): its response's
-    // `response.done` decides, by `asks_after_jotting`.
+    // **A jot asks for no reply of its own** (#1882 §1): on the realtime
+    // backend, its response's `response.done` decides, by
+    // `asks_after_jotting`.
     let quiet = name == vilago_core::JOT_TOOL;
     // The tool and how big its arguments are, never the arguments: a
     // `search_mail` query is the person's (#905).
@@ -1860,24 +2292,13 @@ async fn run_tool(
         // mid-sentence is indistinguishable from the line dropping.
         Err(e) => format!("that did not run: {e}"),
     };
-    let item = serde_json::json!({
-        "type": "conversation.item.create",
-        "item": {
-            "type": "function_call_output",
-            "call_id": call_id,
-            "output": out,
-        },
-    });
-    if back.send_text(item.to_string()).await.is_err() {
-        return;
-    }
-    // **Ask for the reply.** Without this the result sits in the conversation
-    // and the caller hears nothing back: the model does not speak again of its
-    // own accord after a tool call.
-    if !quiet {
-        let _ = back
-            .send_text(r#"{"type":"response.create"}"#.to_string())
-            .await;
+    // **Ask for the reply**, but after a jot. Without it the result sits in
+    // the conversation and the caller hears nothing back: the model does not
+    // speak again of its own accord after a tool call.
+    Say::ToolResult {
+        id: call_id,
+        output: out,
+        resume: !quiet,
     }
 }
 
@@ -2040,6 +2461,7 @@ mod session_tests {
             offer: String::new(),
             ice: vec![],
             instructions: String::new(),
+            digest: None,
             seed: vec![],
             opening: None,
             outgoing: true,
@@ -2048,9 +2470,12 @@ mod session_tests {
         let d = dial(
             ringing,
             Arc::new(vilago_core::NoTools),
-            "http://127.0.0.1:9".into(),
-            "k".into(),
-            "m".into(),
+            Arc::new(openai_realtime::OpenAiRealtime::new(
+                "http://127.0.0.1:9",
+                "k",
+                "m",
+            )),
+            None,
         )
         .await
         .expect("an offer");
@@ -2081,16 +2506,16 @@ mod session_tests {
         let (said, _line) = tokio::sync::mpsc::unbounded_channel();
         let beat = watch_every(
             &phone,
-            &vendor,
-            &events,
+            &openai::Events::new(&vendor, &events),
             &Hearing::new(),
             &Arc::new(said),
             Duration::from_millis(50),
             PHONE_GONE_AFTER,
         );
         let legs = Legs {
+            _glow: None,
             _phone: Closing::new(&phone),
-            _vendor: Closing::new(&vendor),
+            vendor: Box::new(Closing::new(&vendor)),
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!beat.is_finished(), "a call held keeps its heartbeat");
@@ -2144,6 +2569,26 @@ mod session_tests {
             "Goodbye.",
             "Bye.",
             "Have a great rest of your day.",
+            "See you later.",
+            "Okay, see you tomorrow.",
+            "See you.",
+            "I'll see you next time.",
+            "I will see you then.",
+            "Sounds good, see you soon.",
+            "We’ll see you tomorrow.",
+            "All set. Take care!",
+            "Okay, have a great evening.",
+            "Have a good one.",
+            "Okay, take care.",
+            "Talk soon!",
+            "Bye for now.",
+            "All set. Cheers, friend.",
+            "Thanks, have a good day.",
+            "Thanks so much, have a great weekend!",
+            "Great talking to you, take care.",
+            "You too, have a good one.",
+            "Thanks Yuki, talk soon.",
+            "Thanks for calling, have a great rest of your day.",
         ] {
             assert!(says_goodbye(line), "should end the call: {line:?}");
         }
@@ -2177,6 +2622,33 @@ mod session_tests {
         ] {
             assert!(!says_goodbye(line), "should NOT end the call: {line:?}");
         }
+    }
+
+    #[test]
+    fn a_camera_description_is_not_a_farewell() {
+        let lines = [
+            "Yes, I can see you, and the lamp behind you.",
+            "I see you've got the notes open.",
+            "You have a good view of the board from there.",
+            "I can see you now.",
+            "I see you.",
+            "I see you later in the clip.",
+            "I can see you then.",
+            "See your screen there.",
+            "See you're on mute.",
+            "See you’ve got the notes open.",
+            "You have a great view.",
+            "I'll take care of that.",
+            "We can talk soon about the board.",
+            "See you later. The light is on now.",
+            "Goodbye. One more thing.",
+            "Is that all? See you tomorrow.",
+            "Sure, take care of the invoice.",
+            "Yes, I can see you, and you have a good view.",
+            "Right, I can see you, have a look at this.",
+        ];
+        let hangups: Vec<_> = lines.into_iter().filter(|s| says_goodbye(s)).collect();
+        assert!(hangups.is_empty(), "{hangups:?}");
     }
 
     /// **The length bound counts characters, not bytes.** A line is not
@@ -2331,6 +2803,98 @@ mod session_tests {
 
     fn a_session(opening: Option<&str>) -> serde_json::Value {
         serde_json::from_str(&session("you are j1", opening, "m", "marin", &[])).unwrap()
+    }
+
+    #[test]
+    fn live_voices_start_with_realtime_and_match_the_reference() {
+        use std::collections::BTreeSet;
+        assert_eq!(&LIVE_VOICES[..VOICES.len()], &VOICES);
+        let names = BTreeSet::from(LIVE_VOICES);
+        assert_eq!(names.len(), LIVE_VOICES.len(), "duplicate Live voice");
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "aabha",
+                "alloy",
+                "ash",
+                "bailin",
+                "ballad",
+                "beacon",
+                "bossa",
+                "brise",
+                "calandria",
+                "cedar",
+                "cinder",
+                "compas",
+                "coral",
+                "delta",
+                "destello",
+                "echo",
+                "flitz",
+                "gleam",
+                "halo",
+                "harema",
+                "hornero",
+                "juni",
+                "lino",
+                "luciernaga",
+                "marin",
+                "meridian",
+                "nader",
+                "nira",
+                "noeul",
+                "nuri",
+                "orkun",
+                "pearl",
+                "quartz",
+                "ripple",
+                "sage",
+                "sandeul",
+                "senda",
+                "shida",
+                "shimmer",
+                "sillage",
+                "stone",
+                "tanyang",
+                "tempo",
+                "verse",
+                "vesper",
+                "willow",
+                "yaz",
+                "yomna",
+            ])
+        );
+    }
+
+    #[test]
+    fn live_voice_uses_the_whole_serial_and_keeps_the_named_default() {
+        for (agent, expected) in [
+            ("scout", "marin"),
+            ("pa", "marin"),
+            ("", "marin"),
+            ("j1", "marin"),
+            ("j2", "cedar"),
+            ("j9", "shimmer"),
+            ("j10", "verse"),
+            ("j11", "pearl"),
+            ("j12", "quartz"),
+            ("j23", "cinder"),
+            ("j24", "yomna"),
+            ("j48", "orkun"),
+            ("j49", "marin"),
+            ("j0", "orkun"),
+            ("ak4294967295", "vesper"),
+        ] {
+            assert_eq!(live_voice_for(agent), expected, "{agent}");
+        }
+    }
+
+    #[test]
+    fn live_voice_reaches_all_48_before_repeating() {
+        let reached: std::collections::BTreeSet<_> =
+            (1..=48).map(|n| live_voice_for(&format!("j{n}"))).collect();
+        assert_eq!(reached.len(), 48);
+        assert_eq!(reached, LIVE_VOICES.into_iter().collect());
     }
 
     /// **The ones digit picks the voice**, so two people's first agents sound
@@ -2733,6 +3297,306 @@ mod what_a_call_logs {
             "no pairs | the caller's candidates: none"
         );
     }
+
+    /// The shape of Delta Chat's offer (the 18 Sep spike): audio, video with
+    /// VP8, VP9, two H.264 profiles, AV1 and H.265 and their retransmission
+    /// entries, and the data line. A made-up address and fingerprint ride in
+    /// it so a test can see they don't come out.
+    const OFFER: &str = "v=0\r\n\
+        o=- 4611 2 IN IP4 198.51.100.77\r\n\
+        c=IN IP4 198.51.100.77\r\n\
+        a=fingerprint:sha-256 AB:CD:EF:01\r\n\
+        m=audio 42148 UDP/TLS/RTP/SAVPF 111 63\r\n\
+        a=rtpmap:111 opus/48000/2\r\n\
+        a=sendrecv\r\n\
+        m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 102 103 104 105\r\n\
+        a=candidate:1 1 udp 2130706431 198.51.100.77 50001 typ host\r\n\
+        a=rtpmap:96 VP8/90000\r\n\
+        a=rtpmap:97 rtx/90000\r\n\
+        a=fmtp:97 apt=96\r\n\
+        a=rtpmap:98 VP9/90000\r\n\
+        a=rtpmap:99 rtx/90000\r\n\
+        a=rtpmap:102 H264/90000\r\n\
+        a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n\
+        a=rtpmap:103 rtx/90000\r\n\
+        a=rtpmap:104 H264/90000\r\n\
+        a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f\r\n\
+        a=rtpmap:105 AV1/90000\r\n\
+        a=sendrecv\r\n\
+        m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+
+    /// **A video line is summed up by its codecs, never an address** (#2216
+    /// PR 1): the first thing asked of a phone that sends no video is
+    /// whether it offered H.264 at all, and in which profiles. Retransmission
+    /// entries are left out, a repeated codec is listed once, and neither the
+    /// connection address nor the fingerprint nor a candidate comes through.
+    #[test]
+    fn a_video_line_is_summed_up_by_its_codecs_never_an_address() {
+        let said = video_codecs(OFFER);
+        assert_eq!(
+            said,
+            "video: VP8, VP9, H264 [42001f pm1, 640c1f pm1], AV1 (sendrecv)"
+        );
+        for secret in ["198.51.100.77", "AB:CD:EF", "50001", "42148"] {
+            assert!(!said.contains(secret), "{said}");
+        }
+    }
+
+    /// No video line, a declined one, and one with nothing a decoder could
+    /// use each say so, rather than saying nothing.
+    #[test]
+    fn a_missing_or_declined_video_line_says_so() {
+        assert_eq!(
+            video_codecs("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"),
+            "video: no video line"
+        );
+        assert_eq!(
+            video_codecs("v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n"),
+            "video: line declined"
+        );
+        assert_eq!(
+            video_codecs("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 97\r\na=rtpmap:97 rtx/90000\r\n"),
+            "video: a line with no codec"
+        );
+        assert_eq!(video_codecs(""), "video: no video line");
+    }
+
+    /// An H.264 entry with no profile says `?`; one with no packetization
+    /// mode is mode 0, as RFC 6184 has it.
+    #[test]
+    fn an_h264_entry_without_its_parameters_is_still_listed() {
+        let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n";
+        assert_eq!(video_codecs(sdp), "video: H264 [? pm0]");
+    }
+
+    /// **A call's cost is counted in tokens, and never in words** (#2216 PR
+    /// 1): the old path's record of what a call spends, for a "before" beside
+    /// GPT-Live's seconds. A response's transcript, instructions or tool
+    /// arguments are not read.
+    #[test]
+    fn a_response_is_counted_in_tokens_and_never_in_words() {
+        let r = serde_json::json!({
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"transcript": "TRANSCRIPTMARKER card 4111"}]}],
+            "usage": {
+                "total_tokens": 1800, "input_tokens": 1500, "output_tokens": 300,
+                "input_token_details": {"audio_tokens": 1100, "text_tokens": 400, "cached_tokens": 900},
+                "output_token_details": {"audio_tokens": 250, "text_tokens": 50},
+            },
+        });
+        let (line, i, o) = usage_line(&r).expect("a response with usage");
+        assert_eq!(
+            line,
+            "in 1500 (audio 1100, text 400, cached 900), out 300 (audio 250, text 50)"
+        );
+        assert_eq!((i, o), (1500, 300));
+        assert!(
+            !line.contains("TRANSCRIPTMARKER") && !line.contains("4111"),
+            "{line}"
+        );
+        // Counts without a breakdown, and no usage at all.
+        let bare = serde_json::json!({"usage": {"input_tokens": 7, "output_tokens": 2}});
+        assert_eq!(usage_line(&bare).unwrap().0, "in 7, out 2");
+        assert!(usage_line(&serde_json::json!({"status": "cancelled"})).is_none());
+        assert!(usage_line(&serde_json::json!({"usage": null})).is_none());
+    }
+
+    /// **The brief is sized, never read out** (#2216 PR 1): characters and
+    /// counts for the instructions, opening, prior lines and tools.
+    #[test]
+    fn the_brief_is_sized_and_never_read_out() {
+        let seed = vec![
+            vilago_core::Prior::Person("TRANSCRIPTMARKER hello".into()),
+            vilago_core::Prior::Agent("hi".into()),
+            vilago_core::Prior::Note("a note".into()),
+        ];
+        let tools = vec![vilago_core::ToolDef {
+            name: "recall".into(),
+            description: "Look something up".into(),
+            schema: serde_json::json!({"type": "object"}),
+        }];
+        let line = sent_line("be Wren", Some("open"), &seed, &tools, "{}");
+        assert_eq!(
+            line,
+            "instructions 7 chars + opening 4 chars; 3 prior item(s), 30 chars; 1 tool(s), \
+             34 bytes; session body 2 bytes"
+        );
+        assert!(
+            !line.contains("TRANSCRIPTMARKER") && !line.contains("Wren"),
+            "{line}"
+        );
+        assert_eq!(
+            sent_line("", None, &[], &[], ""),
+            "instructions 0 chars + opening 0 chars; 0 prior item(s), 0 chars; 0 tool(s), \
+             0 bytes; session body 0 bytes"
+        );
+    }
+}
+
+/// **A phone leg takes audio only from the caller** (#2216 PR 1). Three
+/// peers in this process on the loopback: a caller sending an audio and a
+/// video track, the phone leg under test, and a stand-in for the vendor
+/// counting what arrives on the track the phone leg feeds.
+#[cfg(test)]
+mod a_phone_leg_takes_audio_only {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use webrtc::api::media_engine::MIME_TYPE_VP8;
+    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as S;
+
+    const DEADLINE: Duration = Duration::from_secs(15);
+
+    fn states(pc: &RTCPeerConnection) -> tokio::sync::watch::Receiver<S> {
+        let (tx, rx) = tokio::sync::watch::channel(S::New);
+        pc.on_peer_connection_state_change(Box::new(move |s| {
+            let _ = tx.send(s);
+            Box::pin(async {})
+        }));
+        rx
+    }
+
+    async fn connected(mut rx: tokio::sync::watch::Receiver<S>, who: &str) {
+        tokio::time::timeout(DEADLINE, rx.wait_for(|s| *s == S::Connected))
+            .await
+            .unwrap_or_else(|_| panic!("{who} never connected"))
+            .unwrap();
+    }
+
+    /// `offerer`'s offer to `answerer`, and the answer back, non-trickle.
+    async fn negotiate(offerer: &RTCPeerConnection, answerer: &RTCPeerConnection) {
+        let o = offerer.create_offer(None).await.unwrap();
+        let mut g = offerer.gathering_complete_promise().await;
+        offerer.set_local_description(o).await.unwrap();
+        let _ = g.recv().await;
+        let offer = offerer.local_description().await.unwrap();
+        answerer.set_remote_description(offer).await.unwrap();
+        let a = answerer.create_answer(None).await.unwrap();
+        let mut g = answerer.gathering_complete_promise().await;
+        answerer.set_local_description(a).await.unwrap();
+        let _ = g.recv().await;
+        let answer = answerer.local_description().await.unwrap();
+        offerer.set_remote_description(answer).await.unwrap();
+    }
+
+    /// **A caller's video is not written onto the vendor's audio**: the
+    /// caller sends 40 Opus-shaped audio samples and 40 video frames, each
+    /// larger than a packet, and the vendor's audio track carries no more
+    /// packets than the 40 audio samples. Before the guard the video was
+    /// forwarded as Opus samples too, and the count doubled. (And audio
+    /// does arrive, so a count of none could not pass for a broken rig.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_callers_video_never_reaches_the_vendors_audio() {
+        let tracks = Tracks::new();
+        let phone = phone_leg(vec![], &tracks).await.unwrap();
+
+        // The caller: audio and video, and Delta Chat's channels.
+        let caller = peer_connection(vec![]).await.unwrap();
+        let audio = Arc::new(TrackLocalStaticSample::new(
+            opus(),
+            "audio".into(),
+            "caller".into(),
+        ));
+        let video = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_VP8.to_owned(),
+                clock_rate: 90000,
+                channels: 0,
+                sdp_fmtp_line: String::new(),
+                rtcp_feedback: vec![],
+            },
+            "video".into(),
+            "caller".into(),
+        ));
+        for t in [&audio, &video] {
+            let s = caller
+                .add_track(Arc::clone(t) as Arc<dyn TrackLocal + Send + Sync>)
+                .await
+                .unwrap();
+            drain_rtcp(s, "caller-rtcp");
+        }
+        let _channels = delta_chat_channels(&caller, None, None).await.unwrap();
+        let caller_up = states(&caller);
+        let phone_up = states(phone.pc());
+        negotiate(&caller, phone.pc()).await;
+
+        // The stand-in vendor: it takes the track the phone leg feeds.
+        let vendor = peer_connection(vec![]).await.unwrap();
+        let listener = peer_connection(vec![]).await.unwrap();
+        let s = vendor
+            .add_track(Arc::clone(&tracks.to_vendor) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+        drain_rtcp(s, "vendor-rtcp");
+        let _events = vendor
+            .create_data_channel("oai-events", None)
+            .await
+            .unwrap();
+        let got = Arc::new(AtomicU64::new(0));
+        let got2 = Arc::clone(&got);
+        listener.on_track(Box::new(move |track, _, _| {
+            let got = Arc::clone(&got2);
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    while track.read_rtp().await.is_ok() {
+                        got.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            })
+        }));
+        let vendor_up = states(&vendor);
+        negotiate(&vendor, &listener).await;
+
+        connected(caller_up, "the caller").await;
+        connected(phone_up, "the phone leg").await;
+        connected(vendor_up, "the vendor").await;
+
+        const SAMPLES: u64 = 40;
+        for _ in 0..SAMPLES {
+            audio
+                .write_sample(&webrtc::media::Sample {
+                    data: vec![0xAB; 80].into(),
+                    duration: Duration::from_millis(20),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            video
+                .write_sample(&webrtc::media::Sample {
+                    data: vec![0xCD; 3000].into(),
+                    duration: Duration::from_millis(33),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let n = got.load(Ordering::Relaxed);
+        assert!(
+            n >= SAMPLES / 4,
+            "the caller's audio didn't reach the vendor ({n} of {SAMPLES} packets), so a count \
+             of none proves nothing"
+        );
+        assert!(
+            n <= SAMPLES,
+            "{n} packets reached the vendor's audio for {SAMPLES} audio samples: the caller's \
+             video was forwarded as Opus"
+        );
+        let _legs = Legs {
+            _glow: None,
+            _phone: phone,
+            vendor: Box::new(Closing::new(&vendor)),
+        };
+    }
+
+    /// Only audio goes to the vendor's Opus writer.
+    #[test]
+    fn only_audio_is_forwarded() {
+        assert!(goes_to_opus(RTPCodecType::Audio));
+        assert!(!goes_to_opus(RTPCodecType::Video));
+        assert!(!goes_to_opus(RTPCodecType::Unspecified));
+    }
 }
 
 #[cfg(test)]
@@ -2881,16 +3745,16 @@ mod a_phone_gone {
         let (said, mut ended) = line();
         let _beat = watch_every(
             &phone,
-            &vendor,
-            &events,
+            &openai::Events::new(&vendor, &events),
             &hearing,
             &said,
             Duration::from_millis(50),
             AFTER,
         );
         let _legs = Legs {
+            _glow: None,
             _phone: Closing::new(&phone),
-            _vendor: Closing::new(&vendor),
+            vendor: Box::new(Closing::new(&vendor)),
         };
         hearing.saw(S::Connected);
         hearing.saw(S::Failed);
@@ -2906,5 +3770,228 @@ mod a_phone_gone {
     #[test]
     fn a_lost_phone_is_given_about_twenty_seconds() {
         assert_eq!(PHONE_GONE_AFTER, Duration::from_secs(20));
+    }
+}
+
+#[cfg(test)]
+mod what_the_harness_hears {
+    //! **Above the seam** (#2216 PR 2): what the harness does with what any
+    //! backend hears, as the realtime handler did it inline.
+    use super::*;
+    use vilago_core::Utterance;
+
+    fn on_the_call() -> (OnTheCall, tokio::sync::mpsc::UnboundedReceiver<Utterance>) {
+        let (said, line) = tokio::sync::mpsc::unbounded_channel();
+        let h = OnTheCall::new(
+            Arc::new(vilago_core::NoTools),
+            Playout::new(),
+            Arc::new(said),
+            None,
+        );
+        (h, line)
+    }
+
+    #[tokio::test]
+    async fn usage_does_not_keep_a_disconnected_voice_service_alive() {
+        let (listener, mut line) = on_the_call();
+        let listener = Arc::new(listener);
+        let _held = Metered {
+            leg: Box::new(Closing(None, false)),
+            listener: Arc::downgrade(&listener),
+        };
+        listener
+            .heard(Heard::Usage(crate::backend::Usage {
+                tokens_in: 3,
+                tokens_out: 2,
+                ..Default::default()
+            }))
+            .await;
+        drop(listener);
+        assert!(
+            matches!(line.try_recv(), Ok(Utterance::Usage(u)) if u.input_tokens==3 && u.unconfirmed)
+        );
+        assert!(line.is_closed());
+    }
+
+    fn fragment(who: Who, text: &str, start_ms: u64, end_ms: u64) -> Heard {
+        Heard::Fragment {
+            who,
+            text: text.into(),
+            start_ms,
+            end_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn live_final_fragments_precede_the_close_code_in_arrival_order() {
+        let (h, mut line) = on_the_call();
+        h.heard(fragment(Who::Caller, "no", 5000, 5100)).await;
+        h.heard(fragment(Who::Agent, "yes", 10, 20)).await;
+        h.heard(fragment(Who::Caller, " no", 6299, 6500)).await;
+        h.heard(fragment(Who::Caller, "later", 7700, 7900)).await;
+        assert_eq!(line.try_recv().unwrap(), Utterance::Caller("no no".into()));
+        h.heard(Heard::Closed {
+            reason: "expired".into(),
+        })
+        .await;
+        assert_eq!(line.try_recv().unwrap(), Utterance::Agent("yes".into()));
+        assert_eq!(line.try_recv().unwrap(), Utterance::Caller("later".into()));
+        assert!(matches!(line.try_recv(), Ok(Utterance::Ended(s)) if s.contains("expired")));
+    }
+
+    #[tokio::test]
+    async fn live_goodbye_waits_for_silence_without_a_done_event() {
+        let (h, mut line) = on_the_call();
+        h.heard(fragment(Who::Agent, "Bye", 10, 210)).await;
+        h.heard(fragment(Who::Agent, " for now.", 240, 600)).await;
+        assert!(line.try_recv().is_err());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(
+                line.recv().await.unwrap(),
+                Utterance::Agent("Bye for now.".into())
+            );
+            assert_eq!(
+                line.recv().await.unwrap(),
+                Utterance::Ended("the agent said goodbye".into())
+            );
+        })
+        .await
+        .expect("idle flush and playout");
+    }
+
+    #[tokio::test]
+    async fn live_usage_snapshots_are_not_token_responses() {
+        let (h, _line) = on_the_call();
+        for seconds in [2.5, 5.0] {
+            h.heard(Heard::Usage(crate::backend::Usage {
+                voice_seconds: Some(seconds),
+                ..Default::default()
+            }))
+            .await;
+        }
+        let spent = h.spent.lock().unwrap();
+        assert_eq!(spent.responses, 0);
+        assert_eq!(spent.voice_seconds, Some(5.0));
+        assert!(spent.unconfirmed);
+    }
+
+    fn line_of(who: Who, text: &str) -> Heard {
+        Heard::Utterance {
+            who,
+            text: text.into(),
+            item: None,
+        }
+    }
+
+    /// **Lines go to the record as they come**, the caller's and the
+    /// agent's; a reply done after one that isn't a goodbye ends nothing.
+    #[tokio::test]
+    async fn lines_go_to_the_record_as_they_come() {
+        let (h, mut line) = on_the_call();
+        assert!(h.heard(line_of(Who::Caller, "what's on")).await.is_empty());
+        assert!(h.heard(line_of(Who::Agent, "Two rows.")).await.is_empty());
+        assert!(matches!(line.try_recv(), Ok(Utterance::Caller(t)) if t == "what's on"));
+        assert!(matches!(line.try_recv(), Ok(Utterance::Agent(t)) if t == "Two rows."));
+        assert!(h.heard(Heard::ReplyDone).await.is_empty());
+        assert!(line.try_recv().is_err(), "nothing ended");
+    }
+
+    /// **A goodbye ends the call once its reply is done**, not at its
+    /// transcript, and once.
+    #[tokio::test]
+    async fn a_goodbye_ends_the_call_when_its_reply_is_done() {
+        let (h, mut line) = on_the_call();
+        h.heard(line_of(Who::Agent, "Bye for now.")).await;
+        assert!(matches!(line.try_recv(), Ok(Utterance::Agent(_))));
+        assert!(line.try_recv().is_err(), "not at the transcript");
+        h.heard(Heard::ReplyDone).await;
+        assert!(
+            matches!(line.try_recv(), Ok(Utterance::Ended(w)) if w == "the agent said goodbye")
+        );
+        h.heard(Heard::ReplyDone).await;
+        assert!(line.try_recv().is_err(), "once");
+    }
+
+    /// **A tool runs and its result goes back to the backend** to say; a
+    /// jot's asks for no reply of its own (#1882 §1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tools_result_goes_back_and_a_jot_asks_for_no_reply() {
+        let (h, _line) = on_the_call();
+        for (name, resume) in [(vilago_core::JOT_TOOL, false), ("room_tasks", true)] {
+            let said = h
+                .heard(Heard::ToolCall {
+                    id: "c1".into(),
+                    name: name.into(),
+                    args: "{}".into(),
+                })
+                .await;
+            match said.as_slice() {
+                [Say::ToolResult {
+                    id, resume: asks, ..
+                }] => {
+                    assert_eq!(id, "c1");
+                    assert_eq!(*asks, resume, "{name}");
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    /// **A backend that closes the session ends the call**, with its reason.
+    #[tokio::test]
+    async fn a_backend_closing_the_session_ends_the_call() {
+        let (h, mut line) = on_the_call();
+        h.heard(Heard::Closed {
+            reason: "expired".into(),
+        })
+        .await;
+        assert!(matches!(line.try_recv(), Ok(Utterance::Ended(w)) if w.contains("expired")));
+    }
+
+    /// **What a call spent adds up** over its replies (#2216 PR 1).
+    #[tokio::test]
+    async fn a_calls_spending_adds_up() {
+        let (h, _line) = on_the_call();
+        for (i, o) in [(100, 20), (50, 5)] {
+            h.heard(Heard::Usage(crate::backend::Usage {
+                tokens_in: i,
+                tokens_out: o,
+                ..Default::default()
+            }))
+            .await;
+        }
+        let spent = h.spent.lock().unwrap();
+        assert_eq!(
+            (spent.input_tokens, spent.output_tokens, spent.responses),
+            (150, 25, 2)
+        );
+    }
+
+    /// **The opening is built above the seam**: the same lines, a note
+    /// framed as one, and the marker last, whichever backend says it.
+    #[test]
+    fn the_opening_is_built_above_the_seam() {
+        use vilago_core::Prior;
+        let o = opening(
+            &[
+                Prior::Person("hi".into()),
+                Prior::Agent("hello".into()),
+                Prior::Note("buy milk".into()),
+            ],
+            true,
+        );
+        assert_eq!(o.prior[0], Turn::Person("hi".into()));
+        assert_eq!(o.prior[1], Turn::Agent("hello".into()));
+        assert!(
+            matches!(&o.prior[2], Turn::Note(t) if t.contains("Nobody is saying this to you now") && t.ends_with("buy milk")),
+            "{:?}",
+            o.prior[2]
+        );
+        assert!(
+            o.marker.contains("a new call that you placed"),
+            "{}",
+            o.marker
+        );
+        assert!(opening(&[], false).marker.contains("you are picking it up"));
     }
 }

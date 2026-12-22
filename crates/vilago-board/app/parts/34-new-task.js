@@ -82,21 +82,36 @@ function openPicker(kind) {
   d.pick = kind === "in" ? "for" : kind;
   PICKED = JSON.parse(JSON.stringify(Object.fromEntries(PICK_FIELDS.map((k) => [k, d[k]]))));
   PICKED.said = "";
-  // Day opens on the picked day's month, or this one: never one only
-  // browsed to before.
+  // Open on the picked day, ignoring any month only browsed to before.
+  // With no day, Set alone counts as tapping Today (#2335).
   PICKED.month = "";
-  // **Time opens on a time**: the draft's, else the next whole hour, which
-  // Set keeps as it is shown.
+  if (d.pick === "day" && !PICKED.day) {
+    Object.assign(PICKED, { day: whenToday(), dayPicked: true, wordDay: false });
+  }
+  // Time opens an hour ahead (#2337). Round the instant to a wheel step
+  // before reading the local clock, even across a daylight-saving change.
   if (d.pick === "time" && !(PICKED.timed && PICKED.at)) {
-    const h = (Number(hmIn(personZone(), Date.now()).slice(0, 2)) + 1) % 24;
-    PICKED.at = String(h).padStart(2, "0") + ":00";
-    PICKED.timed = true;
+    const now = Date.now();
+    const zone = personZone();
+    const step = 5 * 60 * 1000;
+    const next = Math.round((now + 60 * 60 * 1000) / step) * step;
+    const today = ymdIn(zone, now);
+    const nextDay = ymdIn(zone, next);
+    const { day, wordDay, dayPicked } = PICKED;
+    if (nextDay > today && (!day || day === today)) {
+      PICKED.overnight = {
+        now: hmIn(zone, now),
+        tonight: { day, wordDay, dayPicked },
+        tomorrow: { day: nextDay, wordDay: false, dayPicked: true },
+      };
+    }
+    setWheelTime(PICKED, hmIn(zone, next));
   }
   // **Repeats is the When sheet's own editor** (2e, as built), run on the
   // copy: `RepeatEditor` and its wiring read and write `WHEN`.
   if (d.pick === "repeats") WHEN = PICKED;
   // Who you can give it to moves: asked each time For opens.
-  if (d.pick === "for") askGiving(d === EDIT ? EDIT.id : null);
+  if (d.pick === "for" || d.pick === "move") askGiving(d === EDIT ? EDIT.id : null);
   FOCUS = { sel: "[data-pick-sheet]" };
   render();
 }
@@ -121,6 +136,11 @@ function dropPicker() {
 function openEdit(id, kind) {
   const r = rowById(id);
   if (!r) return;
+  if (kind === "move") {
+    EDIT = { id, assignment: r.assignment || 0, agents: true };
+    GIVING_FOR = null;
+    return openPicker(kind);
+  }
   const repeat = r.repeat ? JSON.parse(JSON.stringify(r.repeat)) : null;
   const giver = !!r.given;
   EDIT = {
@@ -379,7 +399,33 @@ function addNewTask() {
 // with Set; Day and Time can also be cleared. New task's are in the
 // keyboard's place (`Panel`, #1333). Drawn with its page (#1869 PR 7d).
 function PagePicker({ kind }) {
+  if (kind === "move") return html`<${MovePicker}/>`;
   return html`<${Pop} kind=${kind} name=${PICK_NAMES[kind]}><${PickBody} kind=${kind}/><${PFoot} none=${noneOf(kind)}/><//>`;
+}
+// Move asks For's question for this assignment. Opening a second time
+// after a move cannot reuse the old answer, even with the same holder.
+function moveChoices() {
+  const g = GIVING_FOR;
+  return g && g.id === EDIT.id && g.assignment === EDIT.assignment && Array.isArray(g.agents) ? g.agents : null;
+}
+function sameAssignment(r) {
+  return r && (r.assignment || 0) === EDIT.assignment && canOpenMove(r);
+}
+function canMove(r) {
+  return sameAssignment(r) && (moveChoices() || []).includes(PICKED.forId);
+}
+function MovePicker() {
+  const r = rowById(EDIT.id), name = PICKED.forName, choices = moveChoices();
+  const ok = canMove(r);
+  if (!sameAssignment(r)) {
+    return html`<${Pop} kind="move" name="This task has changed"><button class="nbtn" data-move-cancel="1">Close</button><//>`;
+  }
+  return html`<${Pop} kind="move" name="Move to…">${choices && choices.length ? html`<${ForList}/>` : html`<div class="hint">${
+    choices ? "No other agent can take this task." : "Finding your agents…"}</div>`}${ok ? html`<p class="hint">${
+    (r.state === "claimed" ? (r.toName || r.to) + " will stop. " : "") + name + " will get the same task with its notes and files."}</p>${
+    GIVING_FOR.noNote ? null : html`<label><span class="lbl">Shared note (optional)</span><textarea class="why" data-move-note="1" rows="2" maxlength=${NOTE_MAX}
+    value=${PICKED.note || ""}></textarea></label>`}` : null}<div class="pfoot"><button class="nbtn" data-move-cancel="1">Cancel</button>
+    <button class="nbtn solid" data-set="1" disabled=${!ok}>${ok ? "Move to " + name : "Move"}</button></div><//>`;
 }
 // A pop-up from the bottom, named: a page's picker, or a field's (#1982).
 function Pop({ kind, name, children }) {
@@ -436,8 +482,15 @@ function pickWheel(key, v, s = PICKED) {
   if (key === "h") h = (Number(v) % 12) + (h24 >= 12 ? 12 : 0);
   if (key === "m") m = Number(v);
   if (key === "p") h = (h24 % 12) + (v === "PM" ? 12 : 0);
-  s.at = String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
+  setWheelTime(s, String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0"));
+}
+// A suggestion after midnight can still be dialled back to tonight (#1070).
+// Only a task whose suggested time crossed midnight has these two choices.
+function setWheelTime(s, at) {
+  s.at = at;
   s.timed = true;
+  const o = s.overnight;
+  if (o) Object.assign(s, at > o.now ? o.tonight : o.tomorrow);
 }
 // The time as the three columns hold it: hour 1-12, minute by five, PM.
 function wheelParts(s = PICKED) {
@@ -577,13 +630,15 @@ function ForList() {
   const row = (key, label, on) => html`<${FRow} attr="data-for-pick" value=${key} label=${label} on=${on}/>`;
   // **On a page** (#1072): this row's own list, and agents only for its holder.
   const page = pickTarget() === EDIT;
-  const agents = page && !EDIT.agents ? [] : agentsOf().filter((a) => a && typeof a.agent === "string");
+  const moving = page && EDIT.pick === "move";
+  const own = agentsOf().filter((a) => a && typeof a.agent === "string");
+  const agents = moving ? moveChoices().map((agent) => own.find((a) => a.agent === agent) || { agent }) : page && !EDIT.agents ? [] : own;
   const people = page ? (!EDIT.people ? [] : GIVING_FOR && GIVING_FOR.id === EDIT.id ? GIVING_FOR.people : null) : GIVING;
   // In is New task's: a row stays in its chat.
   const who = !page && PICKED.forKind === "person" ? givingPerson(PICKED.forId) : null;
   const chip = (conv, name) => html`<button class="chip" aria-pressed=${String(PICKED.inConv === conv)} data-in-pick=${conv}>${String(name)}</button>`;
   // No People heading over nobody: a gift from a one-to-one goes to no one else.
-  return html`<div class="flist" role="group" aria-label="For">${row("me", "Me", PICKED.forKind === "me")}${agents.length
+  return html`<div class="flist" role="group" aria-label="For">${moving ? null : row("me", "Me", PICKED.forKind === "me")}${agents.length
     ? html`<div class="lbl">Your agents</div>${agents.map((a) => row("agent:" + a.agent, a.name || a.agent, PICKED.forKind === "agent" && PICKED.forId === a.agent))}` : null}${
     people === null || people.length ? html`<div class="lbl">People</div>${people === null ? html`<div class="hint">Finding who you can give it to…</div>`
     : people.map((p) => row("person:" + p.id, p.name, PICKED.forKind === "person" && PICKED.forId === p.id))}` : null}</div>${who
@@ -616,6 +671,11 @@ function setPicker() {
   // A picker closed under the tap -- by a frozen card's screen -- sets nothing.
   if (!d || !d.pick || !PICKED) return;
   const kind = d.pick;
+  if (kind === "move") {
+    if (canMove(rowById(d.id))) sendAct({ type: "act", id: d.id, action: kind, assignment: d.assignment, to: PICKED.forId,
+      self: SELF, note: GIVING_FOR.noNote ? "" : (PICKED.note || "").trim() }, { name: PICKED.forName });
+    return dropPicker();
+  }
   if (d.pick === "repeats") {
     const rule = PICKED.repeat && PICKED.repeat.rule;
     if (rule && rule.type === "weekly" && !(rule.days || []).length) PICKED.said = "Pick at least one day.";
@@ -634,6 +694,7 @@ function setPicker() {
   }
   if (!PICKED.day && (PICKED.repeat || (PICKED.timed && PICKED.at))) PICKED.day = today;
   delete PICKED.said;
+  delete PICKED.overnight;
   backToValue(d);
   Object.assign(d, PICKED);
   d.pick = null;
@@ -796,6 +857,8 @@ function fadeChips(list) {
 }
 // **A picker's pop-up** (boards 2b-2h), on New task or a page.
 function wirePop(list) {
+  for (const b of list.querySelectorAll("[data-move-cancel]")) b.onclick = dropPicker;
+  for (const n of list.querySelectorAll("[data-move-note]")) n.oninput = () => { PICKED.note = n.value; };
   for (const b of list.querySelectorAll("[data-set]")) b.onclick = () => setPicker();
   for (const b of list.querySelectorAll("[data-none]")) b.onclick = () => pickNone();
   wireDayTime(list, PICKED, render);

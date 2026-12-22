@@ -38,7 +38,7 @@ const KEPT: &[(&str, &str, &str)] = &[
     ("vilago-core/src/db/mod.rs", "RECENT", "the databases most recently used: a cap for the whole process (#1679)"),
     ("vilago-core/src/mise.rs", "HELD_BACK", "keyed by the mise binary, not a home: every lookup through it sees a hold (#1677)"),
     ("vilago-core/src/ponto/published.rs", "ACTIVE", "the service list in use: process-wide, as the catalog every reader reads without a home is (#1831)"),
-    ("vilago-core/src/provision.rs", "generated::N", "a counter"),
+    ("vilago-core/src/provision.rs", "unique::N", "one counter for generated turns and calls in this process"),
     // ---- vilago-home
     ("vilago-home/src/dc.rs", "GATE", "the send gate, registered once at boot"),
     // ---- vilago-integrations
@@ -70,6 +70,7 @@ const KEPT: &[(&str, &str, &str)] = &[
     ("vilago/src/cleanup.rs", "RECORD_UNREADABLE_SAID", "a nudge, said once (#1676)"),
     ("vilago/src/codex.rs", "AGENTS_MD_HELD", "a per-file lock, by CODEX_HOME (#1674)"),
     ("vilago/src/codex.rs", "AGENTS_MD_FREED", "the per-file lock's Condvar (#1674)"),
+    ("vilago/src/codex.rs", "forks::ASKED", "whether each codex binary has `exec fork`, asked and said once a process, by its path; no home in reach (#2256 PR 3)"),
     ("vilago/src/codex.rs", "compact_at_for::SAID", "the models a launch has said it has no window for: said once a process, by model; no home in reach (#2187)"),
     ("vilago/src/codexlogin.rs", "finish::N", "a counter (#1676)"),
     ("vilago/src/credentials.rs", "codex_refresh_warning::WARNED", "the host's own login, said once a process; no home in reach (#1676)"),
@@ -120,9 +121,11 @@ const KEPT: &[(&str, &str, &str)] = &[
     ("vilago/src/toolupdate.rs", "STARTED", "when this process started (#1676)"),
     ("vilago/src/turn.rs", "TURN_DEADLINE", "the turn's task-local (#1674)"),
     ("vilago/src/turn.rs", "TURN_NEAR", "the turn's task-local (#1821)"),
+    ("vilago/src/work.rs", "WORK_ASSIGNMENT", "the assignment this turn's tools may write (#2253)"),
     ("vilago/src/turn.rs", "TURN_STOP", "the turn's task-local (#1674)"),
     ("vilago/src/turn.rs", "BUDGET_SPENT", "the turn's task-local (#1674)"),
     ("vilago/src/turn.rs", "RUNNING", "the turn's task-local (#1674)"),
+    ("vilago/src/turn.rs", "RATE_SEEN", "the turn's task-local (#2256)"),
     ("vilago/src/turn_routed.rs", "compacting::NOW", "a per-file lock, by conversation file (#1674)"),
     ("vilago/src/turn_routed.rs", "said_already::SAID", "which log lines were printed once already, so a line comes once per agent and provider; it holds no install's state (#2188)"),
     ("vilago/src/typed_codes.rs", "notify::NEXT", "a counter"),
@@ -131,13 +134,11 @@ const KEPT: &[(&str, &str, &str)] = &[
     ("vilago/src/work.rs", "WAKE_LANE", "a shim: each lock goes to its key's install (#1675)"),
     ("vilago/src/work.rs", "BOARD_LANE", "a shim: each lock goes to its key's install (#1675)"),
     ("vilago/src/work.rs", "IN_FLIGHT", "a shim: each hold goes to its key's install (#1675)"),
-    ("vilago/src/work.rs", "WORK_LANES", "a shim: each lock goes to its key's install (#1675)"),
-    ("vilago/src/work.rs", "SAME_WORK", "a shim: each lock goes to its key's install (#1675; #1802)"),
     ("vilago/src/work_guards.rs", "UNFINISHED_CLAIMS", "keyed by conversation and Message-ID, read across homes (#1675)"),
     // ---- Kept by step 3 (#1681).
     (
         "vilago/src/cards.rs",
-        "post::ONE_AT_A_TIME",
+        "ONE_AT_A_TIME",
         "every post in the process in turn, so signed counters keep dc-core's order (#1681)",
     ),
     (

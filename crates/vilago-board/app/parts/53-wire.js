@@ -1,27 +1,75 @@
-// **Ask for the Agents tab's facts** (#802) once the log is replayed, on a
-// seat card, when none came: dc-core drops an update that arrives before its
-// app, and the harness posts the first facts right after sending the card, so
-// a device can have none. Asked once.
-function askFacts() {
-  if (!REPLAYED || !STANDING || AGENTS || ASKED.has("facts")) return;
-  ASKED.add("facts");
-  send({ v: 1, kind: "agentconfig.ask_facts" });
+// **The settings for Agents and Setup** (#802, #2249). An update sent
+// before the app can be lost. Ask once after replay, then after 10 and 20
+// seconds without an answer. A board refresh never starts a second chain.
+let FACTS_ASKS = 0;
+let ASK_FAILURES = 0;
+let ASK_FAILED = false;
+let FACTS_LATE = false;
+function askFacts(reason = "open") {
+  if (!REPLAYED || !ownChat() || VISITOR_ADDRS.includes(SELF) || OUTDATED || ACS.facts) return;
+  if (reason === "open" && FACTS_ASKS) return;
+  const attempt = ++FACTS_ASKS;
+  if (reason === "tap") {
+    FACTS_LATE = false;
+    scheduleRender();
+  }
+  // A tap takes the place of any pending retry. Past the third send,
+  // only a tap starts another wait, and its timer just restores the button.
+  if (attempt < 3 || reason === "tap") {
+    setTimeout(() => {
+      if (attempt !== FACTS_ASKS || ACS.facts || OUTDATED) return;
+      FACTS_LATE = true;
+      scheduleRender();
+      if (attempt < 3) askFacts("retry");
+    }, attempt === 2 ? 20000 : 10000);
+  }
+  try {
+    send({ v: 1, kind: "agentconfig.ask_facts" });
+    ASK_FAILED = false;
+  } catch (e) {
+    // Keep the timer and let the other opening requests go out.
+    ASK_FAILURES++;
+    ASK_FAILED = true;
+    console.warn("Could not ask for settings.");
+  }
+  if (reason === "retry") askOpened("report");
 }
 
 // **Ask for this card's lists once it has opened** (#1022 PR 3, Yuki
 // 2026-10-13): a move pushes facts only to the chats of the agents it
 // concerns, so a person's other seat cards catch up here. The harness answers
-// only if the lists changed; a card holding no facts says so and is always
-// answered. Once per open; a group's card is pushed every move.
-function askOpened() {
-  if (!REPLAYED || OUTDATED || ASKED.has("opened")) return;
+// on a change or revision mismatch. A gap asks for a full like an
+// empty board. Retry once if still empty at 15 s. A later count after an
+// early open or a settings retry is for the log only (#2277).
+let OPEN_FAILED = 0;
+let OPENED_EMPTY = false;
+function askOpened(mode = "opened") {
+  if (!REPLAYED || OUTDATED || ASKED.has(mode)) return;
   if (BOARD_SEEN && !STANDING) return;
-  ASKED.add("opened");
-  const p = BOARD_SEEN ? { type: "opened" } : { type: "opened", none: true };
-  // How this device checks the harness's signatures (#1065), said in the
-  // harness's log: WebCrypto, or the slower tweetnacl built in here.
-  if (CHECKS_WITH) p.checks = CHECKS_WITH;
-  send(p);
+  ASKED.add(mode);
+  if (mode === "opened") OPENED_EMPTY = !BOARD_SEEN;
+  const p = { type: "opened" };
+  if (!BOARD_SEEN || boardGap()) p.none = true;
+  if (mode !== "report" && boardGap()) {
+    REPAIRS++;
+    LAST_REPAIR = Date.now();
+  }
+  if (mode === "report") p.report = true;
+  if (CHECKS_WITH) {
+    p.boardRev = NEWEST.facts || 0;
+    p.configRev = NEWEST["agentconfig.facts"] || 0;
+    p.checks = CHECKS_WITH;
+    p.board = { ...BOARD_COUNTS };
+    p.agentconfig = { ...CONFIG_COUNTS };
+    p.asks = { sent: FACTS_ASKS - ASK_FAILURES, failed: ASK_FAILURES };
+    p.openFailed = OPEN_FAILED;
+    p.largeNacl = LARGE_NACL;
+  }
+  try {
+    send(p);
+  } catch (e) {
+    if (!p.report) OPEN_FAILED++;
+  }
 }
 
 // **An Agent Config update, on a seat card** (#802): the facts, a Job, or
@@ -49,6 +97,18 @@ function onAgentConfig(p, serial) {
     if (p.kind === "agentconfig.creating" && typeof p.stage === "string") said.stages.add(p.stage);
     if (p.kind === "agentconfig.created") said.result = { ok: p.ok === true, agent: String(p.agent || ""), name: String(p.name || ""), reason: p.reason };
     CREATING.set(p.request, said);
+  } else if (p.kind === "agentconfig.removal") {
+    // What removing would end, as the page asked.
+    REMOVAL_COUNTS.set(p.agent, { groups: p.groups | 0, tasks: p.tasks | 0, jobs: p.jobs | 0, last: p.last === true });
+  } else if (p.kind === "agentconfig.changed") {
+    // What a Pause, a Resume or a Remove came to: the facts that follow show
+    // it. Only a Remove, and a refusal, are said here.
+    if (p.what === "remove") {
+      const r = REMOVAL.get(p.agent) || {};
+      REMOVAL.set(p.agent, { ...r, sent: p.ok === true, said: p.ok === true ? null : String(p.reason || "It was not removed.") });
+    } else if (p.ok !== true && REPLAYED) {
+      PAUSE_SAID.set(p.agent, String(p.reason || "That was not done."));
+    }
   } else if (p.kind === "agentconfig.job") {
     JOBS.set(p.agent, { title: String(p.title ?? ""), details: String(p.details ?? ""), sha: p.sha ?? null });
   } else if (p.kind === "agentconfig.job_saved") {
@@ -71,6 +131,34 @@ function onAgentConfig(p, serial) {
   scheduleRender();
 }
 
+// **What `applyUpdate` drops unread, as things stand** (#2221): a page,
+// what's left for a tag, or a row's notes (and this card's own ask for
+// them), before the replay is done or on a group's card; a
+// refusal for nobody here, or replayed with nothing of its row's waiting;
+// whom to give to and an envoy's groups on a group's card, before any
+// facts; an envoy's notes on a seat card; Agent Config on a group's card.
+// The replay's queue lets these go without checking their signature, which
+// where tweetnacl checks is 64 ms each, and `applyUpdate` drops them by this
+// same test, so the two can't drift apart. The handlers keep their own.
+function dropsUnread(p) {
+  if (!p || typeof p !== "object") return true;
+  if (typeof p.kind === "string") return p.kind.startsWith("agentconfig.") && (p.v !== 1 || !SEAT);
+  if (p.type === "page" || p.type === "left") return !REPLAYED || !STANDING;
+  if (p.type === "rowNotes") return !REPLAYED || !STANDING || !p.row;
+  if (p.type === "refused") return !MINE.has(p.to) || (!REPLAYED && !refusalWaited(p));
+  if (p.type === "giving" || p.type === "envoyGroups") return !STANDING;
+  if (p.type === "envoyNotes" || p.type === "envoyNote") return !!STANDING || typeof p.agent !== "string";
+  return false;
+}
+// Whether a tap of this card's waits on what refusal `p` answers (#1532,
+// B16): an act on its row, an open of one of its results, or, for an add's,
+// an add.
+function refusalWaited(p) {
+  return p.row === "add"
+    ? PENDING.some((e) => e.p.type === "add")
+    : PENDING.some((e) => e.p.id === p.row) || [...OPENING].some((k) => k.startsWith(p.row + "/"));
+}
+
 // **One update, folded** (#1042): a live one, a replayed one, or one from
 // this card's own kept copy.
 function applyUpdate(u) {
@@ -84,7 +172,7 @@ function applyUpdate(u) {
   if (OUTDATED && !(u.payload && u.payload.type === "facts" && u.payload.replaced === true && !REPLACED_TOLD))
     return;
   const p = u.payload;
-  if (!p) return;
+  if (!p || dropsUnread(p)) return;
   if (typeof p.kind === "string" && p.kind.startsWith("agentconfig.")) {
     onAgentConfig(p, u.serial);
     return;
@@ -138,10 +226,7 @@ function applyUpdate(u) {
     // of that row's still pending -- an act, an open of one of its results,
     // or, for an add's, an add -- it is weeks old, and a card opened from its
     // copy, which keeps no refusals, shows none.
-    const waited = p.row === "add"
-      ? PENDING.some((e) => e.p.type === "add")
-      : PENDING.some((e) => e.p.id === p.row) || [...OPENING].some((k) => k.startsWith(p.row + "/"));
-    if (!REPLAYED && !waited) return;
+    if (!REPLAYED && !refusalWaited(p)) return;
     if (MINE.has(p.to)) {
       // **Put back first** (#1095): what was drawn of it goes, and the reason
       // stands on the row as the facts have it.
@@ -167,7 +252,8 @@ function applyUpdate(u) {
     if (!STANDING || !Array.isArray(p.people)) return;
     const people = p.people.filter((x) => x && typeof x.id === "string");
     // **One row's answer** (#1072): whom that row can go to.
-    if (typeof p.for === "string") GIVING_FOR = { id: p.for, people };
+    if (typeof p.for === "string") GIVING_FOR = { id: p.for, people, agents: Array.isArray(p.agents) ? p.agents.filter((a) => typeof a === "string") : null,
+      assignment: p.assignment, noNote: p.noNote };
     else GIVING = people;
     scheduleRender();
     return;
@@ -208,9 +294,29 @@ function applyUpdate(u) {
     onLeftPage(p);
     return;
   }
+  // **An ended row's notes, for the page that asked** (#2221 part F3): the
+  // ask comes back too, and is no answer. A replayed one is dropped, as a
+  // page is, and the open page asks again.
+  if (p.type === "rowNotes") {
+    if (!REPLAYED || !STANDING || typeof p.id !== "string" || typeof p.lean !== "string") return;
+    if (!p.row || typeof p.row !== "object" || Array.isArray(p.row)) return;
+    ROW_NOTES.set(p.id, { lean: p.lean, row: p.row });
+    restack();
+    scheduleRender();
+    return;
+  }
   if (p.type === "page") {
     if (!REPLAYED || !STANDING) return;
     const key = String(p.list);
+    // One transient page for this link only. A late answer must never
+    // navigate, or add a row to the ordinary lists.
+    if (key === "linked") {
+      if (!LINK_WAIT || !["row-" + p.id, "approve-" + p.id].includes(LINK_HASH) || rowById(p.id)) return;
+      if (p.rows && p.rows[0] && p.rows[0].id === p.id) PAGES.set(key, [p.rows[0]]);
+      else LINK_WAIT = -1;
+      scheduleRender();
+      return;
+    }
     const have = PAGES.get(key) || [];
     for (const r of p.rows || []) if (r && !have.some((x) => x.id === r.id)) have.push(r);
     PAGES.set(key, have);
@@ -256,13 +362,20 @@ function applyUpdate(u) {
     // push, successful or not, is the harness's fresh word: a warning that
     // still applies rides THIS push, and none empties the box. Drawn by
     // Preact (#1869 step 8).
-    showView(document.getElementById("warnbox"), p.warn ? html`<div class="warn">${String(p.warn)}</div>` : null);
+    boardWarning(p);
     const was = FACT_ROWS;
     FACT_ROWS = (p.rows || []).slice();
+    // Once the regular list carries the item, never fall back to an
+    // older answer, especially an approval that is no longer waiting.
+    if (LINK_WAIT && FACT_ROWS.some((r) => LINK_HASH === "row-" + r.id || LINK_HASH === "approve-" + r.id)) {
+      PAGES.delete("linked");
+      LINK_WAIT = 0;
+    }
     COUNTS = p.counts || {};
     // **The tags, counted by the harness** (#2080): the bar's, and + Tag's.
     TAG_FACTS = tagFactsOf(p);
     BOARD_SEEN = true;
+    STARTUP.drawn = true;
     PEOPLE = p.people || {};
     MINE = new Set(Object.keys(PEOPLE).filter((t) => (PEOPLE[t] || []).includes(SELF)));
     keepSlidOut(was);

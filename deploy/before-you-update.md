@@ -1,0 +1,1 @@
+- **This version updates the chat engine (chatmail core 2.72).** The first time it starts, it converts your existing contacts to a new form, and a vilago from before this release may not be able to open your data afterwards. So you can't go back by pulling the old image. If you might want to, copy your data first: it is in the `vilago-home` volume.

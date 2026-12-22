@@ -386,6 +386,9 @@ pub enum Sweep {
     /// **The rows a stopped turn raised** (#1296, step 6), named on its
     /// `Stopped` line.
     Stopped,
+    /// **A chat's rows that ran on branches** (#2256 PR 3, D4): whether
+    /// each has ended, and what it made, for the trunk's next turn.
+    Fold,
 }
 
 /// Everything, for a [`Sweep`].

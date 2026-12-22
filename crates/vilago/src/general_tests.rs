@@ -154,11 +154,13 @@ pub(crate) mod fixtures {
             ended_at: 0,
             handed_by: None,
             handed_at: 0,
+            handed_seq: 0,
             stopped: None,
             waiting: None,
             answered: None,
             mark: None,
             paused: None,
+            held: None,
             after: Vec::new(),
             parent: None,
             titled_by: None,
@@ -1231,6 +1233,11 @@ mod tests {
                 ("vilago", "apply_pending_edits", "save_state(", 1),
                 // The loop's tick: an envoy's name following its group (#971).
                 ("vilago", "names_follow", "save_state(", 1),
+                // The loop's tick: a pause or resume a person asked for
+                // (`paused::carry_out`), and the last step of a removal
+                // (`removing::run`), both on the loop's own copy (#2214).
+                ("vilago", "carry_out", "save_state(", 1),
+                ("vilago", "run", "save_state(", 1),
                 // The loop, making a visitor the founder asked for (#971 §2.3).
                 ("vilago", "make_visitor", "save_state(", 1),
                 // The loop: a visit ending, on the tick and at boot
@@ -1243,6 +1250,11 @@ mod tests {
                 ("vilago", "learn_the_agents_keys", "save_state(", 1),
                 ("vilago", "learn_the_peoples_keys", "save_state(", 1),
                 ("vilago", "fill_when_people_joined", "save_state(", 1),
+                // Boot, once: the agents still called by their number given
+                // a list name (the marker is saved with them), and each
+                // rename's notice cleared once it is sent (#2222).
+                ("vilago", "rename_the_default_names", "save_state(", 1),
+                ("vilago", "tell_of_the_renames", "save_state(", 1),
                 // `vilago setup`, holding `accounts`.
                 ("vilago", "provision_one", "save_state(", 1),
                 // `load_state`'s one write, of what it moved: the onboarding
@@ -1416,8 +1428,8 @@ mod tests {
                 // A quiet job woken by mail (#1933, step 4): the same again.
                 ("vilago", "wake_for", "recording_a_panic(", 1),
                 // A work turn.
-                // **A work lane's rows, taken in order** (#1649).
-                ("vilago", "take_the_lane", "recording_a_panic(", 1),
+                // **A row the dispatcher started** (#1649; #2256 PR 2).
+                ("vilago", "run_a_row", "recording_a_panic(", 1),
                 // A round's checks (#884 PR 2), each in the round's room.
                 ("vilago", "run_round", "recording_a_panic(", 1),
                 // A next step (#884 PR 2).
@@ -1530,6 +1542,8 @@ mod tests {
                 // A one-to-one's id: a row's origin against this chat, in
                 // `ToolCtx::requester_may_see` (#688).
                 ("vilago-tools", "requester_may_see", ".current_name(", 2),
+                // A move to an envoy must stay in this very room.
+                ("vilago-tools", "move_task", ".current_name(", 2),
                 // A one-to-one's id: a row's origin against this chat, to
                 // record an act in the row's own room, in
                 // `ToolCtx::note_on_timeline` (#1025).
@@ -1572,8 +1586,8 @@ mod tests {
                 ("vilago", "item_of", ".current_name(", 3),
                 // A child's origin against the card's chat, for a note
                 // from a person's own chat (#1140's review, I-2): a card
-                // tap's acts (#1699).
-                ("vilago", "apply_card_acts", ".current_name(", 2),
+                // tap and the move picker (#1699, #2253).
+                ("vilago", "note_in_group", ".current_name(", 2),
             ])
         );
     }
@@ -1811,6 +1825,7 @@ mod lines_by_key {
                     parent: None,
                     titled_by: None,
                     raised_from: None,
+                    from_their_words: false,
                     tags: Vec::new(),
                 },
             },

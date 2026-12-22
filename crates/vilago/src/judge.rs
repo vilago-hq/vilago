@@ -2568,6 +2568,7 @@ mod defaults {
             kind: "openai-compatible".into(),
             base_url: "https://openrouter.ai/api/v1".into(),
             model: "some/chat-model".into(),
+            backend: None,
             keyless: false,
             context: None,
         };

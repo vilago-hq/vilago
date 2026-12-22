@@ -504,7 +504,8 @@ fn message(keys: &[&Known], armored: &[u8], name: &str, file: Option<(&str, &[u8
         );
     }
     let Some(s) = (match &msg {
-        Message::Signed { reader, .. } => reader.signature(0).cloned(),
+        // 0.22 makes the read fallible: an unreadable signature is no signature.
+        Message::Signed { reader, .. } => reader.signature(0).ok().flatten().cloned(),
         _ => None,
     }) else {
         return format!("{name} is a signed message with no signature this reads.");
@@ -929,9 +930,12 @@ sPv9LNpPssKMNROjyQQA/iXvgbNMEuFl3AtNLIygSWhpAyTOsGs9PUebuoPx2SUG
             pgp::packet::Signature::from_config(config, [hash[0], hash[1]], made).unwrap(),
         );
         let yukis = sk.to_public_key();
+        // rPGP 0.22 refuses a signature of another kind itself ("unacceptable
+        // signature type"), where 0.21 took this one over report.md. The check
+        // here still says why, in words, which is what is asserted below.
         assert!(
-            standalone.verify(&yukis.primary_key, REPORT).is_ok(),
-            "rPGP takes it over report.md"
+            standalone.verify(&yukis.primary_key, REPORT).is_err(),
+            "rPGP refuses it over report.md"
         );
         let armored = standalone.to_armored_bytes(None.into()).unwrap();
         assert_eq!(
@@ -1097,38 +1101,14 @@ sPv9LNpPssKMNROjyQQA/iXvgbNMEuFl3AtNLIygSWhpAyTOsGs9PUebuoPx2SUG
         );
     }
 
-    /// **`person`'s Delta Chat key, as their device exports it**, read here
-    /// only to sign with, the export kept outside the home and removed.
+    /// **`person`'s Delta Chat key**, read here only to sign with: the one
+    /// the harness gave their account when it made it (dc-core 2.72 no longer
+    /// exports a self key).
     async fn device_key(
         i: &crate::hermetic::Install,
         person: &str,
     ) -> pgp::composed::SignedSecretKey {
-        let device = i.home.with_extension(format!("{person}-device"));
-        std::fs::create_dir_all(&device).unwrap();
-        deltachat::imex::imex(
-            i.person(person),
-            deltachat::imex::ImexMode::ExportSelfKeys,
-            &device,
-            None,
-        )
-        .await
-        .unwrap();
-        let export = std::fs::read_dir(&device)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| {
-                p.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("private-key-")
-            })
-            .expect("the export");
-        let (key, _) = pgp::composed::SignedSecretKey::from_armor_single(
-            std::fs::File::open(&export).unwrap(),
-        )
-        .unwrap();
-        std::fs::remove_dir_all(&device).unwrap();
-        key
+        i.device_key(person)
     }
 
     /// **`verify_signature` on `report.md` and `sig`, as `agent`'s turns
@@ -1203,12 +1183,7 @@ sPv9LNpPssKMNROjyQQA/iXvgbNMEuFl3AtNLIygSWhpAyTOsGs9PUebuoPx2SUG
         let dm = i.one_to_one("yuki", "j1").await;
         i.says("yuki", dm, "hello").await;
         i.deliver().await;
-        let addr = i
-            .person("yuki")
-            .get_config(crate::dc::Config::ConfiguredAddr)
-            .await
-            .unwrap()
-            .unwrap();
+        let addr = i.person("yuki").get_primary_self_addr().await.unwrap();
         let his = device_key(&i, "yuki").await;
         let stranger = deltachat::internals_for_benches::create_dummy_keypair(&addr).unwrap();
         let s = verify_as(&i, "j1", &sign(&his)).await;

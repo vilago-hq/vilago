@@ -582,10 +582,10 @@ pub(crate) async fn bind_key(home: &Path, person: &str, fingerprint: &str) -> Re
 /// **Invite a person from the host** (#120, #686): the command-line way to
 /// what an operator otherwise asks one of their agents for.
 ///
-/// **The same invite**: the same store, the same naming at the join (#966:
-/// Unu until they join, then their own Delta Chat name), the same provider
-/// (the operator's first agent's), the same 24 hours and the same handshake
-/// (`inviting`). The command is the operator's yes, so it is
+/// The agent is Ariel until the person joins under their own Delta Chat
+/// name and the agent gets its serial (#966). This uses the same store,
+/// provider (the operator's first agent's), 24 hours and handshake as
+/// `inviting`. The command is the operator's yes, so it is
 /// recorded as asked and answered at once, and the link is printed here
 /// rather than posted. Refused while `vilago run` is up, which holds the
 /// accounts directory; ask an agent then.
@@ -656,8 +656,9 @@ pub(crate) async fn admit(home: &Path, display: &str) -> Result<()> {
             return Err(e);
         }
     };
+    let first = crate::inviting::unnamed();
     println!(
-        "\ninviting {display}. Their first agent runs on {}. It is called Unu until they \
+        "\ninviting {display}. Their first agent runs on {}. It is called {first} until they \
          join, then takes its name and number from their own Delta Chat name ({display}, if \
          it gives none they can go by).",
         plan.runs_on.provider
@@ -1286,7 +1287,9 @@ pub(crate) fn onboarding_rows(
         (
             vilago_core::Verb::Do,
             "live calls",
-            "Tap Add OpenAI to paste its key in Setup, or ask me. Then you can call me.",
+            // Its key makes pictures too (#2219).
+            "Tap Add OpenAI to paste its key in Setup, or ask me. Then you can call me, and \
+             I can make pictures with it too.",
         ),
         (
             vilago_core::Verb::Do,
@@ -1856,10 +1859,10 @@ pub(crate) async fn configure(home: &Path, ctx: &Context, name: &str) -> Result<
 }
 
 pub(crate) async fn addr(ctx: &Context) -> Result<String> {
-    Ok(ctx
-        .get_config(Config::ConfiguredAddr)
-        .await?
-        .unwrap_or_default())
+    // dc-core 2.66 dropped `Config::ConfiguredAddr`. The primary address is the
+    // first transport's, and asking for it on an account with none is an
+    // error where the old key read `None`: still "" here.
+    Ok(ctx.get_primary_self_addr().await.unwrap_or_default())
 }
 
 /// **Record an agent from its own account** (#655, D7): the address it sends
@@ -1879,6 +1882,10 @@ pub(crate) async fn add_agent(
     // **An envoy is one from the start** (#971 PR 3a), before its profile
     // note is written below.
     registry.set_instance_kind(&InstanceKey::new(&human.0, name), kind);
+    // **Its name from the list, stored** (#2222), as if its person had given
+    // it: the next one not taken, for an ordinary agent. An envoy's follows
+    // its group, and one past the hundredth keeps the number word.
+    registry.give_list_name(&InstanceKey::new(&human.0, name));
     let key = crate::rooms::own_key(ctx)
         .await
         .with_context(|| format!("{name}'s account has no key"))?;
@@ -1930,7 +1937,7 @@ mod an_agent_registered {
             async move { ctx.get_config(c).await.unwrap() }
         };
         let name = get(deltachat::config::Config::Displayname).await;
-        assert!(name.as_deref() == Some("Du - j2"), "{name:?}");
+        assert!(name.as_deref() == Some("Ariel - j2"), "{name:?}");
         assert_eq!(
             get(deltachat::config::Config::Selfstatus).await.as_deref(),
             Some("Yuki's agent")
@@ -1955,6 +1962,12 @@ mod where_an_agent_may_be {
         ctx: &Context,
         addr: &str,
     ) -> (deltachat::accounts::Accounts, ContactId, String) {
+        // Importing a card needs `ctx`'s own key, which needs an address.
+        if ctx.get_primary_self_addr().await.is_err() {
+            crate::dc::give_test_address(ctx, "observer@example.org")
+                .await
+                .expect("an address");
+        }
         let (accounts, theirs) = an_account().await;
         crate::dc::give_test_address(&theirs, addr)
             .await
@@ -2791,6 +2804,9 @@ mod the_first_run {
             "{calls}"
         );
         assert!(kind("OpenAI").answers_calls);
+        // **And pictures** (#2219): its key makes them, so the row says so.
+        assert!(calls.contains("make pictures"), "{calls}");
+        assert!(kind("OpenAI").makes_images);
     }
 
     /// **The board asks only for what the install can't already do** (#504),

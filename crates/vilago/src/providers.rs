@@ -52,6 +52,10 @@ pub(crate) struct Added {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) base_url: String,
     pub(crate) model: String,
+    /// Decode when loading this person's calls. Rejecting a provider line
+    /// during replay would skip it and silently revive an older backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backend: Option<serde_json::Value>,
     /// **Reached with no key** (#437): an Ollama the person runs, added by
     /// its address. No key file is written or read for it. Left out of the
     /// line when false, so every line written before it reads as it did.
@@ -68,8 +72,11 @@ pub(crate) struct Added {
 /// **Pictures from a key added from chat** (#407): an image client for the
 /// first of `person`'s providers added from chat whose kind makes pictures,
 /// at that provider's own address, with its key and the image module's
-/// default model -- the provider's chat model draws nothing. `Ok(None)` when
-/// they have none.
+/// default model for that address -- the provider's chat model draws
+/// nothing. `Ok(None)` when they have none.
+///
+/// The person's choice in Setup wins. Without it, or if that key has
+/// gone, use the first remaining key in `keycards::PICTURES_FROM` (#2219).
 ///
 /// MEASURED on base, 2026-09-27: Yuki added OpenRouter from the card at 10:40,
 /// asked j1 for a picture at 10:49, and `generate_image` said no image model
@@ -79,22 +86,105 @@ pub(crate) fn image_client_from_chat(
     person: &vilago_core::HumanId,
 ) -> Result<Option<vilago_core::imagegen::Client>> {
     let theirs = ChatProviders::open(home).of(person)?;
-    for k in vilago_core::keycards::PROVIDER_KINDS
-        .iter()
-        .filter(|k| k.makes_images)
-    {
-        let name = k.name_for(person);
-        let Some(added) = theirs.get(&name) else {
-            continue;
-        };
-        let key = crate::config::key_in(home, &key_file(person, &name))?;
-        return Ok(Some(vilago_core::imagegen::Client::new(
-            added.base_url.clone(),
-            key,
-            None,
-        )));
+    let Some(k) = drawing_key(home, person, &theirs) else {
+        return Ok(None);
+    };
+    let name = k.name_for(person);
+    let key = media_key(home, person, k)?;
+    Ok(Some(vilago_core::imagegen::Client::new(
+        theirs[&name].base_url.clone(),
+        key,
+        None,
+    )))
+}
+
+/// Only a saved OpenAI key reports picture and voice results (#2261).
+/// Attach the owner at selection time, so fallback to an install key
+/// cannot update the person's entry. A replacement while the request is
+/// out is covered by the same start time check as a chat turn.
+pub(crate) fn media_key(
+    home: &Path,
+    person: &vilago_core::HumanId,
+    kind: &vilago_core::keycards::ProviderKind,
+) -> Result<vilago_core::openai_key::Key> {
+    use crate::health::{record, Outcome, Whose};
+    let name = kind.name_for(person);
+    let began = vilago_core::now();
+    let key = crate::config::key_in(home, &key_file(person, &name))?;
+    let key = vilago_core::openai_key::Key::from(key);
+    if kind.kind != "openai" {
+        return Ok(key);
     }
-    Ok(None)
+    let home = home.to_path_buf();
+    let person = person.clone();
+    Ok(key.observing(move |answer| {
+        let outcome = match answer {
+            Ok(()) => Outcome::Accepted,
+            Err(why) => Outcome::Refused(why.to_string()),
+        };
+        record(
+            &home,
+            Whose::Person(&person),
+            &name,
+            began,
+            vilago_core::now(),
+            &outcome,
+        );
+    }))
+}
+
+/// The person's own picture keys, preferred first, then in default order.
+/// Both the provider entry and its key file must still exist. The card can
+/// name a kind only, never a provider address or another person's key.
+fn picture_keys(
+    home: &Path,
+    person: &vilago_core::HumanId,
+    theirs: &BTreeMap<String, Added>,
+    preferred: impl FnOnce() -> Option<String>,
+) -> Vec<&'static vilago_core::keycards::ProviderKind> {
+    let mut keys: Vec<_> = vilago_core::keycards::picture_kinds()
+        .filter(|k| {
+            let name = k.name_for(person);
+            theirs.contains_key(&name) && home.join(key_file(person, &name)).is_file()
+        })
+        .collect();
+    if keys.len() > 1 {
+        let from = preferred();
+        keys.sort_by_key(|k| Some(k.kind) != from.as_deref());
+    }
+    keys
+}
+
+fn drawing_key(
+    home: &Path,
+    person: &vilago_core::HumanId,
+    theirs: &BTreeMap<String, Added>,
+) -> Option<&'static vilago_core::keycards::ProviderKind> {
+    picture_keys(home, person, theirs, || {
+        crate::agentcard::picture_preference(home, person)
+    })
+    .into_iter()
+    .next()
+}
+
+/// Setup offers a choice only when more than one key can draw.
+pub(crate) fn picture_choice(
+    home: &Path,
+    person: &vilago_core::HumanId,
+    preferred: Option<&str>,
+) -> Option<&'static str> {
+    let theirs = ChatProviders::open(home).of(person).ok()?;
+    let keys = picture_keys(home, person, &theirs, || preferred.map(str::to_owned));
+    (keys.len() > 1).then(|| keys[0].kind)
+}
+
+/// Which key to name in the message after a key is added.
+pub(crate) fn picture_kind_of(
+    home: &Path,
+    person: &vilago_core::HumanId,
+) -> Option<&'static vilago_core::keycards::ProviderKind> {
+    let theirs = ChatProviders::open(home).of(person).ok()?;
+    drawing_key(home, person, &theirs)
 }
 
 /// **The install's `config.toml`, as every turn and command reads it**
@@ -243,14 +333,12 @@ pub(crate) fn install_of_kind(
         .collect()
 }
 
-/// **A live call from a key added from chat** (#416): `(base_url, key,
-/// model)` for the first of `person`'s providers added from chat whose kind
-/// answers calls -- the kind's realtime model, at that provider's own
-/// address, with its key file. `Ok(None)` when they have none.
+/// The first saved provider that answers calls, and its key kind
+/// (#416). Validate its protocol before trying to read the key.
 pub(crate) fn realtime_from_chat(
     home: &Path,
     person: &vilago_core::HumanId,
-) -> Result<Option<(String, String, String)>> {
+) -> Result<Option<(Added, &'static vilago_core::keycards::ProviderKind)>> {
     let theirs = ChatProviders::open(home).of(person)?;
     for k in vilago_core::keycards::PROVIDER_KINDS
         .iter()
@@ -260,14 +348,13 @@ pub(crate) fn realtime_from_chat(
         let Some(added) = theirs.get(&name) else {
             continue;
         };
-        let key = crate::config::key_in(home, &key_file(person, &name))?;
-        return Ok(Some((added.base_url.clone(), key, added.model.clone())));
+        return Ok(Some((added.clone(), k)));
     }
     Ok(None)
 }
 
 /// The kind of `person`'s provider `name`, when it is one a card adds that
-/// agents do not run on -- OpenAI's, for calls (#416).
+/// agents do not run on -- OpenAI's, for calls (#416) and pictures (#2219).
 fn not_for_agents(
     person: &vilago_core::HumanId,
     name: &str,
@@ -287,6 +374,19 @@ pub(crate) fn key_file(person: &vilago_core::HumanId, name: &str) -> PathBuf {
 }
 
 impl Added {
+    pub(crate) fn call_backend(&self) -> Result<vilago_core::calls::CallBackend> {
+        let configured = self
+            .backend
+            .clone()
+            .map(serde_json::from_value)
+            .transpose()
+            .context("unknown call backend")?;
+        Ok(vilago_core::calls::CallBackend::select(
+            configured,
+            &self.model,
+        ))
+    }
+
     /// **A `claude-code` provider on `model`** (#794), its token at
     /// [`key_file`].
     pub(crate) fn claude(model: &str) -> Added {
@@ -294,6 +394,7 @@ impl Added {
             kind: "claude-code".into(),
             base_url: String::new(),
             model: model.into(),
+            backend: None,
             keyless: false,
             context: None,
         }
@@ -308,6 +409,7 @@ impl Added {
             kind: "codex".into(),
             base_url: String::new(),
             model: model.into(),
+            backend: None,
             keyless: false,
             context: None,
         }
@@ -401,6 +503,49 @@ impl ChatProviders {
         ChatProviders {
             path: home.join(FILE),
         }
+    }
+
+    /// Move only the old implicit call default (#2263). Replay stays literal.
+    pub(crate) fn move_call_keys_once(&self) -> Result<()> {
+        let _lock = vilago_core::atomic::Locked::take(&self.path)?;
+        let marker = self.path.with_file_name("call-keys-live-v1.done");
+        if marker.try_exists()? {
+            return Ok(());
+        }
+        for (id, mut entries) in self.current()? {
+            if is_a_name(&id).is_err() {
+                continue;
+            }
+            let person = vilago_core::HumanId(id);
+            for kind in vilago_core::keycards::PROVIDER_KINDS
+                .iter()
+                .filter(|k| k.answers_calls)
+            {
+                let name = kind.name_for(&person);
+                let Some(mut provider) = entries.remove(&name) else {
+                    continue;
+                };
+                if provider.model != "gpt-realtime-2.1" || provider.backend.is_some() {
+                    continue;
+                }
+                provider.model = "gpt-live-1.2".into();
+                provider.backend = Some("openai-live".into());
+                self.append_locked(&Line::Replaced {
+                    at: vilago_core::now(),
+                    person: person.0.clone(),
+                    name: name.clone(),
+                    provider,
+                })?;
+                println!(
+                    "vilago: moved call key for {} ({name}) to GPT-Live",
+                    person.0
+                );
+            }
+        }
+        // Also mark a fresh install. A later voice-only key (or a manual
+        // rollback) must survive every subsequent boot. A crash before
+        // this point leaves only the remaining old entries eligible.
+        vilago_core::atomic::replace(&marker, b"1\n", Some(0o600))
     }
 
     /// Every provider added and not since removed: person, then name.
@@ -581,13 +726,20 @@ impl ChatProviders {
         is_a_name(&person.0)?;
         let _lock = vilago_core::atomic::Locked::take(&self.path)?;
         let exists = self.of(person)?.contains_key(name);
-        let line = serde_json::to_string(&decide(exists)?)?;
+        self.append_locked(&decide(exists)?)
+    }
+
+    fn append_locked(&self, event: &Line) -> Result<()> {
         let mut f = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
-        writeln!(f, "{line}").with_context(|| format!("appending to {}", self.path.display()))?;
+        let len = f.metadata()?.len();
+        let line = vilago_core::jsonl::line_after(&mut f, len, event)?;
+        f.write_all(&line)
+            .with_context(|| format!("appending to {}", self.path.display()))?;
         f.sync_all()?;
         Ok(())
     }
@@ -995,20 +1147,21 @@ pub(crate) fn own_key_lines(home: &Path) -> Vec<String> {
         let Some(added) = theirs.get(&h.id.0) else {
             continue;
         };
-        let first = |pick: fn(&vilago_core::keycards::ProviderKind) -> bool| {
-            vilago_core::keycards::PROVIDER_KINDS
-                .iter()
-                .filter(|k| pick(k))
-                .map(|k| k.name_for(&h.id))
-                .find(|n| added.contains_key(n))
-        };
-        if let Some(n) = first(|k| k.makes_images) {
+        let named = |k: &vilago_core::keycards::ProviderKind| k.name_for(&h.id);
+        let has = |n: &String| added.contains_key(n);
+        // The key that draws, in the order pictures are drawn in (#2219).
+        if let Some(n) = drawing_key(home, &h.id, added).map(named) {
             lines.push(format!(
                 "  pictures for {}'s agents: their own key, {n} (it wins over [images])",
                 h.id.0
             ));
         }
-        if let Some(n) = first(|k| k.answers_calls) {
+        if let Some(n) = vilago_core::keycards::PROVIDER_KINDS
+            .iter()
+            .filter(|k| k.answers_calls)
+            .map(named)
+            .find(has)
+        {
             lines.push(format!(
                 "  calls to {}'s agents: their own key, {n} (it wins over [realtime])",
                 h.id.0
@@ -1083,15 +1236,18 @@ pub(crate) fn check_lines(home: &Path, cfg: &config::Config) -> (Vec<String>, Ve
             Err(e) => wrong.push(format!("{}'s providers: {e:#}", h.id.0)),
         }
         // Keys added from chat that agents do not run on: OpenAI's, for live
-        // calls (#416), used where the install has no [realtime].
+        // calls (#416), used where the install has no [realtime], and for
+        // pictures (#2219).
         match ChatProviders::open(home).of(&h.id) {
             Ok(theirs) => {
                 for (name, added) in theirs {
                     if let Some(k) = not_for_agents(&h.id, &name) {
-                        let what = if k.answers_calls {
-                            "for live calls"
-                        } else {
-                            "not used"
+                        // OpenAI's does both (#2219).
+                        let what = match (k.answers_calls, k.makes_images) {
+                            (true, true) => "for live calls and pictures",
+                            (true, false) => "for live calls",
+                            (false, true) => "for pictures",
+                            (false, false) => "not used",
                         };
                         lines.push(format!(
                             "  key {name} ({}'s, added from chat, {what}): {} at {}, key from {}",
@@ -1248,9 +1404,160 @@ mod the_store {
             kind: "openai-compatible".into(),
             base_url: "https://openrouter.ai/api/v1".into(),
             model: model.into(),
+            backend: None,
             keyless: false,
             context: None,
         }
+    }
+
+    #[test]
+    fn live_move_only_replaces_current_unpinned_call_keys() {
+        let dir = home("move-live");
+        let store = ChatProviders::open(&dir);
+        let old = Added {
+            context: Some(8192),
+            ..openrouter("gpt-realtime-2.1")
+        };
+        let mut expected = BTreeMap::new();
+        for (id, model, backend) in [
+            ("first", "gpt-realtime-2.1", None),
+            ("second", "gpt-realtime-2.1", None),
+            ("explicit", "gpt-realtime-2.1", Some("openai-realtime")),
+            ("current", "gpt-live-1.2", None),
+            ("custom", "another", None),
+            ("removed", "gpt-realtime-2.1", None),
+        ] {
+            let who = vilago_core::HumanId(id.into());
+            let name = format!("openai-{id}");
+            store.add(&who, &name, old.clone(), 1).unwrap();
+            store.add(&who, "another", old.clone(), 2).unwrap();
+            let mut saved = Added {
+                model: model.into(),
+                backend: backend.map(serde_json::Value::from),
+                ..old.clone()
+            };
+            store.replace(&who, &name, saved.clone(), 3).unwrap();
+            let mut theirs = BTreeMap::from([("another".to_string(), old.clone())]);
+            if id == "removed" {
+                store.remove(&who, &name, 4).unwrap();
+            } else {
+                if matches!(id, "first" | "second") {
+                    saved.model = "gpt-live-1.2".into();
+                    saved.backend = Some("openai-live".into());
+                }
+                theirs.insert(name, saved);
+            }
+            expected.insert(id.to_string(), theirs);
+        }
+        let before = std::fs::read_to_string(&store.path).unwrap();
+        store.move_call_keys_once().unwrap();
+        let after = std::fs::read_to_string(&store.path).unwrap();
+        let appended = after.strip_prefix(&before).unwrap();
+        assert_eq!(appended.lines().count(), 2);
+        for line in appended.lines() {
+            assert!(matches!(
+                serde_json::from_str::<Line>(line).unwrap(),
+                Line::Replaced { .. }
+            ));
+        }
+        assert_eq!(store.current().unwrap(), expected);
+    }
+
+    #[test]
+    fn live_move_separates_a_torn_tail_before_writing_the_event() {
+        let dir = home("live-torn");
+        let store = ChatProviders::open(&dir);
+        let who = vilago_core::HumanId("test".into());
+        store
+            .add(&who, "openai-test", openrouter("gpt-realtime-2.1"), 1)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&store.path)
+            .unwrap()
+            .write_all(b"{")
+            .unwrap();
+        store.move_call_keys_once().unwrap();
+        assert_eq!(store.of(&who).unwrap()["openai-test"].model, "gpt-live-1.2");
+    }
+
+    #[test]
+    fn live_move_respects_manual_rollback_after_restart() {
+        let dir = home("stay-voice");
+        let store = ChatProviders::open(&dir);
+        let who = vilago_core::HumanId("test".into());
+        let name = "openai-test";
+        let old = openrouter("gpt-realtime-2.1");
+        store.add(&who, name, old.clone(), 1).unwrap();
+        store.move_call_keys_once().unwrap();
+        assert_eq!(store.of(&who).unwrap()[name].model, "gpt-live-1.2");
+        store.replace(&who, name, old.clone(), 3).unwrap();
+        let restarted = ChatProviders::open(&dir);
+        restarted.move_call_keys_once().unwrap();
+        assert_eq!(restarted.of(&who).unwrap()[name], old);
+        assert_eq!(
+            std::fs::read_to_string(&store.path)
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+    }
+
+    /// **Whose key draws** (#2219): a person with only OpenAI's draws with
+    /// it, through OpenAI's Images API and its own picture model; a person
+    /// with OpenRouter's too draws with OpenRouter's by default.
+    #[test]
+    fn only_openai_draws_with_openai_and_with_both_openrouter_draws() {
+        let home = home("pictures-from");
+        let store = ChatProviders::open(&home);
+        let keyed = |name: &str| {
+            let at = home.join(key_file(&yuki(), name));
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, "sk-test\n").unwrap();
+        };
+        assert!(image_client_from_chat(&home, &yuki()).unwrap().is_none());
+        let openai = vilago_core::keycards::provider_kind("openai").unwrap();
+        store
+            .add(
+                &yuki(),
+                &openai.name_for(&yuki()),
+                Added {
+                    kind: "openai-compatible".into(),
+                    base_url: openai.base_url.into(),
+                    model: openai.model.into(),
+                    backend: None,
+                    keyless: false,
+                    context: None,
+                },
+                1,
+            )
+            .unwrap();
+        keyed("openai-yuki");
+        let c = image_client_from_chat(&home, &yuki())
+            .unwrap()
+            .expect("OpenAI's key draws");
+        assert_eq!(
+            (c.wire(), c.model()),
+            (
+                vilago_core::imagegen::Wire::OpenaiImages,
+                vilago_core::imagegen::OPENAI_MODEL
+            )
+        );
+        store
+            .add(&yuki(), "openrouter-yuki", openrouter("z-ai/glm-5"), 2)
+            .unwrap();
+        keyed("openrouter-yuki");
+        let c = image_client_from_chat(&home, &yuki())
+            .unwrap()
+            .expect("a key draws");
+        assert_eq!(
+            (c.wire(), c.model()),
+            (
+                vilago_core::imagegen::Wire::Chat,
+                vilago_core::imagegen::DEFAULT_MODEL
+            )
+        );
     }
 
     /// **Added, replaced, removed**, each read back as the file now says.
@@ -1924,6 +2231,9 @@ mod per_person {
         ChatProviders::open(&home)
             .add(&yuki, &name, openrouter("z-ai/glm-5"), 1)
             .unwrap();
+        let path = home.join(key_file(&yuki, &name));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "sk-test").unwrap();
         assert_eq!(
             own_key_lines(&home),
             vec![
@@ -2117,7 +2427,7 @@ mod the_founders {
         save_state(&home, &st).unwrap();
         let store = ChatProviders::open(&home);
         store
-            .add(&yuki, "openai-yuki", openrouter("gpt-realtime-2.1"), 10)
+            .add(&yuki, "openai-yuki", openrouter("gpt-live-1.2"), 10)
             .unwrap();
         store
             .add(&yuki, "claude-yuki", Added::claude("sonnet"), 20)

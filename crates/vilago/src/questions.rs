@@ -265,10 +265,15 @@ pub(crate) fn question_text(home: &Path, st: &State, q: &Question) -> String {
         }
         // **A bug report** (#2078): the whole text as it will be posted, every
         // line the agent's quoted, and no standing yes.
-        What::Act(a @ vilago_core::actions::Action::IssueReport(_)) => {
+        What::Act(a @ vilago_core::actions::Action::IssueReport(r)) => {
+            let notice = if r.repo == vilago_core::bug_reports::ISSUE_REPO {
+                "This goes on Vilago's public issue tracker, where anyone can read it."
+            } else {
+                "This goes on the issue tracker below. It may be public."
+            };
             let details = a.details().map(|d| format!("\n{d}\n")).unwrap_or_default();
             format!(
-                "{} asks to {}.\n{details}\nIt's posted only if you say yes, once, exactly as \
+                "{notice}\n{} asks to {}.\n{details}\nIt's posted only if you say yes, once, exactly as \
                  above.\n\n\
                  1 - {}\n\
                  2 - Don't",
@@ -2222,15 +2227,26 @@ pub(crate) async fn make_agent_after(
     // not a number. The provider is not part of a name at all, so a serial is
     // unique across those too.
     let prefix = st.registry.prefix_of(&req.human);
-    let taken: Vec<String> = st
-        .registry
-        .instances
-        .iter()
-        .map(|i| i.agent.0.clone())
-        .collect();
-    let n = vilago_core::next_number(&prefix, &taken);
+    // **Never one that has been given** (#2214): the registry's own, the
+    // highest each prefix ever gave (a removed agent's number stays taken),
+    // and every serial a folder on disk still carries -- an install from
+    // before the mark, or a folder a removal left. A number whose folder is
+    // there is skipped, whatever the registry says.
+    let on_disk = crate::removing::serials_on_disk(home, &human.id);
+    st.registry.seed_serials_given(on_disk.iter().cloned());
+    let mut n = st.registry.next_serial_number(&prefix, on_disk);
+    while crate::removing::folder_exists(home, &human.id, &vilago_core::serial(&prefix, n)) {
+        n += 1;
+    }
     let serial = vilago_core::serial(&prefix, n);
-    let display = vilago_core::display_name(&serial, n);
+    // **Its list name, which `add_agent` stores when it is registered**
+    // (#2222): the account is configured with it now, so it is never called
+    // the number word in between. An envoy and one past the hundredth keep
+    // the number word.
+    let display = match st.registry.list_name_for(&human.id) {
+        Some(name) if req.kind.is_agent() => vilago_core::naming::compose(&serial, name),
+        _ => vilago_core::display_name(&serial, n),
+    };
 
     let key = InstanceKey::new(&human.id.0, &serial);
 

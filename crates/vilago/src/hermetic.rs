@@ -25,7 +25,6 @@ use anyhow::Result;
 use deltachat::accounts::Accounts;
 use deltachat::chat;
 use deltachat::chat::ChatId;
-use deltachat::config::Config;
 use deltachat::contact::ContactId;
 use deltachat::context::Context;
 use deltachat::message::Message;
@@ -170,6 +169,11 @@ pub(crate) struct Install {
     pub(crate) accounts: AccountMap,
     pub(crate) st: State,
     _scripted: Option<scripted::Registered>,
+    /// **Each person's Delta Chat secret key**, made here and given to their
+    /// account before it makes one of its own (`preconfigure_keypair`), so a
+    /// test that signs as them, or pastes their key, has it. dc-core 2.72
+    /// no longer exports a self key (`ImexMode::ExportSelfKeys` is gone).
+    keys: HashMap<String, pgp::composed::SignedSecretKey>,
     /// Each account's relay, by its database file (see `attach_relay`).
     relays: HashMap<PathBuf, SmtpSink>,
     /// **Each person's addresses since a move** ([`Install::moves`]), as
@@ -181,6 +185,10 @@ pub(crate) struct Install {
     queues: crate::walk::Queues,
     lanes: crate::cli::Lanes,
     live_calls: crate::calls::LiveCalls,
+    /// **Its turns broke no rule**, said as it ends (j2's review of #2271):
+    /// a turn's panic is caught by `recording_a_panic`, so a test that never
+    /// waits for its work would pass with two turns on one session.
+    _rules: crate::work::slots::RulesKept,
 }
 
 /// **A walk the loop spawned, waited for**, and ended if the wait is: a test
@@ -270,6 +278,23 @@ pub(crate) fn address(name: &str) -> String {
     format!("{name}@example.org")
 }
 
+/// **A key made here and given to `ctx`'s account** before it makes one of its
+/// own (`preconfigure_keypair`), so a test has the secret half: dc-core 2.72
+/// no longer exports a self key (`ImexMode::ExportSelfKeys` is gone). The
+/// account needs its address first.
+async fn give_key(ctx: &Context, addr: &str) -> pgp::composed::SignedSecretKey {
+    let secret = deltachat::internals_for_benches::create_dummy_keypair(addr).expect("a key");
+    deltachat::key::preconfigure_keypair(
+        ctx,
+        &secret
+            .to_armored_string(Default::default())
+            .expect("the key, armored"),
+    )
+    .await
+    .expect("the key given to the account");
+    secret
+}
+
 /// `a` and `b` each import the other's card.
 async fn introduce(a: &Context, b: &Context) {
     let b_card = deltachat::contact::make_vcard(b, &[ContactId::SELF])
@@ -296,6 +321,7 @@ impl Install {
             .expect("the agents' accounts");
         let mut st = State::default();
         let mut people = Vec::new();
+        let mut keys = HashMap::new();
         let mut accounts = AccountMap::new();
         for (person, theirs) in who {
             let mut m = Accounts::new(home.join("people").join(person), true)
@@ -306,6 +332,8 @@ impl Install {
             crate::dc::give_test_address(&ctx, &address(person))
                 .await
                 .expect("an address");
+            // Their key, made here rather than by the account on first use.
+            keys.insert(person.to_string(), give_key(&ctx, &address(person)).await);
             let display: String = person[..1].to_uppercase() + &person[1..];
             let human = st.registry.add_human(person, &display, &address(person));
             // Their key, as pairing records it (#655).
@@ -327,6 +355,13 @@ impl Install {
                 )
                 .await
                 .expect("an agent with its key");
+                // **Fixtures keep the number word** (#2222): `add_agent`
+                // stores a list name now, and a test of something else is
+                // about that, not about what its agents are called. The
+                // names are tested where agents are made (`onboarding`,
+                // `names`, `boot`).
+                st.registry
+                    .rename(&vilago_core::AgentId(agent.to_string()), None);
                 accounts.insert(id, a);
             }
             people.push((person.to_string(), m, ctx));
@@ -348,12 +383,14 @@ impl Install {
         // Some paths read the registry from disk rather than from `st`.
         save_state(&home, &st).expect("state.json");
         Install {
+            _rules: crate::work::slots::RulesKept(home.clone()),
             home,
             agents,
             people,
             accounts,
             st,
             _scripted: None,
+            keys,
             relays,
             moved: Default::default(),
             queues: Default::default(),
@@ -373,6 +410,8 @@ impl Install {
         crate::dc::give_test_address(&ctx, &address(name))
             .await
             .expect("an address");
+        self.keys
+            .insert(name.to_string(), give_key(&ctx, &address(name)).await);
         for other in self.every_account() {
             introduce(&ctx, &other.2).await;
         }
@@ -394,6 +433,8 @@ impl Install {
         crate::dc::give_test_address(&ctx, &address(of))
             .await
             .expect("their address");
+        self.keys
+            .insert(name.clone(), give_key(&ctx, &address(of)).await);
         for other in self.every_account() {
             if other.1 != address(of) {
                 introduce(&ctx, &other.2).await;
@@ -423,6 +464,24 @@ impl Install {
             + 'static,
     ) {
         self._scripted = Some(scripted::register(&self.home, Arc::new(choose)));
+    }
+
+    /// **`name`'s Delta Chat secret key**, the one their account holds.
+    pub(crate) fn device_key(&self, name: &str) -> pgp::composed::SignedSecretKey {
+        self.keys
+            .get(name)
+            .unwrap_or_else(|| panic!("no key made for {name}"))
+            .clone()
+    }
+
+    /// Let dc-core stop its relay timers before a test drops the runtime.
+    pub(crate) async fn stop_io(&self) {
+        for ctx in self.accounts.values() {
+            ctx.stop_io().await;
+        }
+        for (_, _, ctx) in &self.people {
+            ctx.stop_io().await;
+        }
     }
 
     pub(crate) fn person(&self, name: &str) -> &Context {
@@ -522,11 +581,7 @@ impl Install {
     /// that way.
     pub(crate) async fn moves(&self, person: &str, name: &str) -> String {
         let ctx = self.person(person);
-        let old = ctx
-            .get_config(Config::ConfiguredAddr)
-            .await
-            .expect("the config")
-            .expect("an address");
+        let old = ctx.get_primary_self_addr().await.expect("an address");
         let new = address(name);
         deltachat::transport::add_pseudo_transport(ctx, &new)
             .await
@@ -553,11 +608,8 @@ impl Install {
             .await
             .expect("the old relay removed");
         assert_eq!(
-            ctx.get_config(Config::ConfiguredAddr)
-                .await
-                .expect("the config")
-                .as_deref(),
-            Some(new.as_str()),
+            ctx.get_primary_self_addr().await.expect("an address"),
+            new,
             "the new address is primary"
         );
         self.moved
@@ -665,7 +717,7 @@ impl Install {
         let src = self.home.join(format!("outgoing-{}", name.len()));
         std::fs::write(&src, bytes).expect("a file to send");
         let mut m = Message::new(viewtype);
-        m.set_file_and_deduplicate(ctx, &src, Some(name), None)
+        m.set_file_and_deduplicate(ctx, &src, Some(name))
             .expect("the file set");
         chat::send_msg(ctx, chat, &mut m).await.expect("sent");
     }
@@ -910,11 +962,7 @@ impl Install {
     /// delivered or not: what a send cost anybody. Everything it queued is
     /// sent first, so the count is settled.
     pub(crate) async fn sent_from(&self, ctx: &Context) -> usize {
-        let me = ctx
-            .get_config(Config::ConfiguredAddr)
-            .await
-            .expect("the config")
-            .expect("an address");
+        let me = ctx.get_primary_self_addr().await.expect("an address");
         self.sent_by(ctx).await.sent_beyond(&me)
     }
 
@@ -2884,6 +2932,7 @@ mod the_gate {
             a.msg_id,
             chat,
             "v=0",
+            false,
             &Default::default(),
         )
         .await
@@ -2925,6 +2974,7 @@ mod the_gate {
             a.msg_id,
             chat,
             "v=0",
+            false,
             &Default::default(),
         )
         .await
@@ -2987,6 +3037,7 @@ mod the_gate {
             a.msg_id,
             chat,
             "v=0",
+            false,
             &Default::default(),
         )
         .await
@@ -3600,6 +3651,91 @@ mod what_reaches_the_room {
         .await
         .unwrap();
         (written, rows.asks())
+    }
+
+    /// The reported path (#2308), from the hangup through the board
+    /// wake to a request in the other agent's one-to-one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_asked_for_at_hangup_reaches_the_other_agents_work_turn() {
+        use serde_json::json;
+        let run = async {
+            let mut i = Install::new("call-hand", &[("p1", &["j1", "j3"])]).await;
+            let work = Arc::new(Says::new("Calling.").calling(
+                "call_person",
+                json!({"about": "the plan", "brief": "Here is the plan."}),
+            ));
+            let worker = work.clone();
+            i.answer_with(move |key, phase| -> Rt {
+                match phase {
+                    Phase::Note => Arc::new(Says::new(
+                        "Topic: the plan\n\nThe person asked for a call.",
+                    )),
+                    Phase::Rows => Arc::new(Says::new("").calling(
+                        "assign_task",
+                        json!({"to": "j3", "title": "Call the person", "verb": "do", "pointer": "plan"}),
+                    )),
+                    Phase::Work { .. } if key.agent.0 == "j3" => worker.clone(),
+                    _ => Arc::new(Says::new("")),
+                }
+            });
+            let conv = ConvId::direct(&address("j1"), &address("p1"));
+            std::fs::create_dir_all(
+                vilago_tools::room_dir(&i.home, &conv)
+                    .unwrap()
+                    .join("docs/calls"),
+            )
+            .unwrap();
+            let fingerprint = &i.st.registry.humans[0].fingerprints[0];
+            let said = vilago_core::Event {
+                seq: 1,
+                at: vilago_core::now(),
+                conv: conv.clone(),
+                actor: vilago_core::Actor::Person {
+                    address: address("p1"),
+                    key: Some(fingerprint.clone()),
+                },
+                cause: None,
+                kind: vilago_core::EventKind::Said {
+                    parts: vec![vilago_core::Part::text("Have j3 call me about the plan")],
+                    msg: None,
+                    via: None,
+                },
+            };
+            let note = crate::rows::note_the_call(
+                &i.home,
+                &i.agent("j1").0.key(),
+                &conv,
+                "p1",
+                &i.accounts,
+                &address("p1"),
+                Some(fingerprint),
+                "p1",
+                &[said],
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(note.rows, 1);
+            crate::work::deliver_wakes(&i.home, &i.accounts, &i.st)
+                .await
+                .unwrap();
+            crate::work::until_no_work_is_owed(&i.home).await;
+            let asked = work.asks();
+            assert!(!asked.is_empty(), "the task reached j3");
+            // The harness can already have picked the request up.
+            let seat = ConvId::direct(&address("j3"), &address("p1"));
+            let calls = vilago_core::callrequests::CallRequests::open(&i.home)
+                .unwrap()
+                .asked_after(0, &i.agent("j3").0.agent, &seat)
+                .unwrap();
+            assert_eq!(calls.len(), 1, "{:?}", asked[0].tool_results);
+            assert!(calls[0].asked.in_person);
+            let rows = vilago_core::Tasks::open(&i.home).unwrap().rows().unwrap();
+            assert_eq!(calls[0].asked.row.as_ref(), Some(&rows[0].id));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), run)
+            .await
+            .expect("the task from the call should finish");
     }
 
     /// **The rows after a call start from its jottings marked agreed or
@@ -8213,7 +8349,7 @@ mod a_file_sent_in_chat {
         let big: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
         std::fs::write(&src, &big).unwrap();
         let mut m = Message::new(Viewtype::Voice);
-        m.set_file_and_deduplicate(yuki, &src, Some("note.ogg"), None)
+        m.set_file_and_deduplicate(yuki, &src, Some("note.ogg"))
             .unwrap();
         m.set_duration(41_000);
         chat::send_msg(yuki, chat, &mut m).await.unwrap();
@@ -8780,6 +8916,7 @@ mod an_agent_rings_its_person {
             brief: "BRIEFMARKER main is green and the deploy is queued.".into(),
             in_person: true,
             written: false,
+            row: None,
         }
     }
 
@@ -9031,6 +9168,7 @@ mod an_agent_rings_its_person {
             a.msg_id,
             chat,
             "v=0",
+            false,
             &Default::default(),
         )
         .await
@@ -11426,6 +11564,7 @@ mod no_ai_yet {
                     kind: "openai-compatible".into(),
                     base_url: "http://127.0.0.1:9/v1".into(),
                     model: "m".into(),
+                    backend: None,
                     keyless: true,
                     context: None,
                 },

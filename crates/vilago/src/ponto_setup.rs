@@ -2157,6 +2157,14 @@ pub(crate) fn local_catalog_facts(home: &Path, person: &HumanId) -> Vec<serde_js
 /// and facts, and whether it's linked already. The same for every person
 /// but that.
 pub(crate) fn catalog_facts(home: &Path, person: &HumanId) -> Vec<serde_json::Value> {
+    catalog_facts_for(home, person, &catalog::entries())
+}
+
+fn catalog_facts_for(
+    home: &Path,
+    person: &HumanId,
+    entries: &[catalog::Entry],
+) -> Vec<serde_json::Value> {
     let one_person = serves_one_person(home);
     let theirs_to_share = runs_it(home, person);
     let linked: Vec<Id> = ponto::load(&config_dir(home, person))
@@ -2164,7 +2172,7 @@ pub(crate) fn catalog_facts(home: &Path, person: &HumanId) -> Vec<serde_json::Va
         .into_iter()
         .map(|c| c.description.id)
         .collect();
-    catalog::entries()
+    entries
         .iter()
         .map(|e| {
             let d = &e.description;
@@ -5025,7 +5033,7 @@ mod tests {
             all.iter().find(|e| e["id"] == id).unwrap()["category"].clone()
         };
         assert_eq!(of(&entries, "stripe"), "money");
-        assert_eq!(of(&entries, "google-calendar"), "meetings_notes");
+        assert_eq!(of(&entries, "calendly"), "meetings_notes");
         assert_eq!(of(&local, "brave-search"), "ai_services");
     }
 
@@ -6424,21 +6432,20 @@ mod tests {
         );
     }
 
-    /// **Google's servers wait on the operator's app** (#1503): Setup lists
-    /// Gmail with no sign-in and nothing to paste, but its checklist, until
-    /// the operator has put the app's client id and secret on the install;
-    /// then it signs in through the browser. Linear's code sign-in, on
+    /// **Google's servers wait on the operator's app** (#1503). Given the
+    /// off-list Gmail entry, Setup shows just the checklist until
+    /// the operator adds the app's client id and secret. Then it offers
+    /// sign-in through the browser. Linear's code sign-in, on
     /// vilago's own client, doesn't wait.
     #[tokio::test]
     async fn googles_servers_wait_on_the_operators_app() {
         let home = home("ponto-setup-google-app", true);
-        let fact = |id: &str| {
-            catalog_facts(&home, &yuki())
-                .into_iter()
-                .find(|f| f["id"] == id)
+        let gmail = || {
+            catalog_facts_for(&home, &yuki(), &[catalog::google_gmail_mcp()])
+                .pop()
                 .unwrap()
         };
-        let g = fact("gmail");
+        let g = gmail();
         assert_eq!(
             (g["signs_in"].clone(), g["pastes"].clone()),
             (json!(false), json!(false)),
@@ -6460,16 +6467,16 @@ mod tests {
         let kept = crate::ponto_device::app_secret(&home, "google-workspace");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, "GOCSPX-op-secret\n").unwrap();
-        for id in ["gmail", "google-drive", "google-calendar"] {
-            let g = fact(id);
-            assert_eq!(
-                (g["signs_in"].clone(), g["sign_in"].clone()),
-                (json!(true), json!("code")),
-                "{g}"
-            );
-            assert!(!g.to_string().contains("GOCSPX"), "{g}");
-        }
-        let linear = fact("linear");
+        let g = gmail();
+        assert_eq!(
+            (g["signs_in"].clone(), g["sign_in"].clone()),
+            (json!(true), json!("code")),
+            "{g}"
+        );
+        assert!(!g.to_string().contains("GOCSPX"), "{g}");
+        let facts = catalog_facts(&home, &yuki());
+        assert!(facts.iter().all(|f| f["id"] != "gmail"));
+        let linear = facts.iter().find(|f| f["id"] == "linear").unwrap();
         assert_eq!(linear["register"], json!(null), "{linear}");
     }
 

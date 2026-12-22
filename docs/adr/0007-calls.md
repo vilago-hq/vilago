@@ -17,10 +17,12 @@ The evidence comes in three grades and they differ sharply, so each claim below
 is one of them:
 
 - **Read here** — everything about dc-core is read from the pinned source at
-  `~/src/deltachat-core-rust`, release `v2.63.0` (`de6f469`), cited by file
-  and line. Re-anchored 2026-10-09 from `322dd11` (`2.60.0-dev`): the lines
-  moved and the code they cite did not. It is what the code does, not what a
-  release note says.
+  `~/src/deltachat-core-rust`, release `v2.72.0` (`7411de1`), cited by file
+  and line. Re-anchored 2026-12-19 from `de6f469` (`v2.63.0`; before that
+  `322dd11`, `2.60.0-dev`): the lines moved and the code they cite did not.
+  Two cites that had not pointed at their function (`who_can_call_me`,
+  `ice_servers`) now do. It is what the code does, not what a release note
+  says.
 - **Vendor-documented** — everything about the realtime API is OpenAI's own
   documentation, read 2026-09-18. Nobody here has run a line of it.
 - **Was assumed, now measured** — the one thing the whole design rested on,
@@ -43,32 +45,32 @@ What is missing is only that nothing answers.
 
 `src/calls.rs` sends three kinds of message and stores two opaque strings:
 
-- `place_outgoing_call(chat_id, place_call_info, has_video_initially)` (`:195`)
+- `place_outgoing_call(chat_id, place_call_info, has_video_initially)` (`:234`)
   sends a `Viewtype::Call` message carrying `place_call_info` in
   `Param::WebrtcRoom`.
-- `accept_incoming_call(call_id, accept_call_info)` (`:231`) sends a hidden
+- `accept_incoming_call(call_id, accept_call_info)` (`:270`) sends a hidden
   `CallAccepted` message quoting the call, carrying `accept_call_info` in
   `Param::WebrtcAccepted`.
-- `end_call(call_id)` (`:274`) sends `CallEnded`.
+- `end_call(call_id)` (`:313`) sends `CallEnded`.
 
 The strings are never parsed. dc-core rings, times out, and tracks state; the
 peer connection belongs to whoever is at each end. Both strings arrive intact in
 the events: `IncomingCall` carries `place_call_info` and `has_video`
-(`src/events/payload.rs:403`), `OutgoingCallAccepted` carries
-`accept_call_info` (`:415`).
+(`src/events/payload.rs:402`), `OutgoingCallAccepted` carries
+`accept_call_info` (`:424`).
 
 Four constraints come with it, all read rather than assumed:
 
-- **1:1 only.** `ensure!(chat.typ == Chattype::Single)` (`src/calls.rs:204`).
+- **1:1 only.** `ensure!(chat.typ == Chattype::Single)` (`src/calls.rs:243`).
   There are no group calls to build against.
 - **A 120-second ring window.** `RINGING_SECONDS` (`:38`), enforced on both
   ends.
-- **`who_can_call_me` gates the event itself** (`:363`, `:796`). Under the
+- **`who_can_call_me` gates the event itself** (`:402`, `:782`). Under the
   default `Contacts`, a contact request produces no `IncomingCall` at all —
   which is the `Blocked::Request` trap in `AGENTS.md` arriving through a new
   door.
 - **TURN credentials come from the chatmail server** over IMAP METADATA, exposed
-  as `ice_servers()` (`:775`), for whichever end needs a relay.
+  as `ice_servers()` (`:746`), for whichever end needs a relay.
 
 **The old Jitsi-style mechanism is gone.** There is no `videochat.rs` and no
 `WebrtcInstance` config in this version; `Param::WebrtcRoom` has been reused for
@@ -425,6 +427,14 @@ with the first of them:
   with `call_person`, when one of these holds:
   - the person's own message there started the turn
     (`ToolCtx::their_message_here`);
+  - **Amended 2026-12-21 (#2308).** The person handed this agent a task
+    themselves, or one of their other agents handed it over in response
+    to their own message, ring note or call in that agent's one-to-one,
+    or the agent raised it for itself on those words. This includes tasks
+    raised after hangup. The harness marks the
+    creation or move that handed the task over. A second hand-off needs
+    the person to ask again. A job, a work turn, a group or an envoy
+    cannot pass on that permission.
   - a job they set up fired the turn, in any room (#935 1b). **Amended
     2026-10-31 (#1045; Yuki, 2026-10-13: "drop it for jobs"):** this read
     "a job they set up with `may_call`". Whether a job's turn rings is now
@@ -437,7 +447,7 @@ with the first of them:
 
   Their message in a group rings nobody: they ask in the one-to-one.
 - **The count:** `calls.jsonl` (`vilago_core::callrequests`) holds:
-  - every call asked for;
+  - every call asked for, including the task id when a task asked for it;
   - claimed before it rings (#878);
   - placed, with the `sent` line naming the call's message;
   - or refused, with why.
@@ -450,7 +460,9 @@ with the first of them:
     to say it instead, and the harness, checking again as it rings, sends
     the brief with why;
   - a call the person asks for in person, now, is exempt from quiet hours
-    and the cap, and still counted.
+    and the cap, and still counted. A task qualifies for that exemption
+    when its work turn starts within ten minutes of the hand-off. A later
+    start keeps the request subject to quiet hours and the daily cap.
 - **A task's "call me when it is done"** (#935 piece 3): the person asks
   for it in their one-to-one, as the agent raises the row (`take_on` and
   `assign_task`, `call_when_done`; kept on `ForWhom::Person`, never handed
@@ -476,7 +488,7 @@ with the first of them:
 - **Nobody else, yet.** §8's disclosure argument returns the moment a call
   reaches someone who did not set this up, and dc-core rings only a callee
   whose chat with the agent is accepted (`WhoCanCallMe::Contacts`,
-  `calls.rs:363`).
+  `calls.rs:402`).
 
 The section as it stood:
 
@@ -637,7 +649,7 @@ the only ones that can end the ADR.
    step inherits both. It was planned against a *throwaway* account and run
    against `yuki/j2`, reused, which was cheaper and no less valid. And it was
    planned as a live capture, which is why it stopped the harness: the offer is
-   stored in the message's `param` (`src/mimeparser.rs:784`), so **step 1 is a
+   stored in the message's `param` (`src/mimeparser.rs:767`), so **step 1 is a
    database read and needs no downtime at all**. `spikes/calls/` listens for the
    live event, which is what step 2 needs and what step 1 did not.
 2. ~~**Relay and accept, nothing else.**~~ **DONE, AND IT ANSWERED NO**
@@ -722,3 +734,38 @@ person will notice after the first long conversation.
 Store audio. Support group calls, which dc-core does not have. Let an agent
 ring anybody but its own person (§6). Build any call UI, since the client
 already has one. Put a turn-taking policy inside the audio path.
+
+## Addendum, 2026-12-20 — GPT-Live by default (#2216, #2263)
+
+Calls use `gpt-live-1.2` by default. Live can receive the caller's camera
+and delegates lookups and camera questions to `gpt-6-luna` unless
+`[realtime].backend_model` names another model. The session explicitly
+requests `store: false` (#2259). Vendor retention rules still apply.
+
+Setup checks a new OpenAI key against `GET /v1/models/gpt-live-1.2` and
+saves `backend: "openai-live"` alongside the model. Only a 404 allows a
+second check, for `gpt-realtime-2.1`. If it succeeds the key is saved
+on that model with no backend, and the last screen says voice only.
+Replace checks and keeps the saved model and backend. The OpenAI row
+shows the saved call mode.
+
+At boot, under the providers lock, replay `providers.jsonl`. For each
+person's current call key on exactly `gpt-realtime-2.1` with no backend,
+append a `replaced` event changing only the model and backend to Live.
+Sync the events before writing `$VILAGO_HOME/call-keys-live-v1.done`,
+including on an empty install. An interrupted run can finish on restart
+because already moved keys no longer qualify. Keep the marker on rollback.
+The harness never edits `config.toml`. Its default applies only when
+`[realtime].model` is absent.
+
+Only a 403 or 404 on the Live offer permits one retry, with a fresh
+`gpt-realtime-2.1` voice session. The record and cost use the model that
+answered. A connected call gets one line in chat explaining the change.
+The saved key stays on Live. A bad key, server error, timeout or invalid
+answer fails the call.
+
+For a lasting rollback, stop the harness and append a `replaced` event
+for the same person and provider with `model: "gpt-realtime-2.1"` and
+no `backend`. Preserve the other fields and restart. Setup's Replace
+will keep that choice when rotating the key. For an install key, set
+`[realtime].model` explicitly and remove any Live backend override.

@@ -1421,14 +1421,18 @@ test('Day opens on the picked day, not on a month only browsed to', () => {
   setPick(run);
   assert.ok(pickOpen(run, 'day').includes('October 2026'), run.text());
 });
-test('Time after 23:00 suggests midnight tomorrow, not a time already past', () => {
+test('Time at 23:30 offers 00:30 tomorrow and only Set keeps it', () => {
   const run = newDraft([], { now: Date.UTC(2026, 9, 14, 23, 30) });
   pickOpen(run, 'time');
+  onScreen(run, '[data-new-scrim]')[0].onclick();
+  assert.equal(run.ev('NEW.day'), '');
+  assert.equal(run.ev('NEW.at'), '');
+  pickOpen(run, 'time');
   setPick(run);
-  assert.deepEqual(values(run).slice(0, 2), [['day', 'Thu 15'], ['time', '12:00 AM']]);
+  assert.deepEqual(values(run).slice(0, 2), [['day', 'Thu 15'], ['time', '12:30 AM']]);
   typeNew(run, 'call the vet');
   addNew(run);
-  assert.deepEqual(addsSent(run).pop().due, { day: '2026-10-15', at: '00:00' });
+  assert.deepEqual(addsSent(run).pop().due, { day: '2026-10-15', at: '00:30' });
 });
 test('a day in another month says its month on the values line', () => {
   const run = newDraft();

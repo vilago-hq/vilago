@@ -514,7 +514,12 @@ fn private_of(home: &Path, ctx: &ToolCtx) -> bug_reports::Private {
 
 /// **The footer for this agent's report**: vilago's version and commit,
 /// what the agent runs on, and now.
-fn footer_for(home: &Path, cfg: &config::Config, ctx: &ToolCtx) -> String {
+fn footer_for(
+    home: &Path,
+    cfg: &config::Config,
+    ctx: &ToolCtx,
+    style: bug_reports::Footer,
+) -> String {
     let (runtime, model) = vilago_home::state::load_state(home)
         .ok()
         .and_then(|st| crate::agentcard::runtime_of(home, cfg, &st, &ctx.instance).ok())
@@ -525,6 +530,7 @@ fn footer_for(home: &Path, cfg: &config::Config, ctx: &ToolCtx) -> String {
         &runtime,
         &model,
         vilago_core::now(),
+        style,
     )
 }
 
@@ -628,7 +634,15 @@ fn ask_to_file(
                 .join("\n")
         )));
     }
-    let footer = footer_for(home, cfg, ctx);
+    let public_issue = issue.is_none() && repo == bug_reports::ISSUE_REPO;
+    let style = if public_issue {
+        bug_reports::Footer::BugForm {
+            built_from_source: !crate::turn_spawned::in_container(home),
+        }
+    } else {
+        bug_reports::Footer::Plain
+    };
+    let footer = footer_for(home, cfg, ctx, style);
     let Some(c) = github else {
         // **No GitHub connection**: the link, which its person reads in full
         // and files from their own browser. Nothing is asked.
@@ -665,6 +679,11 @@ fn ask_to_file(
                  in the chat under it, as written below with the footer, for them to paste over \
                  the cut."
             )
+        } else if link.contains("&template=bug_report.yml") {
+            format!(
+                "Give them this link in one line. It opens the public bug form on {repo}. \
+                 Ask them to check the installation and Chatmail account choices before submitting."
+            )
         } else {
             format!(
                 "Give them this link in one line: it opens the report on {repo}, ready to read \
@@ -685,6 +704,14 @@ fn ask_to_file(
              (set_up).{whole}\n{link}"
         ));
     };
+    // A browser can show a free-form draft for editing. The API posts
+    // the approved bytes as-is, so ask for a complete draft before the card.
+    if public_issue && bug_reports::sections(body).is_none() {
+        return Err(refused(format!(
+            "Give the body in three sections, each heading on its own line followed by an answer, \
+             in this order:\n### What you did\n### What you expected\n### What happened\n{nothing}"
+        )));
+    }
     // **The limit** (decision 4): three asks in a day, and one card at a
     // time, for this agent of this person's (j2's nit on #2092), checked and
     // asked under one lock, so two calls at once can't both pass.
@@ -990,6 +1017,13 @@ mod end_to_end {
         }
     }
 
+    fn draft(actual: &str) -> String {
+        format!(
+            "### What you did\n\nI opened Setup.\n\n\
+                 ### What you expected\n\nA card.\n\n### What happened\n\n{actual}"
+        )
+    }
+
     /// **With Yuki's GitHub, a report asks on a card that shows all of it, and
     /// is filed on his yes, once** (the plan's section 4): the whole body, a
     /// 19,000-character one, and the footer are on the card, quoted, with what
@@ -1002,11 +1036,10 @@ mod end_to_end {
         let i = install("rb-card").await;
         link_github(&i, "yuki");
         stand_in::set(&i.home, created);
-        let body = format!(
-            "What happened: I tapped Make a signing key and no card came.\n> Can you make it?\n{}\
-             Expected: one answer.",
+        let body = draft(&format!(
+            "I tapped Make a signing key and no card came.\n> Can you make it?\n{}Still nothing.",
             "Steps: open Setup, then tap it.\n".repeat(600)
-        );
+        ));
         assert!(body.chars().count() > 19_000, "{}", body.chars().count());
         let o = call(
             &i,
@@ -1023,14 +1056,6 @@ mod end_to_end {
         };
         assert_eq!(r.repo, "vilago-hq/vilago");
         assert_eq!(r.connection, "github");
-        assert!(r.footer.starts_with("---\nvilago "), "{}", r.footer);
-        assert!(r.footer.contains(env!("VILAGO_COMMIT")), "{}", r.footer);
-        assert!(
-            r.footer.contains("runtime openai-compatible, model m"),
-            "{}",
-            r.footer
-        );
-
         // The card: every line of it, quoted, the footer, the flag and the link.
         let q = vilago_core::Questions::open(&i.home)
             .unwrap()
@@ -1039,6 +1064,28 @@ mod end_to_end {
             .expect("its question")
             .0;
         let card = crate::questions::asking(&i.home, &i.st, &q);
+        assert_eq!(
+            card.body.lines().next(),
+            Some("This goes on Vilago's public issue tracker, where anyone can read it.")
+        );
+
+        assert!(
+            r.footer.starts_with("### Vilago version\n\nvilago "),
+            "{}",
+            r.footer
+        );
+        assert_eq!(
+            r.footer
+                .contains("### How it was installed\n\nBuilt from source"),
+            !crate::turn_spawned::in_container(&i.home)
+        );
+        assert!(r.footer.contains(env!("VILAGO_COMMIT")), "{}", r.footer);
+        assert!(
+            r.footer.contains("runtime openai-compatible, model m"),
+            "{}",
+            r.footer
+        );
+
         for line in body.lines().chain(r.footer.lines()) {
             assert!(
                 card.body.contains(&format!("> {line}")),
@@ -1092,6 +1139,7 @@ mod end_to_end {
             posted["title"],
             "A card never comes after Make a signing key"
         );
+        assert_eq!(posted["body"], format!("{body}\n\n{}", r.footer));
         assert_eq!(posted["body"], r.text().as_str());
         let done = store.unannounced().unwrap();
         assert_eq!(
@@ -1166,7 +1214,7 @@ mod end_to_end {
         let i = install("rb-who").await;
         link_github(&i, "yuki");
         stand_in::set(&i.home, created);
-        let args = json!({"title": "A card never comes", "body": "No card came."});
+        let args = json!({"title": "A card never comes", "body": draft("No card came.")});
         let o = call(
             &i,
             &ConvId("crew-group".into()),
@@ -1205,7 +1253,7 @@ mod end_to_end {
                 &i,
                 &yukis_chat(&i),
                 Requester::Owner,
-                json!({"title": format!("Bug {n}"), "body": "No card came."}),
+                json!({"title": format!("Bug {n}"), "body": draft("No card came.")}),
             )
         };
         let no = |i: &Install| {
@@ -1232,6 +1280,63 @@ mod end_to_end {
             "{}",
             said(&o)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bug_form_gets_the_draft_but_no_guesses_about_a_container() {
+        let i = tokio::time::timeout(std::time::Duration::from_secs(30), install("rb-form"))
+            .await
+            .unwrap();
+        stand_in::set(&i.home, created);
+        let ask = || {
+            call(
+                &i,
+                &yukis_chat(&i),
+                Requester::Owner,
+                json!({"title": "No card", "body": draft("Nothing & no error.")}),
+            )
+        };
+        let o = ask();
+        let link = said(&o).lines().last().unwrap();
+        assert!(link.contains("template=bug_report.yml"), "{link}");
+        assert_eq!(
+            link.contains("&install=Built%20from%20source"),
+            !crate::turn_spawned::in_container(&i.home)
+        );
+        crate::turn_spawned::as_if_in_container(&i.home);
+        let o = ask();
+        let link = said(&o).lines().last().unwrap();
+        assert!(link.contains("template=bug_report.yml"), "{link}");
+        assert!(link.contains(
+            "&steps=I%20opened%20Setup.&expected=A%20card.&actual=Nothing%20%26%20no%20error."
+        ));
+        assert!(link.contains("&version=vilago%20"));
+        assert!(!link.contains("&install=") && !link.contains("&accounts="));
+        assert!(waiting(&i).is_empty() && stand_in::sent(&i.home).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_public_issue_needs_all_three_sections_before_the_card() {
+        let i = tokio::time::timeout(std::time::Duration::from_secs(30), install("rb-sections"))
+            .await
+            .unwrap();
+        link_github(&i, "yuki");
+        stand_in::set(&i.home, created);
+        let o = call(
+            &i,
+            &yukis_chat(&i),
+            Requester::Owner,
+            json!({"title": "No card", "body": "No card came."}),
+        );
+        assert!(matches!(o, Outcome::Refused { .. }), "{o:?}");
+        for heading in [
+            "### What you did",
+            "### What you expected",
+            "### What happened",
+        ] {
+            assert!(said(&o).contains(heading));
+        }
+        assert!(waiting(&i).is_empty() && stand_in::sent(&i.home).is_empty());
     }
 
     /// **With no GitHub connection, a link and no card** (the plan's section
@@ -1288,13 +1393,13 @@ mod end_to_end {
             &i,
             &yukis_chat(&i),
             Requester::Owner,
-            json!({"title": "A card never comes", "body": "Line one.\r\nLine two."}),
+            json!({"title": "A card never comes", "body": draft("Line one.\r\nLine two.")}),
         );
         assert!(matches!(o, Outcome::Ok(_)), "{o:?}");
         let Action::IssueReport(r) = &waiting(&i)[0].what else {
             unreachable!()
         };
-        assert_eq!(r.body, "Line one.\nLine two.");
+        assert_eq!(r.body, draft("Line one.\nLine two."));
     }
 
     /// **Every key chat refuses is refused here too** (j2's review of #2092,
@@ -1444,7 +1549,7 @@ mod end_to_end {
             &i,
             &yukis_chat(&i),
             Requester::Owner,
-            json!({"title": "A card never comes", "body": "No card came."}),
+            json!({"title": "A card never comes", "body": draft("No card came.")}),
         );
         assert!(matches!(o, Outcome::Ok(_)), "{o:?}");
         let w = waiting(&i);
@@ -1480,7 +1585,7 @@ mod end_to_end {
             &i,
             &yukis_chat(&i),
             Requester::Owner,
-            json!({"title": "A card never comes", "body": "No card came."}),
+            json!({"title": "A card never comes", "body": draft("No card came.")}),
         );
         assert!(matches!(o, Outcome::Ok(_)), "{o:?}");
         let w = waiting(&i);
@@ -1548,6 +1653,16 @@ mod end_to_end {
             .expect("shipped");
         assert!(body.contains("\nname: report-a-bug\n"));
         assert!(body.contains("What never goes in"));
+        assert!(body.contains("You notice it yourself"));
+        assert!(body.contains("one short message"));
+        assert!(body.contains("Before the card"));
+        for heading in [
+            "### What you did",
+            "### What you expected",
+            "### What happened",
+        ] {
+            assert!(body.lines().any(|l| l == heading), "{heading}");
+        }
     }
 
     /// The person's GitHub connection, as `report_bug` finds it.

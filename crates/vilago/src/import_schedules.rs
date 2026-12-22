@@ -281,7 +281,6 @@ mod sent_into_a_chat {
             i.person("yuki"),
             "yuki-j1.schedules.yaml",
             EXPORTED.as_bytes(),
-            None,
         )
         .unwrap();
         deltachat::chat::send_msg(i.person("yuki"), dm, &mut m)

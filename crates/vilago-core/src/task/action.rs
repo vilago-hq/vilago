@@ -13,6 +13,7 @@ pub enum Action {
     Decline,
     Fail,
     Reassign,
+    Move,
     Cancel,
     Reopen,
     /// A deleted person's item, back (#1022).
@@ -50,13 +51,14 @@ pub enum Action {
 impl Action {
     /// Every act, in the order a card draws a state's: claim, close, decide,
     /// decline, fail, reassign, cancel, reopen, then the rest.
-    pub const ALL: [Action; 28] = [
+    pub const ALL: [Action; 29] = [
         Action::Claim,
         Action::Close,
         Action::Decide,
         Action::Decline,
         Action::Fail,
         Action::Reassign,
+        Action::Move,
         Action::Cancel,
         Action::Reopen,
         Action::Restore,
@@ -90,6 +92,7 @@ impl Action {
             Action::Decline => "decline",
             Action::Fail => "fail",
             Action::Reassign => "reassign",
+            Action::Move => "move",
             Action::Cancel => "cancel",
             Action::Reopen => "reopen",
             Action::Restore => "restore",

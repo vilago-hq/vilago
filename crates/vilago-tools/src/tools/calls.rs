@@ -6,7 +6,8 @@
 
 use serde_json::{json, Value};
 
-use crate::{refused, Authority, Tool};
+use crate::{refused, Authority, Tool, ToolCtx};
+use vilago_core::{ForWhom, Party, TaskAct, TaskId};
 
 /// The longest `about` may be: one line, said aloud first.
 const ABOUT_MAX: usize = 120;
@@ -15,11 +16,74 @@ const ABOUT_MAX: usize = 120;
 /// instead when nobody picks up.
 const BRIEF_MAX: usize = 2_000;
 
+/// The latest assignment alone can authorize a call (#2308). A claim,
+/// a new note or a restart must never refresh the time of the hand.
+fn hand_at(ctx: &ToolCtx, view: &vilago_core::View, id: &TaskId, hops: usize) -> Option<u64> {
+    let row = view.row(id)?;
+    if row.addressee != ctx.me() || !ctx.tasks.current(row) {
+        return None;
+    }
+    let person = &ctx.instance.human;
+    match &row.for_whom {
+        Some(ForWhom::Person { human, .. }) if human == person => {}
+        None if matches!(&row.poster, Some(Party::Human { human }) if human == person) => {}
+        _ => return None,
+    }
+    let (hand, words) =
+        view.moves()
+            .iter()
+            .rev()
+            .filter(|t| &t.id == id)
+            .find_map(|t| match &t.act {
+                TaskAct::Created {
+                    from_their_words, ..
+                }
+                | TaskAct::Reassigned {
+                    from_their_words, ..
+                } => Some((t, *from_their_words)),
+                _ => None,
+            })?;
+    match (hops, hand.by.as_ref()?) {
+        (0, Party::Human { human }) if human == person => Some(hand.at),
+        // **Raised for itself on their words** (#2308, j2's review): taking a
+        // row on for yourself is no hop, so this is the agent they asked.
+        (0, Party::Agent { instance }) if words && instance == &ctx.instance => Some(hand.at),
+        (1, Party::Agent { instance })
+            if words && &instance.human == person && instance != &ctx.instance =>
+        {
+            Some(hand.at)
+        }
+        _ => None,
+    }
+}
+
+/// A task can carry the person's request after the ten-minute exemption
+/// expires. The agent's own standing permission still applies independently.
+fn asked_on_task(ctx: &ToolCtx, id: &TaskId, person: &str) -> anyhow::Result<bool> {
+    let view = ctx.view()?;
+    let hops = vilago_core::handoffs_since_a_person(view.moves(), id);
+    if let Some(at) = hand_at(ctx, &view, id, hops) {
+        return Ok(ctx.began.checked_sub(at).is_some_and(|age| age <= 10 * 60));
+    }
+    if ctx.may_call {
+        return Ok(false);
+    }
+    let why = if hops > 1 {
+        "This task came to me through more than one agent."
+    } else {
+        "They can ask me directly or through one of their agents in a one-to-one."
+    };
+    Err(refused(format!(
+        "{person} didn't ask for this call themselves. {why} Nothing was rung."
+    )))
+}
+
 pub(crate) fn call_person_tool() -> Tool {
     Tool {
         name: "call_person",
         description: "Ring your person on Delta Chat and tell them something by voice: \
-             when they ask you to call them, from a job they set up to ring them, \
+             when they ask you directly or through one of their agents as a task \
+             handed to you, from a job they set up to ring them, \
              or on your own if they let you. Give `about` -- one line, why you are \
              calling, said first -- and `brief` -- what you are calling to tell \
              them. The harness rings them from your one-to-one right after this \
@@ -28,7 +92,7 @@ pub(crate) fn call_person_tool() -> Tool {
              do not also send it yourself. Unless they asked just now, it never \
              rings in their quiet hours (21:00-08:00) or more than 3 times a day.",
         // **Its own person, and only as they allowed** (#935 1b): their
-        // message in their one-to-one, now; or, with nobody asking, a job they
+        // message, a task they requested, or with nobody asking, a job they
         // set up to ring them, or an agent they let ring them on its own. Not
         // `OwnerInPerson`, which refuses every unattended turn: the handler
         // says which unattended turns may ring, and a call changes nothing
@@ -77,10 +141,11 @@ pub(crate) fn call_person_tool() -> Tool {
             let person = ctx.humans.party_name(&vilago_core::Party::Human {
                 human: ctx.instance.human.clone(),
             });
-            // **Asked here, by them, now** (#935): their own message started
-            // this turn, in their one-to-one with me.
-            let in_person = ctx.their_message_here() && !ctx.unattended;
-            if !in_person {
+            let in_person = if let Some(id) = &ctx.task {
+                asked_on_task(ctx, id, &person)?
+            } else if ctx.their_message_here() && !ctx.unattended {
+                true
+            } else {
                 // A message, but somewhere else: a call would ring them about
                 // a room the call cannot see. They ask in our one-to-one.
                 if ctx.turn.is_message() {
@@ -106,13 +171,12 @@ pub(crate) fn call_person_tool() -> Tool {
                 };
                 if !job && !ctx.may_call {
                     return Err(refused(format!(
-                        "{person} has not asked me to ring them for this. They can ask \
-                         me to call in our one-to-one, set a job up to ring them, or \
-                         let me ring them on my own. Nothing was rung; say it in \
-                         your reply instead."
+                        "{person} didn't ask for this call. They can ask in our one-to-one, \
+                         through one of their agents, or in a job. Nothing was rung."
                     )));
                 }
-            }
+                false
+            };
             let Some(seat) = ctx.humans.seat_of(&ctx.instance) else {
                 return Err(refused(format!(
                     "I have no one-to-one with {person} to ring from. Nothing was rung."
@@ -140,6 +204,7 @@ pub(crate) fn call_person_tool() -> Tool {
                     brief,
                     in_person,
                     written: false,
+                    row: ctx.task.clone(),
                 },
             )?;
             Ok(format!(
@@ -206,8 +271,7 @@ mod tests {
             .is_empty());
     }
 
-    /// **Never unattended, and never for anybody else** (#935): a scheduled
-    /// or work turn, or a stranger's message, rings nobody.
+    /// An unattended message or a stranger's words cannot ask for a call.
     #[test]
     fn a_call_needs_its_person_asking_in_person() {
         let root = root();
@@ -292,6 +356,319 @@ mod tests {
             .unwrap()
             .unsent()
             .unwrap()
+    }
+
+    mod task_calls {
+        use super::*;
+        use vilago_core::{ForWhom, HumanId, NewRow, TaskId, TurnId};
+
+        fn agent(root: &std::path::Path, name: &str) -> ToolCtx {
+            let mut c = ctx_in(root, name, &one_to_one(), Requester::Owner);
+            for (agent, n) in [("j3", 3), ("j5", 5)] {
+                c.humans
+                    .add_instance(&c.instance.human, agent, n, &format!("{agent}@x"));
+            }
+            c
+        }
+
+        fn assign(c: &ToolCtx, to: &str) -> TaskId {
+            let out = Registry::standard().call(
+                c,
+                "assign_task",
+                &json!({
+                    "to": to, "title": "Call the person", "pointer": "call", "verb": "do"
+                }),
+            );
+            let rows = c.tasks.rows().unwrap();
+            assert_eq!(rows.len(), 1, "{}", out.text());
+            rows[0].id.clone()
+        }
+
+        fn work(root: &std::path::Path, name: &str, id: &TaskId) -> ToolCtx {
+            let mut c = agent(root, name);
+            c.task = Some(id.clone());
+            c.turn = TurnId::generated("work");
+            let row = c.tasks.row(id).unwrap().unwrap();
+            c.tasks = c.tasks.working_on(id.clone(), row.handed_seq);
+            c
+        }
+
+        fn ring(c: &ToolCtx) -> Outcome {
+            Registry::standard().call(c, "call_person", &asked())
+        }
+
+        fn rings_now(c: &ToolCtx) {
+            let out = ring(c);
+            let calls = waiting(&c.home);
+            assert_eq!(calls.len(), 1, "{}", out.text());
+            assert!(calls[0].asked.in_person);
+            assert_eq!(calls[0].asked_by, c.instance.agent);
+            assert_eq!(Some(&calls[0].conv), c.humans.seat_of(&c.instance).as_ref());
+            let log = std::fs::read_to_string(c.home.join("calls.jsonl")).unwrap();
+            let line: Value = serde_json::from_str(log.lines().next_back().unwrap()).unwrap();
+            assert_eq!(line["row"], c.task.as_ref().unwrap().0);
+            assert_eq!(line["event"], "requested");
+        }
+
+        fn denied(c: &ToolCtx, why: &str) {
+            let out = ring(c);
+            assert!(
+                matches!(&out, Outcome::Refused { reason } if reason.contains(why)),
+                "{out:?}"
+            );
+            assert!(waiting(&c.home).is_empty());
+        }
+
+        #[test]
+        fn one_hand_from_their_message_or_ring_note() {
+            for turn in [TurnId::message("m"), TurnId::pebble("echo")] {
+                let root = root();
+                let mut c = agent(&root, "j1");
+                c.turn = turn;
+                let id = assign(&c, "j3");
+                rings_now(&work(&root, "j3", &id));
+            }
+        }
+
+        #[test]
+        fn one_hand_from_the_call_or_its_rows_step() {
+            let root = root();
+            let mut c = agent(&root, "j1");
+            c.turn = TurnId::call();
+            assert!(!c.their_message_here());
+            let id = assign(&c, "j3");
+            rings_now(&work(&root, "j3", &id));
+        }
+
+        #[test]
+        fn a_task_the_person_gave_the_agent_directly() {
+            for own_item in [true, false] {
+                let root = root();
+                let c = agent(&root, "j3");
+                let row = c
+                    .tasks
+                    .create(NewRow {
+                        by: Some(Party::Human {
+                            human: c.instance.human.clone(),
+                        }),
+                        to: c.me(),
+                        for_whom: (!own_item).then(|| c.for_whom()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                rings_now(&work(&root, "j3", &row.id));
+            }
+        }
+
+        fn move_row(c: &ToolCtx, id: &TaskId, to: &str) {
+            let out = Registry::standard().call(
+                c,
+                "task_act",
+                &json!({
+                    "id": id.0, "act": "move", "to": to, "note": "Please place the call"
+                }),
+            );
+            assert_eq!(
+                c.tasks.row(id).unwrap().unwrap().addressee,
+                c.resolve(to).unwrap(),
+                "{}",
+                out.text()
+            );
+        }
+
+        #[test]
+        fn the_latest_hand_counts_and_a_second_agent_cannot_pass_it_on() {
+            let root = root();
+            let c = agent(&root, "j1");
+            let id = assign(&c, "j3");
+            let mut next = agent(&root, "j3");
+            next.conv = next.humans.seat_of(&next.instance).unwrap();
+            move_row(&next, &id, "j5");
+            assert!(matches!(
+                c.tasks.history(&id).unwrap().last().unwrap().act,
+                vilago_core::TaskAct::Reassigned {
+                    from_their_words: true,
+                    ..
+                }
+            ));
+            denied(&work(&root, "j5", &id), "more than one agent");
+        }
+
+        /// The person asks an agent, in a message or on a call, to ring them
+        /// later, and its turn raises that task for itself (#2308; 21 Dec: a
+        /// call's rows step gave the agent its own "call me back" task).
+        #[test]
+        fn their_words_can_give_the_same_agent_a_task_to_call() {
+            for turn in [TurnId::message("m"), TurnId::pebble("echo"), TurnId::call()] {
+                let root = root();
+                let mut c = agent(&root, "j1");
+                c.turn = turn;
+                let id = assign(&c, "j1");
+                rings_now(&work(&root, "j1", &id));
+            }
+        }
+
+        /// But its own task from a turn the person didn't start rings nobody.
+        #[test]
+        fn a_task_the_agent_gave_itself_from_a_work_turn_cannot_ring() {
+            let root = root();
+            let mut c = agent(&root, "j1");
+            c.turn = TurnId::generated("work");
+            let id = assign(&c, "j1");
+            denied(&work(&root, "j1", &id), "didn't ask");
+        }
+
+        #[test]
+        fn their_words_can_move_a_self_assignment_once() {
+            let root = root();
+            let mut c = agent(&root, "j1");
+            c.turn = TurnId::generated("work");
+            let id = assign(&c, "j1");
+            c.turn = TurnId::message("move");
+            move_row(&c, &id, "j3");
+            rings_now(&work(&root, "j3", &id));
+        }
+
+        #[test]
+        fn an_old_turn_cannot_use_a_new_hand_back_to_the_same_agent() {
+            let root = root();
+            let c = agent(&root, "j1");
+            let id = assign(&c, "j3");
+            let old = work(&root, "j3", &id);
+            let person = Party::Human {
+                human: c.instance.human.clone(),
+            };
+            for to in ["j5", "j3"] {
+                c.tasks
+                    .append(
+                        &id,
+                        &c.conv,
+                        Some(person.clone()),
+                        vilago_core::TaskAct::reassigned(c.resolve(to).unwrap()),
+                    )
+                    .unwrap();
+            }
+            denied(&old, "didn't ask");
+            rings_now(&work(&root, "j3", &id));
+        }
+
+        #[test]
+        fn a_move_in_a_work_turn_cannot_inherit_the_first_ask() {
+            let root = root();
+            let c = agent(&root, "j1");
+            let id = assign(&c, "j1");
+            move_row(&work(&root, "j1", &id), &id, "j3");
+            denied(&work(&root, "j3", &id), "didn't ask");
+        }
+
+        #[test]
+        fn other_turns_cannot_claim_their_words() {
+            for case in ["job", "work", "group", "unattended", "envoy", "visitor"] {
+                let root = root();
+                let mut c = agent(&root, "j1");
+                match case {
+                    "job" => c = fired(c, &vilago_core::ScheduleId("s1".into())),
+                    "work" => c.turn = TurnId::generated("work"),
+                    "group" => c.conv = ConvId("room1".into()),
+                    "unattended" => c.unattended = true,
+                    "envoy" => {
+                        c.conv = ConvId("room1".into());
+                        c.humans
+                            .instances
+                            .iter_mut()
+                            .find(|i| i.agent.0 == "j1")
+                            .unwrap()
+                            .kind = vilago_core::AgentKind::Envoy;
+                    }
+                    _ => {
+                        c.asked_by = Some(vilago_core::AskedBy {
+                            key: "visitor".into(),
+                            name: "visitor".into(),
+                        })
+                    }
+                }
+                let id = assign(&c, "j3");
+                assert!(
+                    matches!(
+                        c.tasks.history(&id).unwrap()[0].act,
+                        vilago_core::TaskAct::Created {
+                            from_their_words: false,
+                            ..
+                        }
+                    ),
+                    "{case}"
+                );
+                denied(&work(&root, "j3", &id), "didn't ask");
+            }
+        }
+
+        #[test]
+        fn another_person_or_their_agent_cannot_ask() {
+            for other_poster in [false, true] {
+                let root = root();
+                let c = agent(&root, "j3");
+                let other = HumanId("p2".into());
+                let mut row = NewRow {
+                    by: Some(Party::Human {
+                        human: c.instance.human.clone(),
+                    }),
+                    to: c.me(),
+                    for_whom: Some(ForWhom::Person {
+                        human: other,
+                        unattended: false,
+                        call_when_done: false,
+                    }),
+                    ..Default::default()
+                };
+                if other_poster {
+                    row.for_whom = Some(c.for_whom());
+                    row.by = Some(Party::Agent {
+                        instance: InstanceKey::new("p2", "m1"),
+                    });
+                    row.from_their_words = true;
+                }
+                let made = c.tasks.create(row).unwrap();
+                denied(&work(&root, "j3", &made.id), "didn't ask");
+            }
+        }
+
+        #[test]
+        fn ten_minutes_from_hand_to_turn_start_then_quiet_hours_and_cap() {
+            let root = root();
+            let c = agent(&root, "j1");
+            let id = assign(&c, "j3");
+            let mut worker = work(&root, "j3", &id);
+            let hand = c.tasks.history(&id).unwrap()[0].at;
+            let zone = |hour| {
+                vilago_core::Zones::open(&root)
+                    .set(&c.instance.human, &a_zone_at(hour), vilago_core::now())
+                    .unwrap()
+            };
+            zone(22);
+            worker.began = hand + 601;
+            let out = ring(&worker);
+            assert!(
+                out.text().contains("inside their quiet hours"),
+                "{}",
+                out.text()
+            );
+            assert!(waiting(&root).is_empty());
+            zone(10);
+            let calls = vilago_core::callrequests::CallRequests::open(&root).unwrap();
+            for n in 1..=3 {
+                let out = ring(&worker);
+                let pending = waiting(&root);
+                assert_eq!(pending.len(), 1, "call {n}: {}", out.text());
+                assert!(!pending[0].asked.in_person);
+                calls.claim(pending[0].seq).unwrap();
+                calls.placed(pending[0].seq, 1, n).unwrap();
+            }
+            assert!(ring(&worker)
+                .text()
+                .contains("already rung them 3 times today"));
+            worker.began = hand + 600;
+            rings_now(&worker);
+        }
     }
 
     /// **Any job of Yuki's may ring him, from his one-to-one** (#1045; Yuki,
@@ -416,6 +793,7 @@ mod tests {
                         brief: "b".into(),
                         in_person: true,
                         written: false,
+                        row: None,
                     },
                 )
                 .unwrap();

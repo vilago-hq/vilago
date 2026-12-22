@@ -1716,6 +1716,7 @@ mod the_default {
             kind: "openai-compatible".into(),
             base_url: "https://openrouter.ai/api/v1".into(),
             model: model.into(),
+            backend: None,
             keyless: false,
             context: None,
         }
@@ -1818,7 +1819,7 @@ mod the_default {
             .add(&h("yuki"), "claude-yuki", Added::claude("sonnet"), 10)
             .unwrap();
         store
-            .add(&h("yuki"), "openai-yuki", router("gpt-realtime-2.1"), 20)
+            .add(&h("yuki"), "openai-yuki", router("gpt-live-1.2"), 20)
             .unwrap();
         assert_eq!(
             default_of(&home, &cfg, &st, "sam").as_deref(),

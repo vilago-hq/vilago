@@ -235,6 +235,12 @@ async fn queue_with(
         crate::updating::hold_message(home, inst.account, msg_id.to_u32());
         return tokio::spawn(async {});
     }
+    // **Not for an agent its person paused** (#2214): kept before the walk
+    // claims it, and answered -- with what else came -- once it is resumed.
+    // One resumed for its file is one that was already taken.
+    if resume.is_none() && crate::paused::is_paused_in(home, &st.registry, &inst.key()) {
+        return crate::paused::hold(home, ctx, &st.registry, inst, chat_id, msg_id).await;
+    }
     // **Its place in the order messages arrived** (#1898), before anything
     // is awaited: the loop hands messages on one at a time.
     let arrived = ARRIVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -540,6 +546,25 @@ pub(crate) async fn queue_what_was_held(
     queue_again(home, accts, st, queues, lanes, held, why).await
 }
 
+/// **Queue what a pause kept, for the agents that answer now** (#2214):
+/// each message goes into its room's queue oldest first, so a chat's run of
+/// them is one burst and gets one answer. Nothing for an agent that is still
+/// paused.
+pub(crate) async fn queue_what_was_held_while_paused(
+    home: &Path,
+    accts: &AccountMap,
+    st: &std::sync::Arc<State>,
+    queues: &Queues,
+    lanes: &Lanes,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let held = crate::paused::take_for_resumed(home, st);
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let why = "its agent was paused, and is answering again";
+    queue_again(home, accts, st, queues, lanes, held, why).await
+}
+
 /// **Try once more what this process handed back a minute ago** (#697): each
 /// message whose retry [`crate::work::retries_due`] says is due at `now` goes
 /// into its room's queue as boot's do. It stays in `redo.json` until it is
@@ -679,6 +704,16 @@ pub(crate) async fn fire_held(
             );
             continue;
         };
+        // **Not for an agent its person paused** (#2214): the held run's
+        // slot was spent when it was held, so it is dropped.
+        if crate::paused::is_paused_in(home, &st.registry, &inst.key()) {
+            println!(
+                "vilago: held job {} is not run: {} is paused",
+                s.id.0,
+                inst.key()
+            );
+            continue;
+        }
         let grpid = if s.conv.is_direct() {
             ""
         } else {
@@ -744,6 +779,34 @@ pub(crate) async fn fire_due(
         }
         return;
     };
+    // **Not for an agent its person paused** (#2214): a recurring job
+    // takes its next slot, and a one-time one that fell due is recorded as
+    // missed. Nothing is said in the room.
+    if crate::paused::is_paused_in(home, &st.registry, &inst.key()) {
+        println!(
+            "vilago: scheduled job {} is due but {} is paused; skipped",
+            s.id.0,
+            inst.key()
+        );
+        if let Ok(store) = vilago_core::Schedules::open(home) {
+            let spent = if s.recurring {
+                store.fired(&s.id, now)
+            } else {
+                store.missed(
+                    &s.id,
+                    now,
+                    &format!("{} was paused", st.registry.shown(&inst.agent)),
+                )
+            };
+            if let Err(e) = spent {
+                eprintln!(
+                    "vilago: could not record that {} was skipped: {e:#}",
+                    s.id.0
+                );
+            }
+        }
+        return;
+    }
     let grpid = if s.conv.is_direct() {
         ""
     } else {

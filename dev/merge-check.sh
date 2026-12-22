@@ -2,7 +2,7 @@
 # merge-check.sh -- the checks deploy runs around every merge, as one script
 # that passes or fails (#2163).
 #
-#   dev/merge-check.sh review <PR> <head>            before the gate, no build
+#   dev/merge-check.sh review <PR> <head>            before the gate, licences only
 #   dev/merge-check.sh merge <PR> <head> <gate-log>  the merge itself
 #   dev/merge-check.sh cleanup <PR>                  after the merge
 #   dev/merge-check.sh after-window <build|base>     after each 03:00 / 15:00 window
@@ -65,8 +65,9 @@
 #   MC_DISK_MAX       the most `/` may be used, in percent (85)
 #   MC_DISK_PATH      the folder `df` asks about (/)
 #
-# Needs bash, git (2.38 or later), gh, jq, awk and GNU date and coreutils. Tested without a network by dev/merge-check-test.sh, which answers gh
-# from canned JSON.
+# Needs bash, git (2.38 or later), gh, jq, awk and GNU date and coreutils.
+# Review and merge need Docker with buildx. dev/merge-check-test.sh runs
+# without a network, with a stub Docker and canned answers from gh.
 
 set -u -o pipefail
 LC_ALL=C
@@ -262,7 +263,7 @@ need_tree() {
   return 0
 }
 
-# ---- the checks that need no build ------------------------------------------
+# ---- checks before the gate ------------------------------------------
 
 # 1. The base is main, and the PR head is the one named.
 check_base_and_head() {
@@ -543,7 +544,9 @@ check_statics_kept() {
         fi
       fi
     done
-  done < <(g diff --name-only --no-renames "$MAIN" "$TREE")
+  # **Without the deleted files** (#2306): the diff lists them, the merged tree
+  # no longer has them, and a deleted file can't add a static.
+  done < <(g diff --name-only --no-renames --diff-filter=d "$MAIN" "$TREE")
   if [ "${#bad[@]}" -gt 0 ]; then
     fail statics-kept "not on KEPT in crates/vilago/src/statics_tests.rs: ${bad[*]}"
     return
@@ -911,6 +914,27 @@ check_deny_regex() {
   fi
 }
 
+# 8. Build only the image's licence stage, on exactly the tree being reviewed.
+# The archive contains neither a checkout's uncommitted files nor its .git.
+# BuildKit can reuse that stage at merge if the tree hasn't changed. No image
+# is loaded or published. A failure here cannot be accepted with MC_ACCEPT.
+check_licences() {
+  local context=$TMPD/source.tar log=$TMPD/licences.log
+  need_tree licences || return
+  if ! g archive --format=tar "$TREE" >"$context"; then
+    fail_hard licences "could not archive the merged tree"
+    return
+  fi
+  if ! timeout 600 docker buildx build --platform linux/amd64 --progress=plain \
+      --target licenses --output=type=cacheonly -f deploy/Containerfile - \
+      <"$context" >"$log" 2>&1; then
+    tail -n 40 "$log" >&2
+    fail_hard licences "the image's licence stage failed on $TREE (see above)"
+    return
+  fi
+  pass licences "$TREE"
+}
+
 run_review() {
   PRJSON=""
   MAIN=""
@@ -926,6 +950,10 @@ run_review() {
   check_card_version
   check_closes_no_issues
   check_nothing_private
+  # Don't give Docker a tree that failed the earlier checks.
+  if [ "$FAILS" -eq 0 ]; then
+    check_licences
+  fi
 }
 
 # ---- the gate's log ----------------------------------------------------------

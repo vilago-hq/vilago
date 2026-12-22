@@ -129,6 +129,10 @@ pub struct Config {
     /// Absent means the built-in repo, vilago's public `vilago-hq/vilago`.
     #[serde(default)]
     pub issues: Option<IssuesSection>,
+    /// **How many work turns run at once** (#2256). See [`WorkSection`].
+    /// Absent means `mode = "slots"` with every default (#2256 PR 5).
+    #[serde(default)]
+    pub work: Option<WorkSection>,
     /// **Toolchain directories a command may reach**, each granted read-only
     /// and put on the PATH of anything the harness runs.
     ///
@@ -506,6 +510,26 @@ pub struct Realtime {
     /// mid-call.
     #[serde(default)]
     pub key_from: Option<String>,
+    /// GPT-Live uses `openai-live` by default. The older voice-only
+    /// model uses `openai-realtime` (#2216).
+    ///
+    /// Overrides the model prefix. Accepted since #2226, so remove any
+    /// hand-set fields before rolling back past that build.
+    #[serde(default)]
+    pub backend: Option<vilago_core::calls::CallBackend>,
+    /// **The model a backend hands tool calls and the camera to** (#2216):
+    /// GPT-Live uses this for Responses delegation with either source
+    /// of the call key. Defaults to gpt-6-luna. Realtime ignores it.
+    ///
+    /// [Standard prices](https://developers.openai.com/api/docs/pricing)
+    /// on 2026-12-20 in USD per million tokens, separate from voice time.
+    ///
+    /// | Model | Context | Input | Cached input | Output |
+    /// | --- | --- | ---: | ---: | ---: |
+    /// | gpt-6-luna | short | 0.10 | 0.01 | 0.50 |
+    /// | gpt-6-luna | long | 0.20 | 0.02 | 0.75 |
+    #[serde(default)]
+    pub backend_model: Option<String>,
 }
 
 /// **Where a rows step goes when `[rows]` applies to it** (#544): the
@@ -679,6 +703,99 @@ pub struct IssuesSection {
     pub repo: Option<String>,
 }
 
+/// **`[work]`: how many work turns run at once** (#2256; D2 of
+/// `docs/designs/2026-12-20-several-work-turns.md`). The operator's, for
+/// the whole install. Every key is optional.
+///
+/// ```toml
+/// [work]
+/// mode = "slots"          # or "per-chat", the rollback
+/// install_at_once = 8     # every work turn on the install: 1 to 32
+/// login_at_once = 6       # work turns on one provider entry: 1 to 16
+/// taper = "02:00-03:45"   # its operator's time; caps are lowered then. Or "none"
+/// ```
+///
+/// **`"slots"` is the default since #2256's PR 5**: each agent runs up to 3
+/// work turns across its chats, several in one chat too, within the
+/// install's and each login's caps. **The 3 is nobody's setting** (the owner,
+/// 20 Dec 22:57 PT): it's `work::slots::AT_ONCE`, the same for every agent,
+/// so `at_once` and `[work.agents]` are refused here. **`"per-chat"` is the rollback**, the
+/// lanes' behaviour: one row at a time per (agent, chat), with no cross-chat
+/// cap, no install cap and no login cap; the other keys are read and
+/// checked, and act only at `"slots"`. With no `install_at_once`, it comes
+/// from the machine's memory (`work::slots::install_default`).
+///
+/// **The taper** (D7) is `"02:00-03:45"` when the key is absent, the run-up
+/// to the nightly update and its window, in the time zone of the person who
+/// runs the install; `"none"` is no taper. `vilago setup` writes `"none"`
+/// into a config it makes new: a new install has no nightly update to make
+/// room for.
+///
+/// **Rollback:** a binary from before #2256 refuses the section, so take it
+/// out first.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSection {
+    #[serde(default)]
+    pub mode: WorkMode,
+    #[serde(default)]
+    pub install_at_once: Option<u32>,
+    #[serde(default)]
+    pub login_at_once: Option<u32>,
+    #[serde(default)]
+    pub taper: Option<String>,
+}
+
+/// **`[work] mode`** (#2256, D2).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkMode {
+    /// The lanes': one row at a time per (agent, chat), chats side by side.
+    /// The rollback.
+    PerChat,
+    /// The design's caps: per agent across chats, per install, per login.
+    /// The default since #2256's PR 5.
+    #[default]
+    Slots,
+}
+
+/// **`[work] taper` that means no taper** (#2256 PR 5).
+pub const NO_TAPER: &str = "none";
+
+/// **A `[work] taper` as minutes after local midnight**, from and to:
+/// `"HH:MM-HH:MM"`, which may run past midnight. The same time twice is
+/// refused: it would be a taper of nothing, or of the whole day.
+pub fn taper_minutes(span: &str) -> Result<(u16, u16)> {
+    let minute = |t: &str| -> Option<u16> {
+        let (h, m) = t.trim().split_once(':')?;
+        let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+        (h < 24 && m < 60 && t.trim().len() == 5).then_some(h * 60 + m)
+    };
+    let parsed = span
+        .split_once('-')
+        .and_then(|(a, b)| Some((minute(a)?, minute(b)?)));
+    match parsed {
+        Some((a, b)) if a != b => Ok((a, b)),
+        _ => bail!("[work] taper {span:?} isn't a span of local time, such as \"02:00-03:45\""),
+    }
+}
+
+impl WorkSection {
+    /// Each number in its range, and the taper readable.
+    fn validate(&self) -> Result<()> {
+        if let Some(n) = self.install_at_once.filter(|n| !(1..=32).contains(n)) {
+            bail!("[work] install_at_once is {n}: give 1 to 32");
+        }
+        if let Some(n) = self.login_at_once.filter(|n| !(1..=16).contains(n)) {
+            bail!("[work] login_at_once is {n}: give 1 to 16");
+        }
+        if let Some(t) = self.taper.as_deref().filter(|t| *t != NO_TAPER) {
+            taper_minutes(t)?;
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     /// **The repo bugs in vilago are reported to** (#2078): `[issues] repo`,
     /// or the built-in one.
@@ -781,7 +898,7 @@ fn default_realtime_url() -> String {
 }
 
 fn default_realtime_model() -> String {
-    "gpt-realtime-2.1".into()
+    "gpt-live-1.2".into()
 }
 
 impl Config {
@@ -1039,6 +1156,9 @@ impl Config {
                 ),
             }
         }
+        if let Some(w) = &self.work {
+            w.validate()?;
+        }
         for (agent, want) in &self.agents {
             if !self.providers.contains_key(want) {
                 bail!(
@@ -1290,6 +1410,54 @@ model = "claude-sonnet-5"
         let c: Config = toml::from_str(include_str!("../../../deploy/config.toml.example"))
             .expect("the example config parses");
         assert!(c.proxy_on());
+    }
+
+    /// **`[work]` is read and checked** (#2256, D2): no section is
+    /// `"slots"` (PR 5); each cap in its range; a taper is a span of local
+    /// time, or `"none"`. **`at_once` and `[work.agents]` are refused**:
+    /// every agent's cap is 3, and nobody sets it (the owner, 20 Dec 22:57).
+    #[test]
+    fn the_work_section_is_read_and_checked() {
+        assert_eq!(parsed().work, None);
+        let with = |w: &str| -> Result<Config> {
+            let c: Config = toml::from_str(&format!("{SAMPLE}\n[work]\n{w}\n"))?;
+            c.validate()?;
+            Ok(c)
+        };
+        let c = with(
+            "mode = \"slots\"\ninstall_at_once = 8\nlogin_at_once = 6\n\
+             taper = \"02:00-03:45\"",
+        )
+        .unwrap();
+        let w = c.work.unwrap();
+        assert_eq!(w.mode, WorkMode::Slots);
+        assert_eq!((w.install_at_once, w.login_at_once), (Some(8), Some(6)));
+        assert_eq!(WorkSection::default().mode, WorkMode::Slots);
+        assert_eq!(
+            with("mode = \"per-chat\"\ntaper = \"none\"")
+                .unwrap()
+                .work
+                .unwrap()
+                .mode,
+            WorkMode::PerChat
+        );
+        for bad in [
+            "at_once = 3",
+            "at_once = 2",
+            "[work.agents]\nj1 = 1",
+            "[work.agents]\n\"yuki/j1\" = 3",
+            "install_at_once = 0",
+            "install_at_once = 33",
+            "login_at_once = 17",
+            "taper = \"2:00-03:45\"",
+            "taper = \"02:00-02:00\"",
+            "taper = \"02:00\"",
+            "mode = \"lanes\"",
+            "at_onse = 2",
+        ] {
+            assert!(with(bad).is_err(), "{bad:?} was let through");
+        }
+        assert_eq!(taper_minutes("23:30-00:30").unwrap(), (1410, 30));
     }
 
     #[test]
@@ -1941,5 +2109,54 @@ mod a_borrowed_key_stays_at_its_address {
         let e = format!("{:#}", pointed.realtime_vendor(&home).unwrap_err());
         assert!(e.contains("key to https://api.openai.com/v1"), "{e}");
         assert!(!e.contains("sk-or-test"), "the key is in the refusal: {e}");
+    }
+}
+
+#[cfg(test)]
+mod the_call_backend {
+    use super::*;
+
+    #[test]
+    fn live_unknown_backend_is_refused_by_name_at_load() {
+        let e = toml::from_str::<Config>(
+            "[providers]\n[realtime]\nbackend = 'opneai-live'\nmodel = 'gpt-live-1.2'",
+        )
+        .expect_err("an unknown backend must not silently select either protocol");
+        assert!(e.message().contains("opneai-live"), "{e}");
+    }
+
+    /// Both the call backend and the delegation model load.
+    #[test]
+    fn a_config_naming_the_call_backend_loads() {
+        let c: Config = toml::from_str(
+            "[providers]\n[realtime]\napi_key_file = \"secrets/openai\"\nmodel = \"gpt-live-1.2\"\n\
+             backend = \"openai-live\"\nbackend_model = \"gpt-6-luna\"\n",
+        )
+        .expect("a [realtime] with backend and backend_model loads");
+        let r = c.realtime.expect("its [realtime]");
+        assert_eq!(r.backend, Some(vilago_core::calls::CallBackend::OpenaiLive));
+        assert_eq!(r.backend_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(r.model, "gpt-live-1.2");
+    }
+
+    /// **Absent, as every config written so far has them**: nothing is
+    /// filled in, so nothing is written back.
+    #[test]
+    fn a_config_without_them_reads_as_before() {
+        let c: Config =
+            toml::from_str("[providers]\n[realtime]\napi_key_file = \"secrets/openai\"\n").unwrap();
+        let r = c.realtime.unwrap();
+        assert_eq!((r.backend, r.backend_model), (None, None));
+        assert_eq!(r.model, "gpt-live-1.2");
+    }
+
+    /// **Still strict about anything else** in `[realtime]`: a typo is
+    /// refused, not ignored.
+    #[test]
+    fn an_unknown_key_in_realtime_is_still_refused() {
+        let e = toml::from_str::<Config>("[providers]\n[realtime]\nbakend = \"openai-live\"\n")
+            .map(|_| ())
+            .expect_err("a typo is refused");
+        assert!(format!("{e}").contains("bakend"), "{e}");
     }
 }

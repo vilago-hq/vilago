@@ -318,8 +318,8 @@ const MXR_INSTALL_LOCK: &str = "mxr-install.lock";
 /// **mxr is being installed for `home`**, by this harness or anything else
 /// (#1218): its install lock is held. mise names a version installed while
 /// it is still unpacking it, so a binary there now may be half written, and
-/// isn't checked.
-fn installing(home: &Path) -> bool {
+/// isn't checked. Mail's tick doesn't start the reader meanwhile (#2167).
+pub(crate) fn installing(home: &Path) -> bool {
     let Ok(f) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)

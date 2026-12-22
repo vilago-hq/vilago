@@ -1402,20 +1402,27 @@ const CONFIG_USAGE: &str = "usage: vilago config <check|show|set <key> <value>>"
 /// The `config check` line about pictures: on with which key and model,
 /// `[images]` set but unusable and why, or off, naming the provider whose key
 /// would turn them on when there is one. Names and paths, never a key.
+///
+/// **An `[images]` at OpenAI's address says so** (#2219): it speaks OpenAI's
+/// Images API, and draws with OpenAI's model when it names none.
 fn pictures_line(home: &Path, cfg: &config::Config) -> String {
     match (&cfg.images, cfg.image_client(home)) {
-        (Some(i), Ok(Some(_))) => {
+        (Some(i), Ok(Some(c))) => {
             let key = match (&i.key_from, &i.api_key_file) {
                 (Some(n), _) => format!("provider {n}'s key"),
                 (None, Some(f)) => format!("the key in {}", f.display()),
                 // `image_client` refuses an `[images]` with neither.
                 (None, None) => "no key".into(),
             };
-            let model = i
-                .model
-                .as_deref()
-                .unwrap_or(vilago_core::imagegen::DEFAULT_MODEL);
-            format!("  pictures: on -- {model} at {}, with {key}", i.base_url)
+            let api = match c.wire() {
+                vilago_core::imagegen::Wire::OpenaiImages => " (OpenAI's Images API)",
+                vilago_core::imagegen::Wire::Chat => "",
+            };
+            format!(
+                "  pictures: on -- {} at {}{api}, with {key}",
+                c.model(),
+                i.base_url
+            )
         }
         (_, Err(e)) => format!("  pictures: [images] is set but can't be used: {e:#}"),
         _ => match cfg.picture_key_provider() {
@@ -1423,8 +1430,8 @@ fn pictures_line(home: &Path, cfg: &config::Config) -> String {
                 "  pictures: off -- no [images]. `[images]` with `key_from = \"{n}\"` turns \
                  them on with provider {n}'s key"
             ),
-            None => "  pictures: off -- no [images]. A person's own OpenRouter key added from \
-                     chat still makes pictures for their agents"
+            None => "  pictures: off -- no [images]. A person's own OpenRouter or OpenAI key \
+                     added from chat still makes pictures for their agents"
                 .into(),
         },
     }

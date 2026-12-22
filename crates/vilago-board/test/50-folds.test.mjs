@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { facts, loadCard, asYuki, yukisSeat, EX, ringFacts, BUILT_PAGE, sitesTab, LOGIN_OK,
-  pontoCard, pontoConn, sshConn, setupCard } from './harness.mjs';
+  pontoCard, pontoConn, sshConn, setupCard, routeHash } from './harness.mjs';
 // **The screens the buttons test draws**, as hashes: both tests read this
 // list, so a hash added to the buttons test is counted as drawn without a
 // second list to keep in step (#1706 review).
@@ -26,46 +26,6 @@ const DRAW_HASHES = [
 ];
 
 const registry = () => loadCard([facts([], yukisSeat), EX.facts], { ...asYuki, hash: '#setup' });
-// **A hash a route takes, from the route itself.** The registry's own regexes
-// are the input here, so filling their groups in is the test's job: a group
-// naming a hex run gets hex, the id pattern gets an id, and a group of
-// alternatives takes its first.
-const fill = (group) => {
-  // **A group's own source, filled in**: its character classes become
-  // characters they match, and everything else is kept as it is written, so
-  // `d-[0-9a-f]{16}` gives `d-0123456789abcdef`, not `0123456789abcdef`.
-  let g = group.replace(/^\(\?:/, '').replace(/^\(/, '').replace(/\)$/, '');
-  g = g.replace(/\[([^\]]*)\](\{\d+(?:,\d*)?\})?/g, (_, cls, count) => {
-    const hex = /0-9a-f/.test(cls);
-    const n = count ? Math.min(Number(count.slice(1, -1).split(',')[0]), 16) : 1;
-    return (hex ? '0123456789abcdef' : 'x').slice(0, n);
-  });
-  if (g.indexOf('|') >= 0) g = g.split('|')[0];
-  return g.replace(/[?^$]/g, '');
-};
-const sample = (r) => {
-  if (typeof r.hash === 'string') return r.hash;
-  const src = r.regex.source.replace(/^\^/, '').replace(/\$$/, '');
-  // One pass over the source: a group becomes what it matches, anything else
-  // is kept, and an optional `?` drops.
-  let out = '';
-  for (let i = 0; i < src.length; i += 1) {
-    if (src[i] === '\\') { out += src[i + 1] || ''; i += 1; continue; }
-    if (src[i] !== '(') { out += src[i]; continue; }
-    let depth = 0;
-    let j = i;
-    for (; j < src.length; j += 1) {
-      if (src[j] === '\\') { j += 1; continue; }
-      if (src[j] === '(') depth += 1;
-      if (src[j] === ')' && (depth -= 1) === 0) break;
-    }
-    const group = src.slice(i, j + 1);
-    out += fill(group);
-    if (src[j + 1] === '?') j += 1;
-    i = j;
-  }
-  return out.replace(/^\.\*$/, '').replace(/[?^$]/g, '');
-};
 
 test('every Setup screen is one whole entry, and its route opens its own page', () => {
   const run = registry();
@@ -118,7 +78,7 @@ test('every Setup screen is one whole entry, and its route opens its own page', 
   // **Each route resolves to the entry that owns it.**
   for (const e of screens) {
     for (const r of e.routes) {
-      const hash = sample(r);
+      const hash = routeHash(r);
       // screen() reads `location`, which the sandbox gives; set the hash and
       // ask the page itself, as a link would.
       run.location.hash = '#' + hash;

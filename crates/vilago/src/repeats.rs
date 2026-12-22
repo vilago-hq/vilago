@@ -430,7 +430,7 @@ mod tests {
             &r.id,
             &r.origin,
             Some(yuki()),
-            TaskAct::Reassigned { to: mia.clone() },
+            TaskAct::reassigned(mia.clone()),
         )
         .unwrap();
         act(&t, &r, mia.clone(), "close", None);

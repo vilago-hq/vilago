@@ -173,6 +173,33 @@ impl NearTheEnd {
     }
 }
 
+/// **The name that grants the provider's own web search** (#1119), in an
+/// agent's `tools = [...]`: one with a list must name it, one with none has
+/// it. Not a tool of the registry's -- the provider runs the search -- so no
+/// call of it ever reaches the harness.
+pub const WEB_SEARCH: &str = "web_search";
+
+/// **How many searches one request may make** (#1119; deploy, 19 Dec):
+/// OpenRouter's `max_uses`, which it enforces for its own engines and
+/// forwards only to Anthropic's native search.
+pub const WEB_SEARCHES_PER_REQUEST: u32 = 3;
+
+/// **How many searches one turn may make** (#1119; deploy, 19 Dec), counted
+/// from what each answer says ran ([`ToolSurface::searched`]); once made, the
+/// search isn't offered again in that turn.
+pub const WEB_SEARCHES_PER_TURN: u32 = 10;
+
+/// **A search of the web a provider runs itself, offered to one request**
+/// (#1119): OpenRouter's `openrouter:web_search` server tool. The model
+/// decides whether to search; the provider searches and hands it the results
+/// within the same request, so the harness sees no call -- only, after, how
+/// many ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebSearch {
+    /// How many searches this request may make.
+    pub max_uses: u32,
+}
+
 /// How a runtime reaches the harness's tools.
 ///
 /// **A spawned runtime ignores this** — it gets tools over MCP and runs its own
@@ -240,6 +267,19 @@ pub trait ToolSurface: Send + Sync {
     fn remaining(&self) -> Option<std::time::Duration> {
         None
     }
+
+    /// **Whether this request may offer the provider's own web search**
+    /// (#1119), and how many searches it may make. Asked every round, as
+    /// [`list_within`](Self::list_within) is: what's left of the turn's
+    /// searches decides it. `None`, the default: not offered. A wrapper
+    /// passes it through.
+    fn web_search(&self) -> Option<WebSearch> {
+        None
+    }
+
+    /// **`n` more searches the provider ran for this turn** (#1119), from
+    /// what an answer said. Nothing, by default. A wrapper passes it through.
+    fn searched(&self, _n: u32) {}
 }
 
 /// **A tool surface that closes at a deadline** (#677): the turn's ceiling.
@@ -350,6 +390,17 @@ impl ToolSurface for Until<'_> {
                 .saturating_duration_since(std::time::Instant::now()),
         )
     }
+    /// None once closed, as no tool is offered then.
+    fn web_search(&self) -> Option<WebSearch> {
+        if self.closed() {
+            None
+        } else {
+            self.inner.web_search()
+        }
+    }
+    fn searched(&self, n: u32) {
+        self.inner.searched(n)
+    }
 }
 
 /// A tool surface with nothing on it, for tests and for a turn that offers none.
@@ -417,6 +468,12 @@ impl ToolSurface for Guarded<'_> {
     }
     fn remaining(&self) -> Option<std::time::Duration> {
         self.inner.remaining()
+    }
+    fn web_search(&self) -> Option<WebSearch> {
+        self.inner.web_search()
+    }
+    fn searched(&self, n: u32) {
+        self.inner.searched(n)
     }
 }
 
@@ -1221,6 +1278,45 @@ mod until_a_deadline {
         assert!(told.contains("has been stopped"), "{told}");
         assert!(inner.ran.lock().unwrap().is_empty(), "the tool did not run");
         assert_eq!(u.remaining(), Some(Duration::ZERO));
+    }
+
+    /// A surface offering three searches a request, and the searches it was
+    /// told ran.
+    struct Searching(std::sync::atomic::AtomicU32);
+
+    impl ToolSurface for Searching {
+        fn list(&self) -> &[ToolDef] {
+            &[]
+        }
+        fn call(&self, _name: &str, _args: &serde_json::Value) -> Told {
+            Told::done("done")
+        }
+        fn withheld(&self, _name: &str, _why: &str) {}
+        fn guard(&self) -> Option<&Mutex<Repeats>> {
+            None
+        }
+        fn web_search(&self) -> Option<WebSearch> {
+            Some(WebSearch { max_uses: 3 })
+        }
+        fn searched(&self, n: u32) {
+            self.0.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// **The web search passes through the turn's wrappers** (#1119): what
+    /// the surface offers, and the searches an answer said ran, each way. A
+    /// closed turn offers none, as it offers no tool.
+    #[test]
+    fn the_web_search_passes_through_the_turns_wrappers() {
+        let inner = Searching(std::sync::atomic::AtomicU32::new(0));
+        let u = Until::new(&inner, Instant::now() + Duration::from_secs(60));
+        let g = Guarded::new(&u);
+        assert_eq!(g.web_search(), Some(WebSearch { max_uses: 3 }));
+        g.searched(2);
+        assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let closed = Until::new(&inner, Instant::now() - Duration::from_millis(1));
+        assert_eq!(closed.web_search(), None, "offered past the deadline");
+        assert_eq!(NoTools.web_search(), None);
     }
 }
 

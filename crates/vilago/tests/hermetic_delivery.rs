@@ -17,7 +17,6 @@
 
 use deltachat::accounts::Accounts;
 use deltachat::chat::{self, ChatId};
-use deltachat::config::Config;
 use deltachat::contact::{self, ContactId};
 use deltachat::context::Context;
 use deltachat::message::{Message, MsgId};
@@ -32,11 +31,9 @@ async fn account(dir: &Path, addr: &str) -> (Accounts, Context, SmtpSink) {
     let mut accounts = Accounts::new(dir.to_path_buf(), true).await.unwrap();
     let id = accounts.add_account().await.unwrap();
     let ctx = accounts.get_account(id).unwrap();
-    // dc-core v2.61 (`f7c97d8`): the transport first, then the address.
+    // dc-core v2.61 (`f7c97d8`): a transport for the address; since v2.66 the
+    // first transport is the primary address.
     deltachat::transport::add_pseudo_transport(&ctx, addr)
-        .await
-        .unwrap();
-    ctx.set_config(Config::ConfiguredAddr, Some(addr))
         .await
         .unwrap();
     // Sending through the relay; fetching from its mailbox, which never
@@ -111,11 +108,7 @@ async fn deliver(from: &Context, relay: &SmtpSink, to: &Context) -> Vec<(ChatId,
     }
     // Only what was addressed to `to`: a relay also carries the copy dc-core
     // sends its sender's other devices.
-    let addr = to
-        .get_config(Config::ConfiguredAddr)
-        .await
-        .unwrap()
-        .unwrap();
+    let addr = to.get_primary_self_addr().await.unwrap();
     let mut got = Vec::new();
     for c in relay.take_where(|c| c.to.iter().any(|t| t.eq_ignore_ascii_case(&addr))) {
         if let Some(r) = deltachat::receive_imf::receive_imf(to, &c.data, false)

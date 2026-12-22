@@ -9,9 +9,13 @@ function Card({ label, value, hint, button }) {
 function AgentView({ a }) {
   const name = String(a.name || a.agent);
   const job = a.job || {};
+  const waiting = a.waiting | 0;
   const go = (to, words, more) => html`<button class="small" data-go=${"agent-" + a.agent + to} ...${more || {}}>${words}</button>`;
   return html`<${preact.Fragment} key=${"agent:" + a.agent}><button class="back" data-go="agents">‹ Agents</button>
     ${ICON_SAID && ICON_SAID.agent === a.agent ? html`<div class="saved">${ICON_SAID.text}</div>` : null}
+    ${a.removing ? html`<div class="saved" style="color:var(--text)">${name + " is being removed."}</div>`
+      : a.paused ? html`<div class="saved" style="color:var(--text)">${name + " is paused." + (waiting ? " " + waiting + (waiting === 1 ? " message is" : " messages are") + " waiting for it." : "")}</div>` : null}
+    ${PAUSE_SAID.has(a.agent) ? html`<div class="status bad">${PAUSE_SAID.get(a.agent)}</div>` : null}
     <div class="who"><button class="iconbtn" data-go=${"agent-" + a.agent + "-icon"} data-icon-open="1" aria-label=${"Change " + a.agent + "'s icon"}>
       <${Icon} a=${a} size="lg"/><span class="pen" aria-hidden="true">✎</span></button>
       <div><div class="name">${name}</div>${AGENTS.person ? html`<div class="whose">${String(AGENTS.person) + "'s " + (a.envoy ? "envoy" : "agent")}</div>` : null}</div></div>
@@ -29,7 +33,50 @@ function AgentView({ a }) {
       : "its colour comes from its model; the pattern tells it from your other agents"} button=${go("-icon", "Change", { "data-icon-open": "1" })}/>
     <div class="acard"><div class="lbl">${"Other people's work for " + a.agent}</div><div class="val">Starts without asking you</div>
     <div class="hint" style="margin-top:10px">${"Work another person or your envoy gives " + a.agent + " starts at once, and " + a.agent +
-      " tells you in its chat with you who asked and what. So does being added to someone's group."}</div></div><//>`;
+      " tells you in its chat with you who asked and what. So does being added to someone's group."}</div></div>
+    ${a.removing ? null : html`<${preact.Fragment}><div class="acard"><div class="lbl">${a.paused ? "Paused" : "Pause or remove"}</div>
+    <div class="hint" style="margin-top:6px">${a.paused
+      ? name + " isn't answering anyone, and its scheduled jobs are skipped. Messages to it wait, and it answers them when you resume it."
+      : "Paused, " + name + " answers nobody and its scheduled jobs are skipped. Messages to it wait until you resume it."}</div></div>
+    <button class="quiet" style="margin-top:4px" data-pause=${a.paused ? "resume" : "pause"} data-agent=${a.agent}>${(a.paused ? "Resume " : "Pause ") + name}</button>
+    <button class="quiet danger" style="margin-top:8px" data-go=${"agent-" + a.agent + "-remove"}>${"Remove " + name + "…"}</button><//>`}<//>`;
+}
+
+// **Remove's confirm page** (#2214): what removing would end, for this agent,
+// as the harness counts it; the agent's name to type; and a button that
+// stays off until it is typed. A person's last agent can't be removed.
+function RemoveView({ a }) {
+  const name = String(a.name || a.agent);
+  const st = REMOVAL.get(a.agent) || {};
+  if (!ASKED.has("removal|" + a.agent)) {
+    ASKED.add("removal|" + a.agent);
+    send({ v: 1, kind: "agentconfig.ask_removal", agent: a.agent });
+  }
+  const n = REMOVAL_COUNTS.get(a.agent);
+  const last = n ? n.last : false;
+  const typed = st.typed || "";
+  const plural = (k, one, many) => k + " " + (k === 1 ? one : many);
+  if (st.sent || a.removing) {
+    return html`<div class="page" key=${"remove:" + a.agent + ":done"}><button class="back" data-go="agents">‹ Agents</button>
+      <h2>${name + " is being removed"}</h2><p class="lead">It stops now. Its files are kept on the server for 30 days.</p></div>`;
+  }
+  return html`<div class="page" key=${"remove:" + a.agent}><button class="back" data-go=${"agent-" + a.agent}>‹ ${name}</button>
+    <h2>${"Remove " + name + "?"}</h2><p class="lead">This can't be undone from the app.</p>
+    ${last ? html`<div class="status bad">Make another agent first. It's your last one.</div>` : null}
+    <div class="acard"><div class="lbl">What happens</div>
+    <ul style="margin:8px 0 0 18px;padding:0;font-size:14px;line-height:1.45">
+      <li>${name + " stops at once and leaves " + (n ? "its " + plural(n.groups, "group", "groups") : "its groups") + ". Each group sees a line saying it left."}</li>
+      <li>${"Your chat with " + name + " stays on your phone, but nobody answers in it."}</li>
+      <li>${n ? "Its " + plural(n.tasks, "open task is", "open tasks are") + " cancelled, and its " + plural(n.jobs, "scheduled job is", "scheduled jobs are") + " deleted."
+        : "Its open tasks are cancelled, and its scheduled jobs are deleted."}</li>
+      <li>Its files and memory are kept on the server for 30 days, then deleted.</li>
+      <li>${"The name " + a.agent + " is never given to another agent."}</li>
+    </ul></div>
+    <label for="remove-confirm">${"Type " + a.agent + " to confirm"}</label>
+    <input id="remove-confirm" data-remove-typed=${a.agent} placeholder=${a.agent} value=${typed} autocomplete="off"/>
+    ${st.said ? html`<div class="status bad">${st.said}</div>` : null}
+    <button class="big danger" style="margin-top:12px" data-remove-go=${a.agent} disabled=${typed === a.agent && n && !last ? null : true}>${"Remove " + name}</button>
+    <button class="quiet" style="margin-top:6px" data-go=${"agent-" + a.agent}>Keep it</button></div>`;
 }
 
 // An envoy's Job is public (#971); the harness holds it to 3,000 too.

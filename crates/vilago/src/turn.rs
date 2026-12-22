@@ -462,6 +462,14 @@ tokio::task_local! {
 }
 
 tokio::task_local! {
+    /// **Where this turn's CLI hands up what the plan said** (#2256 D9), set
+    /// around the turn by [`take_turn`] when it has an entry to record on, and
+    /// read when a spawned CLI is built (`SpawnedCli::rate`), since the ask
+    /// itself runs where task-locals don't reach.
+    pub(crate) static RATE_SEEN: Option<crate::holds::Seen>;
+}
+
+tokio::task_local! {
     /// **This turn's count for the only-turn rule** (#1110 LLD §4.2), for
     /// the blocking ask to hold too (the final review of 2b-1, I1): at the
     /// ceiling the harness stops waiting, but the ask runs on.
@@ -524,6 +532,24 @@ pub(crate) async fn take_turn_bounded(t: Turn<'_>) -> Result<String> {
     if let Some(why) = &t.room.envoy_refused {
         bail!("{} takes no turn in {}: {why}", t.key, t.conv.0);
     }
+    // **And not one its person paused** (#2214): the callers wait or skip
+    // first; this is the backstop for a way in that doesn't. **A work turn
+    // is stopped and held instead** (#2256 PR 6), once it's entered, below:
+    // not a failure.
+    if !matches!(t.phase, Phase::Work { .. })
+        && crate::paused::is_paused_in(t.home, &t.room.humans, t.key)
+    {
+        bail!("{} is paused, so it takes no turn in {}", t.key, t.conv.0);
+    }
+    // **Nor one being removed, or gone**: the snapshot this turn holds may
+    // still have the agent after a removal has finished.
+    if crate::paused::is_gone(t.home, t.key) {
+        bail!(
+            "{} is being removed, so it takes no turn in {}",
+            t.key,
+            t.conv.0
+        );
+    }
     let (ceiling, phase, key) = (t.phase.ceiling(), t.phase.clone(), t.key.clone());
     let ceiling = match phase {
         Phase::Work { .. } => crate::work::work_ceiling(t.home, ceiling),
@@ -551,6 +577,12 @@ pub(crate) async fn take_turn_bounded(t: Turn<'_>) -> Result<String> {
         },
     );
     let entered = crate::stops::register(t.home, t.conv, t.key, &t.phase, answering);
+    // **A work turn whose agent was paused, or is going, while it was set
+    // up** (#2256 PR 6; D6): the pause found no turn to stop, so it's
+    // stopped now, before it asks anything, and held as a running one is.
+    if let (Phase::Work { task, .. }, Some((stop, _))) = (&t.phase, &entered) {
+        crate::work::dispatcher::held_if_paused(t.home, &t.room.humans, t.key, t.conv, task, stop);
+    }
     let mut stop = entered.as_ref().map(|(s, _)| s.clone());
     // **Setup's job stops at its Cancel** (#1808): its own token, found by
     // its turn's id.
@@ -912,6 +944,18 @@ pub(crate) async fn take_turn_with(
         )
     };
     let skey = session_key_for(conv, key, &phase, humans.is_envoy(key));
+    // **Which session a turn that keeps one takes** (#2256 PR 3, D4): its
+    // row's branch, the trunk if the try-take wins, or a fork of the trunk.
+    // Chosen before the CLI is built, which is told to fork. A routed turn
+    // keeps none: `History` `main` is its trunk, as before.
+    let keeps_session = match &on {
+        On::Given(_, as_cli) => as_cli.is_some(),
+        On::Spawned(_) => true,
+    };
+    let mut chosen = keeps_session.then(|| crate::work::branches::choose(home, &skey, &phase));
+    let forks = chosen
+        .as_ref()
+        .is_some_and(|c| c.seat == crate::work::branches::Seat::Fork);
     // **What answers, the tools it is offered, and the session it keeps.**
     // `_end_server` is a spawned turn's tool server's stop guard, held here
     // to the turn's end, so a turn that is dropped stops serving its tools,
@@ -926,6 +970,9 @@ pub(crate) async fn take_turn_with(
     // **A spawned CLI's grant on the proxy** (Ponto step 3), held to the
     // turn's end.
     let mut _end_proxy: Option<crate::proxy::Lease> = None;
+    // **A task's hold on its agent's notes** (#2256 PR 7), held to the
+    // turn's end, however it ends.
+    let mut _end_memory: Option<crate::memory_lock::MemoryLock> = None;
     let (runtime, surface, session, _end_server) = match on {
         On::Given(runtime, as_cli) => {
             // The grant is read from the definition ONCE per turn and used twice: to
@@ -947,7 +994,8 @@ pub(crate) async fn take_turn_with(
                 shims.ctx,
             )
             .granted(&grant)
-            .observing(shims.observe);
+            .observing(shims.observe)
+            .searching(may_search_the_web(&phase, ring_note, &grant));
             let session = as_cli.map(|cli| {
                 let served = served_tools(&phase, cli, unattended)
                     .with_adopted(adopted)
@@ -955,7 +1003,9 @@ pub(crate) async fn take_turn_with(
                 Session::resume(
                     home,
                     &instance_dir(home, key).join("config"),
-                    skey.clone(),
+                    chosen
+                        .take()
+                        .expect("a turn that keeps a session chose one"),
                     cli,
                     served.digest(),
                     served.prints(),
@@ -978,6 +1028,7 @@ pub(crate) async fn take_turn_with(
                 end_shims,
                 end_daemon,
                 end_proxy,
+                end_memory,
                 fresh,
             } = place.start(Start {
                 home,
@@ -994,6 +1045,7 @@ pub(crate) async fn take_turn_with(
                 spawn,
                 ctx,
                 observe,
+                fork: forks,
             })?;
             // **Its `run`'s endpoint and daemon too** (j6 on base,
             // 2026-10-26), the daemon stopped after its Chromes and endpoint,
@@ -1001,16 +1053,18 @@ pub(crate) async fn take_turn_with(
             _end_shims = end_shims;
             _end_daemon = end_daemon;
             _end_proxy = end_proxy;
+            _end_memory = end_memory;
             // **The session this turn resumes, if it may** (#421, #497):
             // `tools_seen` and `tool_prints` are taken off the MCP session, so
             // they cannot be of another list.
             // **A ring note's, kept by no one** (#1023), one in a group with
             // a visitor (#971 R3, F5), and one its person didn't ask for
             // (#1168): each runs in a throwaway config.
+            let chosen = chosen.take().context("a spawned turn chose its session")?;
             let session = if fresh {
-                Session::fresh(home, skey.clone(), cli, tools_seen, tool_prints)
+                Session::fresh(chosen, cli, tools_seen, tool_prints)
             } else {
-                Session::resume(home, &cfg_dir, skey.clone(), cli, tools_seen, tool_prints)
+                Session::resume(home, &cfg_dir, chosen, cli, tools_seen, tool_prints)
             };
             (
                 runtime,
@@ -1066,13 +1120,43 @@ pub(crate) async fn take_turn_with(
         Some(s) => s.continues(),
         None => (!stored.is_empty()).then(|| stored_as.clone()),
     };
-    let prepared = prepare(
+    // **A fork is composed as a fresh session** (#2256 PR 3): sent the
+    // room's history, which its CLI drops once the fork is made.
+    let seat = session.as_ref().map(Session::seat);
+    // **Told only to a turn that keeps the trunk** (#2256 PR 3): one that
+    // keeps nothing -- a visitor's, or one its person didn't ask for -- is
+    // told nothing of what came before it (#971 R3, #1168), and leaves the
+    // list for the next.
+    let kept = session.as_ref().is_some_and(|s| !s.is_fresh());
+    let forking = session.as_ref().is_some_and(Session::forks);
+    let trunk_turn =
+        kept && seat == Some(crate::work::branches::Seat::Trunk) && phase.task().is_some();
+    // **A fork is sent what the trunk hasn't seen** (j2's review of #2288,
+    // 1): the chat's lines since the trunk's running turn began, which its
+    // session doesn't hold. Its history, for a fork that can't be made, stops
+    // where the trunk's turn began, so a new session isn't told them twice.
+    let began = forking
+        .then(|| crate::work::branches::trunk_began(home, &skey))
+        .flatten();
+    let before: Vec<vilago_core::Event>;
+    let (composed_from, since_trunk) = match began {
+        Some(at) => {
+            before = tail.iter().filter(|e| e.seq <= at).cloned().collect();
+            let lines = crate::rows::catch_up_lines(&who, tail, at, u64::MAX, Some(key));
+            (before.as_slice(), lines)
+        }
+        None => (tail, None),
+    };
+    if trunk_turn {
+        crate::work::branches::trunk_begins(home, &skey, tail.iter().map(|e| e.seq).max());
+    }
+    let mut prepared = prepare(
         Compose {
             home,
             key,
             conv,
             who: &who,
-            tail,
+            tail: composed_from,
             offer,
             phase: &phase,
             requester: &requester,
@@ -1084,9 +1168,23 @@ pub(crate) async fn take_turn_with(
             ring_note,
         },
         runtime.continuity(),
-        handle.as_deref(),
+        handle.as_deref().filter(|_| !forking),
         continues.as_deref(),
     );
+    if let Some(lines) = since_trunk {
+        prepared.message.push_str(&format!(
+            "\n\n[said in this room since your other turn here began]\n{lines}\n"
+        ));
+    }
+    // **The rows that ran beside the trunk, told to its next turn** (#2256
+    // PR 3, D4): one note, taken once, with no model turn spent on it.
+    if trunk_turn {
+        crate::work::branches::fold_ended(home, &skey, key);
+        let folded = crate::work::branches::take_folded(home, &skey);
+        if let Some(note) = crate::work::branches::folded_note(&folded) {
+            prepared.message.push_str(&format!("\n\n{note}\n"));
+        }
+    }
     // **What the message this turn is about showed.** Resolved from the tail
     // rather than passed in: the images were fitted in the event loop, where
     // the account that received them was in hand, and a routed turn has no
@@ -1110,6 +1208,7 @@ pub(crate) async fn take_turn_with(
         dropped,
         conversation: returned,
         prepared,
+        searched,
     } = ask_off_the_reactor(Asking {
         runtime: runtime.clone(),
         conversation,
@@ -1123,6 +1222,13 @@ pub(crate) async fn take_turn_with(
         work_turn: matches!(phase, Phase::Work { .. }),
     })
     .await?;
+    // **The web searches the provider ran for it** (#1119), on its own line.
+    if searched > 0 {
+        println!(
+            "vilago: {key} searched the web {searched} time(s) this turn, through {}",
+            runtime.name()
+        );
+    }
     // **A work turn that ran out of tool calls** (#1646) says so, for
     // `work::work_turn` to carry its row on. **From its reserve**, not its
     // last call (j2's review of #1651): with 2 left it was told that its next
@@ -1238,6 +1344,19 @@ pub(crate) async fn take_turn_with(
         // anyway, which is why there is no defensive branch here.
         None => record(&prepared, home, key, conv, tail, Some(&stored_as)),
     }
+    // **A row on a branch that ended folds into its trunk** (#2256 PR 3,
+    // D4): its outcome for the trunk's next turn, and its branch dropped.
+    if matches!(
+        seat,
+        Some(crate::work::branches::Seat::Branch | crate::work::branches::Seat::Fork)
+    ) {
+        if let Some(row) = phase
+            .task()
+            .and_then(|t| crate::work::branches::row_of(home, t))
+        {
+            crate::work::branches::fold(home, &skey, &row, key);
+        }
+    }
     // **A test's moment just after `record`** (#1296, step 1): where a stop
     // that lands after it is shown to change nothing.
     #[cfg(test)]
@@ -1283,6 +1402,26 @@ pub(crate) struct Asked {
     pub(crate) dropped: Vec<vilago_core::history::Entry>,
     pub(crate) conversation: Option<vilago_core::history::History>,
     pub(crate) prepared: Prepared,
+    /// **How many web searches the provider said ran** (#1119), for a
+    /// routed turn's log line.
+    pub(crate) searched: u32,
+}
+
+/// **Whether a routed turn may offer the provider's own web search** (#1119;
+/// deploy, 19 Dec): a row's work and a next step, never an answer -- research
+/// on the web is work (#828), so a question that needs a lookup becomes
+/// a row -- nor any other phase; never a ring note's turn (#1023), whose
+/// commands run without network for the same reason; and only where the
+/// agent's grant names `web_search`, or it has no list. The adapter offers it
+/// only where the provider runs one (`vilago-openai`).
+pub(crate) fn may_search_the_web(
+    phase: &Phase,
+    ring_note: bool,
+    grant: &vilago_core::definition::Grant,
+) -> bool {
+    matches!(phase, Phase::Work { .. } | Phase::NextStep { .. })
+        && !ring_note
+        && grant.allows(vilago_core::WEB_SEARCH)
 }
 
 /// **Ask the runtime, on a blocking thread** (#682): the one step both turn
@@ -1370,6 +1509,7 @@ pub(crate) async fn ask_off_the_reactor(a: Asking) -> Result<Asked> {
                 dropped: Vec::new(),
                 conversation,
                 prepared,
+                searched: 0,
             };
         }
         // **Compacted before the request when it would not fit** (#540): a
@@ -1425,6 +1565,7 @@ pub(crate) async fn ask_off_the_reactor(a: Asking) -> Result<Asked> {
             dropped,
             conversation,
             prepared,
+            searched: surface.as_ref().map_or(0, vilago_tools::Surface::searches),
         }
     })
     .await?;
@@ -2046,10 +2187,21 @@ pub(crate) async fn take_turn(t: Turn<'_>) -> Result<String> {
     if t.phase.can_run_programs() && t.requester != Requester::Owner {
         crate::site_login::worked_for_another(home, &t.key.to_string());
     }
-    let out = RUNNING.scope(running, ask_the_provider(t)).await;
+    // **What the plan said this turn** (#2256 D9), from an answer's CLI and a
+    // work turn's alike, and from a failed one's: near a limit is recorded on
+    // the entry before the outcome is.
+    let seen: crate::holds::Seen = Default::default();
+    let out = RATE_SEEN
+        .scope(
+            entry.is_some().then(|| seen.clone()),
+            RUNNING.scope(running, ask_the_provider(t)),
+        )
+        .await;
     let Some(e) = &entry else {
         return out;
     };
+    let rates = std::mem::take(&mut *seen.lock().unwrap_or_else(|p| p.into_inner()));
+    crate::holds::note_rates(home, e, &rates, vilago_core::now());
     let turned = match &out {
         Ok(_) => Ok(()),
         Err(err) => match err.downcast_ref::<vilago_core::Refused>() {
@@ -2294,6 +2446,54 @@ async fn ask_the_provider(t: Turn<'_>) -> Result<String> {
 #[cfg(test)]
 mod what_a_turn_is_granted {
     use super::*;
+
+    /// **A row's work and a next step may search the web, and nothing else
+    /// may** (#1119; deploy, 19 Dec): not an answer, triage, a check, a
+    /// note, a capture, the rows step, Setup's job or a quiet run; never a
+    /// ring note's turn; and only where the grant names `web_search`, or has
+    /// no list.
+    #[test]
+    fn a_work_turn_and_a_next_step_may_search_the_web_and_nothing_else() {
+        use vilago_core::definition::Grant;
+        let work = Phase::Work {
+            task: vilago_core::TaskId("t1".into()),
+            handed_on: false,
+            hops: 0,
+            about: None,
+        };
+        let next = Phase::NextStep {
+            follows: vec![vilago_core::TaskId("t1".into())],
+        };
+        let all = Grant::Everything;
+        for (name, p) in [("work", &work), ("a next step", &next)] {
+            assert!(may_search_the_web(p, false, &all), "{name}");
+            assert!(!may_search_the_web(p, true, &all), "a ring note's {name}");
+        }
+        for (name, p) in [
+            ("answer", Phase::Answer),
+            (
+                "triage",
+                Phase::Triage {
+                    alone: true,
+                    opening: true,
+                    answered: None,
+                },
+            ),
+            ("check", Phase::Check),
+            ("note", Phase::Note),
+            ("capture", Phase::Capture),
+            ("rows", Phase::Rows),
+            ("connect", Phase::Connect { search: true }),
+            ("quiet", Phase::Quiet),
+        ] {
+            assert!(!may_search_the_web(&p, false, &all), "{name}");
+        }
+        let named = Grant::Only(vec!["task_act".into(), "web_search".into()]);
+        assert!(may_search_the_web(&work, false, &named));
+        let unnamed = Grant::Only(vec!["task_act".into()]);
+        assert!(!may_search_the_web(&work, false, &unnamed));
+        assert!(!may_search_the_web(&work, false, &Grant::Unreadable));
+    }
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
@@ -3216,11 +3416,13 @@ mod handing_work_back {
             ended_at: 0,
             handed_by: None,
             handed_at: 0,
+            handed_seq: 0,
             stopped: None,
             waiting: None,
             answered: None,
             mark: None,
             paused: None,
+            held: None,
             after: Vec::new(),
             parent: None,
             titled_by: None,
@@ -4212,6 +4414,14 @@ mod a_turn_on_a_given_runtime {
     struct Resumes {
         handles: std::sync::Mutex<Vec<Option<String>>>,
         fails: std::sync::atomic::AtomicBool,
+        /// Each ask's message, and the room's history it came with.
+        asked: std::sync::Mutex<Vec<(String, usize)>>,
+        /// **The row each ask closes**, as its agent would (#2256 PR 3):
+        /// with a note naming its title.
+        closes: std::sync::Mutex<Option<(PathBuf, ConvId, vilago_core::TaskId)>>,
+        /// **The row each ask gives to somebody else** (#2256 PR 4), as its
+        /// agent's `move` would.
+        moves: std::sync::Mutex<Option<(PathBuf, ConvId, vilago_core::TaskId, vilago_core::Party)>>,
     }
 
     impl Resumes {
@@ -4219,7 +4429,14 @@ mod a_turn_on_a_given_runtime {
             Resumes {
                 handles: std::sync::Mutex::new(Vec::new()),
                 fails: std::sync::atomic::AtomicBool::new(false),
+                asked: std::sync::Mutex::new(Vec::new()),
+                closes: std::sync::Mutex::new(None),
+                moves: std::sync::Mutex::new(None),
             }
+        }
+
+        fn asked(&self) -> Vec<(String, usize)> {
+            self.asked.lock().unwrap().clone()
         }
 
         fn handles(&self) -> Vec<Option<String>> {
@@ -4238,6 +4455,32 @@ mod a_turn_on_a_given_runtime {
             vilago_core::ToolReach::OutOfBand
         }
         fn ask(&self, ask: vilago_core::Ask<'_>) -> Result<vilago_core::Answer> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((ask.message.to_string(), ask.history.len()));
+            if let Some((home, conv, id)) = self.closes.lock().unwrap().take() {
+                let t = vilago_core::Tasks::open(&home).unwrap();
+                let title = t.row(&id).unwrap().unwrap().headline().to_string();
+                t.append(
+                    &id,
+                    &conv,
+                    None,
+                    vilago_core::TaskAct::Closed {
+                        note: Some(format!("did {title}")),
+                        files: Vec::new(),
+                        decided: false,
+                        links: Vec::new(),
+                    },
+                )
+                .unwrap();
+            }
+            if let Some((home, conv, id, to)) = self.moves.lock().unwrap().take() {
+                vilago_core::Tasks::open(&home)
+                    .unwrap()
+                    .append(&id, &conv, None, vilago_core::TaskAct::reassigned(to))
+                    .unwrap();
+            }
             let mut handles = self.handles.lock().unwrap();
             handles.push(ask.handle.map(str::to_string));
             if self.fails.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4255,6 +4498,227 @@ mod a_turn_on_a_given_runtime {
 
     fn skey_of(r: &Room) -> String {
         session_key(&r.conv, &r.inst.key(), &Phase::Answer)
+    }
+
+    /// A work turn on `task`.
+    fn work_on(task: &vilago_core::TaskId) -> Phase {
+        Phase::Work {
+            task: task.clone(),
+            handed_on: false,
+            hops: 0,
+            about: None,
+        }
+    }
+
+    impl Room {
+        /// A row of Yuki's for the agent here, on `pointer`.
+        fn row(&self, pointer: &str) -> vilago_core::TaskId {
+            vilago_core::Tasks::open(&self.home)
+                .unwrap()
+                .create(vilago_core::NewRow {
+                    conv: self.conv.clone(),
+                    by: Some(vilago_core::Party::Human {
+                        human: self.inst.human.clone(),
+                    }),
+                    verb: vilago_core::Verb::Do,
+                    pointer: vilago_core::Pointer::new(pointer).unwrap(),
+                    to: vilago_core::Party::Agent {
+                        instance: self.inst.key(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap()
+                .id
+        }
+
+        /// The chat's work trunk for the agent here.
+        fn trunk(&self) -> String {
+            session_key(
+                &self.conv,
+                &self.inst.key(),
+                &work_on(&vilago_core::TaskId("t0".into())),
+            )
+        }
+
+        /// A work turn on `task`, as `cli` would run it.
+        async fn work(&self, rt: &Arc<Resumes>, task: &vilago_core::TaskId, said: &str) {
+            let tail = self.said(said);
+            self.turn_in(&tail, rt.clone(), Some(Cli::Claude), work_on(task))
+                .await
+                .expect("the work turn");
+        }
+    }
+
+    /// **A work turn on a busy trunk forks it, and its row keeps the
+    /// branch** (#2256 PR 3, D4; section 10's test 4). The first row's turn
+    /// starts the chat's trunk. With the trunk held, the second row's turn
+    /// is handed the trunk's session to fork, and the room's history as any
+    /// new session is, for when the fork can't be made. What comes back is
+    /// kept as its branch, which its next turn resumes. Once the trunk is
+    /// free, a third row's turn resumes the trunk, as before, unforked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_work_turn_on_a_busy_trunk_forks_it_and_its_row_keeps_the_branch() {
+        let r = room("fork-trunk");
+        let rt = Arc::new(Resumes::new());
+        let (a, b, c) = (r.row("a.md"), r.row("b.md"), r.row("c.md"));
+        let trunk = r.trunk();
+        r.work(&rt, &a, "one").await;
+        let busy = crate::work::SessionInUse::try_take(&r.home, &trunk).expect("the trunk is free");
+        assert!(
+            crate::work::SessionInUse::try_take(&r.home, &trunk).is_none(),
+            "a try-take on a held session takes nothing"
+        );
+        r.work(&rt, &b, "two").await;
+        r.work(&rt, &b, "three").await;
+        drop(busy);
+        r.work(&rt, &c, "four").await;
+        assert_eq!(
+            rt.handles(),
+            [None, s("s1"), s("s2"), s("s1")],
+            "the trunk; a fork of it; the branch; the trunk"
+        );
+        let seeded: Vec<bool> = rt.asked().iter().map(|(_, h)| *h > 0).collect();
+        assert_eq!(
+            seeded,
+            [true, true, false, false],
+            "a new session and a fork are sent the room's history; a resumed one isn't"
+        );
+        let stored = sessions(&r.home).load();
+        assert_eq!(stored.by_key.get(&trunk), s("s4").as_ref());
+        assert_eq!(
+            stored.by_key.get(&format!("{trunk}#{}", b.0)),
+            s("s3").as_ref()
+        );
+    }
+
+    /// **What ran beside the trunk is told to its next turn, once** (#2256
+    /// PR 3, D4). Eleven rows run on branches while the trunk is held, and
+    /// each closes in its turn: its outcome goes on the trunk's fold list,
+    /// and its branch is dropped. The trunk's next turn is told ten by their
+    /// titles and notes, and that one more is on the board, in one note, with
+    /// no turn of its own. The turn after is told nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rows_that_ran_beside_the_trunk_are_told_to_its_next_turn_once() {
+        let r = room("fold-trunk");
+        let rt = Arc::new(Resumes::new());
+        let first = r.row("first.md");
+        let trunk = r.trunk();
+        r.work(&rt, &first, "start").await;
+        let busy = crate::work::SessionInUse::try_take(&r.home, &trunk).unwrap();
+        let mut beside = Vec::new();
+        for n in 1..=11 {
+            let id = r.row(&format!("beside-{n}.md"));
+            *rt.closes.lock().unwrap() = Some((r.home.clone(), r.conv.clone(), id.clone()));
+            r.work(&rt, &id, &format!("beside {n}")).await;
+            beside.push(id);
+        }
+        drop(busy);
+        assert!(
+            !sessions(&r.home)
+                .load()
+                .by_key
+                .keys()
+                .any(|k| k.starts_with(&format!("{trunk}#"))),
+            "an ended row's branch is dropped"
+        );
+        let asks = rt.asked().len();
+        r.work(&rt, &first, "again").await;
+        r.work(&rt, &first, "and again").await;
+        let asked = rt.asked();
+        assert_eq!(asked.len(), asks + 2, "no turn is spent on the fold");
+        let told = &asked[asks].0;
+        assert!(
+            told.contains("While you worked here, these ran beside you on their own:"),
+            "{told}"
+        );
+        assert!(
+            told.contains(&format!(
+                "- {} \"beside-1.md\" closed: \"did beside-1.md\"",
+                beside[0].0
+            )),
+            "{told}"
+        );
+        assert!(
+            told.contains(&format!("- {} \"beside-10.md\"", beside[9].0)),
+            "{told}"
+        );
+        assert!(!told.contains("beside-11.md"), "{told}");
+        assert!(told.contains("and 1 more: see the board."), "{told}");
+        assert!(
+            !asked[asks + 1].0.contains("ran beside you"),
+            "said once: {}",
+            asked[asks + 1].0
+        );
+    }
+
+    /// **A fork is sent what the chat said since the trunk's turn began**
+    /// (j2's review of #2288, 1). The trunk's turn starts on its line; while
+    /// it holds the trunk, "while it ran" is said and the second row forks.
+    /// The fork's session is the trunk's as it began, so the line is in its
+    /// message, and its history (for a fork that can't be made) stops where
+    /// the trunk's turn began.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fork_is_sent_what_the_chat_said_since_the_trunks_turn_began() {
+        let r = room("fork-since");
+        let rt = Arc::new(Resumes::new());
+        let (a, b) = (r.row("a.md"), r.row("b.md"));
+        let trunk = r.trunk();
+        r.work(&rt, &a, "said ahead of the trunk").await;
+        let busy = crate::work::SessionInUse::try_take(&r.home, &trunk).unwrap();
+        r.work(&rt, &b, "while it ran").await;
+        drop(busy);
+        let asked = rt.asked();
+        let told = &asked[1].0;
+        let since = told
+            .split("[said in this room since your other turn here began]")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no lines since the trunk began: {told}"));
+        assert!(since.contains("while it ran"), "{told}");
+        assert!(!since.contains("said ahead of the trunk"), "{told}");
+        assert_eq!(
+            asked[1].1, asked[0].1,
+            "the fork's history is the trunk's as its turn began"
+        );
+    }
+
+    /// **A row moved off its branch folds as moved** (j2's review of #2288,
+    /// 2): its turn gives it to another agent, so it never ends here. Its
+    /// branch is dropped, and the trunk's next turn is told it moved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_moved_off_its_branch_folds_as_moved_and_drops_the_branch() {
+        let r = room("fold-moved");
+        let rt = Arc::new(Resumes::new());
+        let first = r.row("first.md");
+        let trunk = r.trunk();
+        r.work(&rt, &first, "start").await;
+        let busy = crate::work::SessionInUse::try_take(&r.home, &trunk).unwrap();
+        let moved = r.row("moved.md");
+        let other = vilago_core::InstanceKey {
+            human: r.inst.human.clone(),
+            agent: vilago_core::AgentId("other".into()),
+        };
+        *rt.moves.lock().unwrap() = Some((
+            r.home.clone(),
+            r.conv.clone(),
+            moved.clone(),
+            vilago_core::Party::Agent { instance: other },
+        ));
+        r.work(&rt, &moved, "hand it on").await;
+        drop(busy);
+        assert!(
+            !sessions(&r.home)
+                .load()
+                .by_key
+                .contains_key(&format!("{trunk}#{}", moved.0)),
+            "the moved row's branch is dropped"
+        );
+        r.work(&rt, &first, "again").await;
+        let asked = rt.asked();
+        let told = &asked.last().unwrap().0;
+        assert!(
+            told.contains(&format!("- {} \"moved.md\" moved", moved.0)),
+            "{told}"
+        );
     }
 
     fn s(h: &str) -> Option<String> {

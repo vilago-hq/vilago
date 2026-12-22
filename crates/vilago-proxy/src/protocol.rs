@@ -66,6 +66,10 @@ pub struct Init {
     /// a proxy run unconfined, as this crate's tests run it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_dir: Option<std::path::PathBuf>,
+    /// Covered HTTPS hosts, including those with no remaining stores.
+    /// The active grant must also list the route. Never infer coverage
+    /// from the agent's connection name or a service on a different host.
+    pub paste_sites: std::collections::BTreeMap<String, Vec<Store>>,
 }
 
 /// **What one turn may use**, replacing whatever that turn had before.
@@ -172,7 +176,7 @@ pub struct Allowed {
     /// Its `Content-Type`, as [`HeldRequest::content_type`] gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    /// SHA-256 of the body, in hex, as [`HeldRequest::body_sha256`] gave it.
+    /// Request digest in hex, as [`HeldRequest::body_sha256`] gave it.
     pub body_sha256: String,
     /// **A yes for a change that carried no connection's key** (Yuki's
     /// answer on t3844), as [`HeldRequest::keyless`] gave it: it lets only
@@ -212,7 +216,8 @@ pub struct HeldRequest {
     /// the same bytes can be another request as another type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    /// SHA-256 of the body, or for a `git push` of its ref updates: what a
+    /// A paste binds the body, headers, field policy and offer together.
+    /// Otherwise SHA-256 of the body, or for a `git push` of its ref updates: what a
     /// yes names.
     pub body_sha256: String,
     /// At most 300 characters of it, or a `git push`'s ref updates.

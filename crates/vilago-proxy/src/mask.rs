@@ -89,16 +89,6 @@ impl Masker {
         })
     }
 
-    /// **`m`, and a key a person pasted too** (#1981): in each of its
-    /// [`forms`], shown as its stand-in.
-    pub(crate) fn also(m: Option<Masker>, secret: &str, shown: &str) -> Option<Masker> {
-        let mut pairs = m.map(|m| m.pairs).unwrap_or_default();
-        for f in forms(secret) {
-            pairs.push((f, shown.as_bytes().to_vec()));
-        }
-        Masker::new(pairs)
-    }
-
     /// **For a request the proxy put secrets on**: each used connection's
     /// secret, in each of its [`forms`], and the Basic token it went out in,
     /// replaced by its placeholder.

@@ -2,6 +2,7 @@
 // The page, its fakes and the wire format's golden examples are in harness.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { asIs, signUpdate, REPLACED } from './harness.mjs';
 import { here, html, EX, unescape } from './harness.mjs';
 import { pontoFacts, pontoConn, pontoCard, press as pPress } from './harness.mjs';
 import { loadCard, payloads, row, facts } from './harness.mjs';
@@ -39,8 +40,17 @@ test('the Setup tab lists Claude, Codex, the four providers and Gmail & Calendar
   assert.ok(t.includes('Connections') && t.includes('Mail &amp; Calendar'), t);
   press(run, '[data-setup-open]', (b) => b.dataset.setupOpen === 'openai');
   assert.equal(run.location.hash, '#setup-openai');
-  assert.ok(run.text().includes('Add OpenAI for live calls'));
+  assert.ok(run.text().includes('Add OpenAI for live calls and pictures'));
   assert.equal(lit(run), 'setup', 'the bar, Setup lit (#1105)');
+});
+test('OpenAI\'s row and card say pictures as well as calls (#2219)', () => {
+  const run = setupCard('#setup');
+  assert.ok(run.text().includes('live calls and pictures'), run.text());
+  press(run, '[data-setup-open]', (b) => b.dataset.setupOpen === 'openai');
+  const t = run.text();
+  assert.ok(t.includes('lets any of your agents make pictures'), t);
+  assert.ok(t.includes('verify your organization'), t);
+  assert.ok(t.includes('The calls and pictures are billed to your OpenAI account'), t);
 });
 test('a key flow asks for a bundle on reaching Paste, once, and seals the key to it', () => {
   const run = setupCard('#setup-openrouter');
@@ -400,7 +410,7 @@ test("A service with one account has no accounts list on its page", () => {
 
 // **No AI yet** (#2123): a first run with none opens Setup on "Choose your
 // AI", with every way to add one; with any provider in the facts it's "AI
-// providers", as before, and so it is while no facts have come.
+// providers", as before. While no facts have come, Setup waits.
 test("with no AI to run on, Setup's first section is Choose your AI", () => {
   const card = (extra) => unescape(loadCard([facts([], yukisSeat), ...extra],
     { ...asYuki, hash: '#setup', page: BUILT_PAGE, crypto: true }).text());
@@ -414,5 +424,205 @@ test("with no AI to run on, Setup's first section is Choose your AI", () => {
   const some = card([EX.facts]);
   assert.ok(some.includes('AI providers') && !some.includes('Choose your AI'), some);
   const unknown = card([]);
-  assert.ok(unknown.includes('AI providers') && !unknown.includes('Choose your AI'), unknown);
+  assert.ok(unknown.includes('Getting your settings…') && !unknown.includes('Choose your AI') && !unknown.includes('data-setup-open'), unknown);
+});
+test('Pictures from appears only for two keys and sends a personal choice', () => {
+  const storage = new Map();
+  const run = setupCard('#setup', { storage });
+  assert.ok(!run.text().includes('Pictures from'));
+  run.arrive({ ...EX.facts, pictures_from: 'openrouter' });
+  const t = run.text();
+  assert.ok(t.includes('Pictures from') && t.includes('OpenRouter (Nano Banana Pro)') && t.includes('OpenAI (GPT Image 2.6)'));
+  const selected = () => run.el('list').querySelectorAll('[data-pictures-from]')
+    .filter(b => b.attrs['aria-pressed'] === 'true').map(b => b.dataset.picturesFrom);
+  assert.deepEqual(selected(), ['openrouter']);
+  const pick = (kind) => press(run, '[data-pictures-from]', b => b.dataset.picturesFrom === kind);
+  assert.ok(pick('openai').includes('Saving your choice'));
+  assert.deepEqual(selected(), ['openrouter'], 'wait for signed facts before showing a change');
+  const choices = () => payloads(run.sent).filter(p => p.kind === 'agentconfig.prefs').map(p => p.pictures_from);
+  assert.deepEqual(choices(), ['openai']);
+  run.arrive({ ...EX.facts, pictures_from: 'openai' });
+  assert.ok(!run.text().includes('Saving your choice'));
+  assert.deepEqual(selected(), ['openai']);
+  pick('openrouter');
+  assert.deepEqual(choices(), ['openai', 'openrouter']);
+  run.arrive({ ...EX.facts, pictures_from: null });
+  assert.ok(!run.text().includes('Pictures from'));
+  assert.equal(run.el('list').querySelectorAll('[data-pictures-from]').length, 0);
+});
+test('Pictures from reopens with the cached choice and asks for no new facts', async () => {
+  const storage = new Map();
+  const replay = [facts([], yukisSeat), { ...EX.facts, pictures_from: 'openai' }];
+  const opts = { ...asYuki, storage, hash: '#setup', page: BUILT_PAGE, crypto: true };
+  const run = loadCard(replay, opts);
+  run.text();
+  // Close before the harness confirms the tap.
+  press(run, '[data-pictures-from]', b => b.dataset.picturesFrom === 'openrouter');
+  const tap = payloads(run.sent).find(p => p.kind === 'agentconfig.prefs');
+  assert.equal(tap.pictures_from, 'openrouter');
+  const next = loadCard([...replay, tap], { ...opts, resolves: true });
+  await Promise.resolve();
+  assert.equal(next.listenedFrom(), replay.length + 1, 'opened from the saved copy');
+  assert.equal(payloads(next.sent).filter(p => p.kind === 'agentconfig.ask_facts').length, 0);
+  assert.ok(!next.text().includes('Saving your choice'), 'the copy skips the tap');
+  const selected = () => next.el('list').querySelectorAll('[data-pictures-from]')
+    .filter(b => b.attrs['aria-pressed'] === 'true').map(b => b.dataset.picturesFrom);
+  assert.deepEqual(selected(), ['openai']);
+  next.arrive({ ...EX.facts, pictures_from: 'openrouter' });
+  next.text();
+  assert.deepEqual(selected(), ['openrouter']);
+});
+
+// Run the page's own timers without waiting half a minute (#2249).
+const asksForSettings = run => payloads(run.sent).filter(p => p.kind === 'agentconfig.ask_facts').length;
+function fireWait(run, ms) {
+  const i = run.timers.findIndex(t => t.ms === ms);
+  assert.ok(i >= 0, 'no timer for ' + ms + ' ms');
+  run.timers.splice(i, 1)[0].f();
+}
+const missingSettings = (opts = {}) => loadCard([facts([], yukisSeat)],
+  { ...asYuki, hash: '#setup', resolves: true, page: BUILT_PAGE, crypto: true, ...opts });
+
+test('Setup backs off after a lost request, stops at three, and still lets the person retry (#2249)', async () => {
+  const run = missingSettings();
+  await Promise.resolve();
+  assert.equal(asksForSettings(run), 1);
+  assert.doesNotMatch(run.text(), /Try again/);
+  run.arrive(facts([], yukisSeat));
+  assert.equal(asksForSettings(run), 1, 'board refresh');
+  fireWait(run, 10000);
+  assert.equal(asksForSettings(run), 2);
+  const late = unescape(run.text());
+  assert.ok(late.includes("Your settings haven't reached this app yet") && late.includes('Try again'));
+  assert.doesNotMatch(late, /data-setup-open|Choose your AI|>Add</);
+  fireWait(run, 20000);
+  assert.equal(asksForSettings(run), 3);
+  for (const t of run.timers.slice()) t.f();
+  run.arrive(facts([], yukisSeat));
+  assert.equal(asksForSettings(run), 3, 'no fourth automatic send');
+  assert.match(press(run, '[data-facts-again]'), /Getting your settings…/);
+  assert.equal(asksForSettings(run), 4);
+  run.arrive(EX.facts);
+  assert.match(run.text(), /AI providers/);
+  assert.doesNotMatch(run.text(), /Try again|Getting your settings/);
+  fireWait(run, 10000);
+  assert.equal(asksForSettings(run), 4);
+});
+
+test('a late signed answer stops the retries, even after a bad signature (#2249)', async () => {
+  const run = missingSettings();
+  await Promise.resolve();
+  run.arrive(asIs({ ...signUpdate(EX.facts, 2000), providers: [] }));
+  fireWait(run, 10000);
+  assert.equal(asksForSettings(run), 2);
+  assert.doesNotMatch(run.text(), /Choose your AI/);
+  run.arrive(EX.facts);
+  fireWait(run, 20000);
+  assert.match(run.text(), /AI providers/);
+  assert.equal(asksForSettings(run), 2);
+});
+
+test('a replaced card and a visitor do not ask again for settings (#2249)', async () => {
+  for (const stop of [REPLACED, facts([], { ...yukisSeat, visitorAddrs: [asYuki.selfAddr] })]) {
+    const run = missingSettings();
+    await Promise.resolve();
+    assert.equal(asksForSettings(run), 1);
+    run.arrive(stop);
+    fireWait(run, 10000);
+    assert.equal(asksForSettings(run), 1);
+  }
+});
+
+test('a failed first send still lets the card announce its open and retry (#2249)', async () => {
+  const run = missingSettings({ instrument: `
+    const sendUpdate = webxdc.sendUpdate;
+    webxdc.sendUpdate = (u) => {
+      if (u.payload.kind === 'agentconfig.ask_facts') {
+        webxdc.sendUpdate = sendUpdate;
+        throw new Error('send failed');
+      }
+      sendUpdate(u);
+    };` });
+  await Promise.resolve();
+  assert.ok(payloads(run.sent).some(p => p.type === 'opened'));
+  fireWait(run, 10000);
+  assert.equal(asksForSettings(run), 1);
+  press(run, '[data-facts-again]');
+  assert.equal(asksForSettings(run), 2);
+  fireWait(run, 20000);
+  assert.equal(asksForSettings(run), 2, 'the tap superseded the pending retry');
+});
+
+// **A saved key shows as saved, on any card** (#2250): Setup's key rows read
+// the facts' `keys`, not a flow's handoff history, which a card renewed or
+// replaced since the key was added doesn't have. Replace is the same flow.
+const OPENAI_SAVED = { kind: 'openai', name: 'openai-yuki', added_at: 1791640000, works: true };
+// One key row as drawn: its name to the end of its button.
+function keyRow(run, flow, name) {
+  const t = unescape(run.text());
+  const from = t.indexOf('<span class="name">' + name + '</span>');
+  assert.ok(from >= 0, name + ' has no row in ' + t);
+  const at = t.indexOf('data-setup-open="' + flow + '"', from);
+  assert.ok(at >= 0, name + ' has no button in ' + t);
+  return t.slice(from, t.indexOf('</button>', at) + '</button>'.length);
+}
+test('Setup names the saved call mode on the OpenAI row', () => {
+  for (const [calls, words] of [['live', 'Calls on GPT-Live, with your camera.'], ['voice', 'Calls are voice only (older model).']]) {
+    const run = setupCard('#setup');
+    run.arrive({ ...EX.facts, keys: [{ ...OPENAI_SAVED, calls }] });
+    const row = keyRow(run, 'openai', 'OpenAI');
+    assert.ok(row.includes('Working. ' + words), row);
+    assert.ok(row.includes('Replace'), row);
+  }
+});
+test('OpenAI done says when a new key only supports voice', () => {
+  const run = setupCard('#setup-openai');
+  toPaste(run);
+  const { update } = bundleUpdate(requests(run)[0].nonce, 'openai');
+  run.arrive(update);
+  typeKey(run, 'sk-proj-' + 'a'.repeat(48));
+  submitKey(run);
+  run.arrive({ v: 1, kind: 'handoff.result', handoff: update.handoff, opened: true, provider: { ok: true, calls: 'voice' } });
+  const page = unescape(run.text());
+  assert.ok(page.includes('OpenAI is added') && page.includes('Calls are voice only'), page);
+});
+test('a saved OpenAI key says it works and offers Replace, from the facts alone (#2250)', () => {
+  const run = setupCard('#setup');
+  let row = keyRow(run, 'openai', 'OpenAI');
+  assert.ok(row.includes('<span class="line">live calls and pictures</span>') && row.includes('data-setup-open="openai">Add<'), row);
+  run.arrive({ ...EX.facts, keys: [OPENAI_SAVED] });
+  row = keyRow(run, 'openai', 'OpenAI');
+  assert.ok(row.includes('<span class="line">Working. Your agents can answer calls and make pictures with it.</span>'), row);
+  assert.ok(row.includes('<button class="small" data-setup-open="openai">Replace</button>'), row);
+  // A fresh card: no flow's history says it was added.
+  assert.equal(run.ev('HANDOFF_UPDATES.length'), 0);
+  // The kinds not saved are still to add.
+  for (const [flow, name] of [['openrouter', 'OpenRouter'], ['ollama-cloud', 'Ollama Cloud'], ['ollama', 'Ollama']]) {
+    assert.ok(keyRow(run, flow, name).includes('data-setup-open="' + flow + '">Add<'), flow);
+  }
+  // Replace opens OpenAI's own flow.
+  press(run, '[data-setup-open]', (b) => b.dataset.setupOpen === 'openai');
+  assert.equal(run.location.hash, '#setup-openai');
+  assert.ok(run.text().includes('Add OpenAI for live calls and pictures'));
+});
+test('a saved key that does not work says to replace it, as the main button (#2250)', () => {
+  const run = setupCard('#setup');
+  run.arrive({ ...EX.facts, keys: [{ ...OPENAI_SAVED, works: false }, { kind: 'openrouter', name: 'openrouter-yuki', added_at: 1, works: null }] });
+  const row = keyRow(run, 'openai', 'OpenAI');
+  assert.ok(row.includes('<span class="line">Not working: replace the key</span>'), row);
+  assert.ok(row.includes('<button class="small primary" data-setup-open="openai">Replace</button>'), row);
+  // Nothing known about it is not "not working".
+  const or = keyRow(run, 'openrouter', 'OpenRouter');
+  assert.ok(or.includes('<span class="line">Working. Your agents can use it.</span>'), or);
+  assert.ok(or.includes('<button class="small" data-setup-open="openrouter">Replace</button>'), or);
+});
+// Facts from a harness before `keys` don't say which are saved; no facts at
+// all is Setup's own wait (#2249).
+test('facts that do not say which keys are saved leave a key row claiming neither (#2250)', () => {
+  const older = { ...EX.facts };
+  delete older.keys;
+  const run = loadCard([facts([], yukisSeat), older], { ...asYuki, hash: '#setup', page: BUILT_PAGE, crypto: true });
+  const row = keyRow(run, 'openai', 'OpenAI');
+  assert.ok(row.includes('<span class="line">live calls and pictures</span>'), row);
+  assert.ok(row.includes('data-setup-open="openai">Open<'), row);
 });

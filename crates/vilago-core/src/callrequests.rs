@@ -90,8 +90,8 @@ pub struct Asked {
     /// do not pick up.
     pub brief: String,
     /// **The person asked for this call themselves, just now** (#935): their
-    /// own message in their one-to-one started the turn that asked. Such a
-    /// call is exempt from quiet hours and is counted like any other.
+    /// message or ring note, or a task handed to this agent within ten
+    /// minutes of the work turn starting (#2308). Still counted when placed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_person: bool,
     /// **What the call is for is in the chat already** (#935 piece 3): a
@@ -99,6 +99,9 @@ pub struct Asked {
     /// nothing more is sent -- the line is there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written: bool,
+    /// The board row that asked for this call, if any (#2308).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<crate::TaskId>,
 }
 
 /// What a placed call's `sent` line adds: nothing yet. The call is the
@@ -224,6 +227,7 @@ mod tests {
             brief: "the brief".into(),
             in_person: true,
             written: false,
+            row: None,
         }
     }
 

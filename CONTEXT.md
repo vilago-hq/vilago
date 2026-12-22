@@ -1,8 +1,9 @@
 # Vilago — vocabulary
 
 *Vilaĝo* is Esperanto for village, written without the diacritic. The naming of
-agents follows from it: a number in the same language and a serial, `Unu - j1`.
-See `vilago_core::naming`.
+agents has two parts: a friendly name from a list of a hundred (fairies, house
+spirits, Norse dwarves), and a serial, `Ariel - j1`. Past the hundredth the name
+is a number in Esperanto. See `vilago_core::naming`.
 
 The words this codebase uses, and what each one means **exactly**. Several
 near-synonyms here are genuinely different things, and two have already
@@ -42,11 +43,11 @@ in their Tasks app, makes it. The founder can also tap Invite on the Board.
 "Invitee", "Invitee 2" …, and every notice calls it "your invite" ("your
 invite from the Board"), never by the label: a label is not a person's name.
 The harness then makes the new person's first agent's account,
-named plain `Unu` until they join, posts its securejoin link and a QR of it in that
+named plain `Ariel` until they join, posts its securejoin link and a QR of it in that
 one-to-one -- never into any turn's history -- and the first person whose key
 completes the handshake within 24 hours is registered **under their own Delta
 Chat name** (#966): it decides their id, their letter and their agent's
-number (Sam's is `Unu - s1`), and the agent renames itself before its hello.
+number (Sam's is `Ariel - s1`), and the agent renames itself before its hello.
 The label is the fallback when their profile gives none they can go by, or
 is already somebody's here. An invite asked with a name, before, keeps that
 name everywhere, and one made before #966 keeps the id and prefix it fixed.

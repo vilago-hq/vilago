@@ -2594,6 +2594,49 @@ pub fn set_agents(capabilities_config: &Path, id: &Id, agents: Option<&[String]>
     write_agents_in(&dir, agents)
 }
 
+/// **Take `agent` off every connection's list of agents** (#2214), as its
+/// person removes it: the connections here and the SSH ones. **A list stays
+/// a list**: one that held only this agent is empty and names nobody, never
+/// absent, which would be every agent. Connections with no list, or without
+/// this agent on it, are untouched. How many lists changed.
+pub fn forget_agent(capabilities_config: &Path, agent: &str) -> usize {
+    let mut changed = 0;
+    let roots: [(PathBuf, bool); 2] = [
+        (root(capabilities_config), false),
+        (ssh::root(capabilities_config), true),
+    ];
+    for (root, is_ssh) in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(list) = agents_in(&dir) else {
+                continue;
+            };
+            if !list.iter().any(|a| a == agent) {
+                continue;
+            }
+            let rest: Vec<String> = list.into_iter().filter(|a| a != agent).collect();
+            let locked = if is_ssh {
+                crate::atomic::Locked::take(&root)
+            } else {
+                crate::atomic::Locked::take(&dir)
+            };
+            let Ok(_locked) = locked else {
+                continue;
+            };
+            if write_agents_in(&dir, Some(&rest)).is_ok() {
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
 /// **[`may_use`], for a connection that isn't a [`Description`]**: an SSH
 /// connection ([`ssh`]), whose switch for groups is `groups`.
 pub fn may_use_where(person: &HumanId, groups: bool, turn: &Turn) -> Result<(), Denied> {
@@ -6224,5 +6267,40 @@ mod tests {
         let mut u = atlassian();
         u.asks.username.as_mut().unwrap().url_env = vec!["X_URL".into()];
         assert!(u.check().is_err());
+    }
+}
+
+/// **A removed agent comes off every connection's list, and a list never
+/// becomes "every agent"** (#2214).
+#[cfg(test)]
+mod forgetting_an_agent {
+    use super::*;
+
+    fn connection(cc: &Path, name: &str, agents: Option<&str>) -> PathBuf {
+        let dir = root(cc).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(a) = agents {
+            std::fs::write(dir.join(AGENTS), a).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_list_that_held_only_it_stays_a_list_that_names_nobody() {
+        let cc = crate::test_support::scratch("forget-agent");
+        let two = connection(&cc, "two", Some(r#"["j1","j2"]"#));
+        let only = connection(&cc, "only", Some(r#"["j1"]"#));
+        let others = connection(&cc, "others", Some(r#"["j2"]"#));
+        let all = connection(&cc, "all", None);
+        assert_eq!(forget_agent(&cc, "j1"), 2);
+        assert_eq!(agents_in(&two), Some(vec!["j2".to_string()]));
+        assert_eq!(
+            agents_in(&only),
+            Some(Vec::new()),
+            "an emptied list names nobody; it is not every agent"
+        );
+        assert_eq!(agents_in(&others), Some(vec!["j2".to_string()]));
+        assert_eq!(agents_in(&all), None, "no list stays no list");
+        assert_eq!(forget_agent(&cc, "j1"), 0, "a second pass changes nothing");
     }
 }

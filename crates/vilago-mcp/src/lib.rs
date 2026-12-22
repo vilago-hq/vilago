@@ -353,6 +353,7 @@ fn handle(stream: UnixStream, session: &Session, secret: &str, stop: &Stop) -> R
             return Ok(());
         }
 
+        let _reply;
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": params.get("protocolVersion")
@@ -401,6 +402,7 @@ fn handle(stream: UnixStream, session: &Session, secret: &str, stop: &Stop) -> R
                     json!({"content": [{"type": "text", "text": why}], "isError": true})
                 } else {
                     let ctx = (session.ctx)();
+                    _reply = ctx.move_reply(name, &args);
                     let (outcome, code) = session.registry.call_coded(&ctx, name, &args);
                     (session.observe)(name, &args, &outcome);
                     let text = if served {

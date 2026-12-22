@@ -19,20 +19,18 @@ const SEARCH_MAX: usize = 200;
 pub(crate) fn report_bug_tool() -> Tool {
     Tool {
         name: "report_bug",
-        description: "Report a bug in vilago itself on its issue repo, after your person reads \
-             the whole text on a card: only in your one-to-one with them, and never with \
-             anything private in it. Usually they ask (\"report this\", \"that's a bug\", \
-             \"Report a problem: ...\"); when you notice vilago doing something wrong \
-             yourself, offer in a line. First `search`: the open issues that match, so you \
-             add to one about the same thing (`issue` and `body`) rather than file another \
-             (`title` and `body`). The title says the symptom. The body says what happened, \
-             the steps that led to it and what was expected, in plain words: no chat or mail \
-             content, no names, addresses, phone numbers, hosts, IPs, paths or keys -- \
-             describe them instead (\"a mail from a contact\"). The harness adds vilago's \
-             version, your runtime and model and the time, checks it for what's private, and \
-             asks your person on a card with all of it; it's filed through their GitHub \
-             connection on their yes. Without one, you're given a link for them to file it \
-             from their browser. The report-a-bug skill says more.",
+        description:
+            "Report a bug in Vilago itself on its public tracker, only in your one-to-one \
+             with your person and never with private details in it. Read the report-a-bug \
+             skill first. You may offer when Vilago fails. Ask once for any missing \
+             facts before drafting. Use `search` to find an open issue to add to (`issue` \
+             and `body`). For a new issue give `title` and `body` in plain words. Keep \
+             chat and mail content, names, addresses, phone \
+             numbers, hosts, IPs, paths and keys out of every argument. Describe them instead \
+             (\"a mail from a contact\"). Tell your person it will be public before asking \
+             on the card. The harness checks the draft, adds version and runtime details, \
+             and posts the text they read on the card through their GitHub connection only \
+             on their yes. Without one you get a link for them to file it themselves.",
         authority: Authority::OwnerOnly,
         read_only: false,
         destructive: false,
@@ -42,7 +40,7 @@ pub(crate) fn report_bug_tool() -> Tool {
                 "search": {"type": "string", "maxLength": SEARCH_MAX, "description": "Words to look for among the repo's open issues. Alone: nothing is filed."},
                 "title": {"type": "string", "maxLength": vilago_core::bug_reports::TITLE_MAX, "description": "A new issue's title, one line: the symptom."},
                 "issue": {"type": "integer", "minimum": 1, "description": "An open issue's number, to add `body` to it as a comment instead."},
-                "body": {"type": "string", "maxLength": vilago_core::bug_reports::BODY_MAX, "description": "What happened, the steps that led to it, and what was expected."},
+                "body": {"type": "string", "maxLength": vilago_core::bug_reports::BODY_MAX, "description": "For a comment give just what is new. For a new issue put each answer below its heading.\n### What you did\n### What you expected\n### What happened"},
                 "reason": crate::reason_schema()
             }
         }),

@@ -129,10 +129,9 @@ if (typeof addEventListener === "function") {
 // no hash, a hash this version does not know, or any hash on a card that is
 // nobody's seat -- is the Tasks tab.
 function screen() {
-  const whole = typeof location === "undefined" ? "" : (location.hash || "").replace(/^#/, "");
   if (!ownChat()) return { tab: "tasks" };
   // A flow begun from a task row says which (#804): `#new-agent~row-t5`.
-  const [h, from] = whole.split("~");
+  const [h, from] = fragment().split("~");
   const row = from && /^row-([A-Za-z0-9]{1,32})$/.test(from) ? from.slice(4) : null;
   // A new agent an agent proposed (#840): `#new-agent~create-<seq>`.
   const create = from && /^create-(\d{1,12})$/.test(from) ? "provision:" + from.slice(7) : null;
@@ -150,6 +149,8 @@ function screen() {
   const setup = setupScreenOf(h);
   if (setup) {
     const { screen, ...rest } = setup;
+    // A provider link can precede the settings that decide Add or Replace.
+    if (!ACS.facts && rest.page === "flow") return { tab: "setup" };
     // Only a flow carries the row it was opened from, as before.
     return rest.page === "flow" ? { tab: "setup", row, ...rest } : { tab: "setup", ...rest };
   }
@@ -159,7 +160,7 @@ function screen() {
   // #2158: Watching was a tab of its own; an old link lands on its section of Scheduled Jobs.
   if (h === "watching") return { tab: "jobs", section: "watching" };
   if (h === "ideas") return { tab: "ideas" };
-  let m = /^agent-(.+)-(job|soul|effort|model|icon)$/.exec(h);
+  let m = /^agent-(.+)-(job|soul|effort|model|icon|remove)$/.exec(h);
   if (m) return { tab: "agents", agent: m[1], page: m[2] };
   m = /^agent-(.+)$/.exec(h);
   if (m) return { tab: "agents", agent: m[1] };
@@ -601,7 +602,7 @@ function renderJobs(sc) {
   const list = document.getElementById("list");
   if (!AGENTS) {
     JOBS_SHOWN = false;
-    showView(list, html`<div class="empty" key="waiting">waiting for the harness…</div>`);
+    showView(list, html`<div class="empty" key="waiting">${waitingText()}</div>`);
     return;
   }
   if (!JOBS_SHOWN || !VIEWS.has(list)) {
@@ -630,11 +631,12 @@ function renderJobs(sc) {
 let WATCH_PLACED = false;
 function placeWatching(sc, list) {
   if (!sc || sc.section !== "watching") { WATCH_PLACED = false; return; }
-  if (WATCH_PLACED || !list.querySelector) return;
-  const el = list.querySelector("[data-watching-section]");
+  if (WATCH_PLACED || !list.querySelectorAll) return;
+  const el = list.querySelectorAll("[data-watching-section]")[0];
   if (!el) return;
   WATCH_PLACED = true;
-  if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "start" });
+  // After the new screen's top (#2338).
+  placeInView(el, "start");
 }
 function wireJobs(list, open) {
   if (!list.querySelectorAll) return;

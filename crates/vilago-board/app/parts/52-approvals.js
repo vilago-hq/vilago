@@ -44,10 +44,10 @@ function approveKey(row, ref) {
   return "approve-" + row + "-" + ref;
 }
 // **What a screen is about** (#840): an approval row, by `#approve-<row>`, or
-// a confirmation, by `#confirm-<store>-<seq>`, from the facts alone.
+// a confirmation, by `#confirm-<store>-<seq>`, from the board or the answer to a link.
 function approvalSubject(sc) {
   if (sc.page === "approve") {
-    const r = ROWS.find((x) => x.id === sc.row) || null;
+    const r = rowById(sc.row);
     const a = r && r.approval;
     return { key: approveKey(sc.row, a ? a.ref : ""), row: r, ref: a ? a.ref : null, asked: a ? a.asked : null,
       decide: !!(a && a.decide && a.asked), confirm: false };
@@ -90,7 +90,7 @@ function AskedImages({ a }) {
 // decide. Keyed by what it is about (`approvalSubject`), so nothing pressed
 // or said on one card is drawn on another.
 function ApprovalView({ s }) {
-  const back = s.row ? "row-" + s.row.id : "tasks";
+  const back = s.row && ROWS.includes(s.row) && !PAGE ? "row-" + s.row.id : "tasks";
   const rep = s.asked && s.asked.reply && typeof s.asked.reply === "object" ? s.asked.reply : null;
   // What the result screen needs once the facts no longer carry the request.
   const kept = (() => {
@@ -380,12 +380,12 @@ function renderForAVisitor() {
 // still (#1907).
 function renderOutdated() {
   lockPage(false);
-  lineScreen("replaced", html`This board has been replaced by a newer one.<br/>Scroll down for the current card.`);
+  lineScreen("replaced", html`<div class="stopped" role="alert"><h1>This copy stopped updating.</h1> Close it and open the newest Vilago below.</div>`);
 }
 // **A newer board is on its way, not here yet** (#1797): the card noticed it
 // is out of date and reported it, but the harness has not sent the new card —
-// and may not for a while, or at all, inside the cooldown. "Scroll down"
-// would point at a card that does not exist.
+// and may not for a while, or at all, inside the cooldown. Only point
+// to the new copy once it exists.
 function renderOnItsWay() {
   lockPage(false);
   lineScreen("coming", "A newer Vilago app is on its way…");

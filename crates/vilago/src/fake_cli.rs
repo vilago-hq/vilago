@@ -145,6 +145,25 @@ pub(crate) struct Answers {
     /// takes no message first.
     #[serde(default)]
     pub(crate) no_transcript_on_resume: bool,
+    /// **A fork isn't made** (#2256 PR 3): as Claude Code with
+    /// `--fork-session`, it says its parent can't be resumed, as above; as
+    /// `codex exec fork`, it exits 1 with no `thread.started`.
+    #[serde(default)]
+    pub(crate) fork_fails: bool,
+    /// **As a codex with no `exec fork`** (#2256 PR 3): `codex exec --help`
+    /// lists no `fork` command.
+    #[serde(default)]
+    pub(crate) codex_without_fork: bool,
+    /// **`rate_limit_info`s it prints before each result** (#2256 PR 9), as
+    /// Claude Code's `rate_limit_event` lines.
+    #[serde(default)]
+    pub(crate) rate_events: Vec<serde_json::Value>,
+}
+
+/// **The id a fork of `parent` says it has** (#2256 PR 3): its own, which
+/// only the CLI knows until it says so.
+pub(crate) fn forked_id(parent: &str) -> String {
+    format!("{parent}-fork-{}", std::process::id())
 }
 
 fn act(me: &Path, args: &[String]) -> anyhow::Result<()> {
@@ -157,6 +176,24 @@ fn act(me: &Path, args: &[String]) -> anyhow::Result<()> {
             .debug_models
             .unwrap_or_else(|| serde_json::json!({"models": []}));
         println!("{listed}");
+        return Ok(());
+    }
+    // **Run as `codex exec --help`** (#2256 PR 3), as the harness asks
+    // whether it has `exec fork`: 0.174.0's command list, with or without
+    // `fork`, and nothing recorded, as for the listing above.
+    if matches!(args.get(1..3), Some([a, b]) if a == "exec" && b == "--help") {
+        let without = std::fs::read(&spec)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Answers>(&b).ok())
+            .is_some_and(|a| a.codex_without_fork);
+        println!("Run Codex non-interactively\n\nUsage: codex exec [OPTIONS] [PROMPT]\n");
+        println!("Commands:");
+        println!("  resume  Resume a previous session by id or pick the most recent with --last");
+        if !without {
+            println!("  fork    Fork a previous session by id into a new session");
+        }
+        println!("  help    Print this message or the help of the given subcommand(s)\n");
+        println!("Arguments:\n  [PROMPT]");
         return Ok(());
     }
     let record_in = std::fs::read(&spec)
@@ -295,13 +332,22 @@ fn act(me: &Path, args: &[String]) -> anyhow::Result<()> {
             &record,
             &serde_json::json!({"codex_home": codex_home_files(), "fds": descriptors()}),
         )?;
+        // **`exec fork <id>`** (#2256 PR 3): a new thread, or, failing,
+        // exit 1 before one begins.
+        let forked = (args.get(2).map(String::as_str) == Some("fork"))
+            .then(|| args.get(3).cloned().unwrap_or_default());
+        if forked.is_some() && a.fork_fails {
+            eprintln!("Error: no rollout found for that session");
+            std::process::exit(1);
+        }
         if let Some((text, ms)) = &a.sleep_when {
             if said.contains(text.as_str()) {
                 std::thread::sleep(std::time::Duration::from_millis(*ms));
             }
         }
+        let thread = forked.map_or_else(|| "fake-thread".to_string(), |p| forked_id(&p));
         for event in [
-            serde_json::json!({"type": "thread.started", "thread_id": "fake-thread"}),
+            serde_json::json!({"type": "thread.started", "thread_id": thread}),
             serde_json::json!({"type": "item.completed",
                 "item": {"type": "agent_message", "text": a.reply}}),
             serde_json::json!({"type": "turn.completed",
@@ -311,7 +357,10 @@ fn act(me: &Path, args: &[String]) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    if at_start.as_ref().is_some_and(|a| a.no_transcript_on_resume) && has("--resume") {
+    let unresumed = at_start
+        .as_ref()
+        .is_some_and(|a| a.no_transcript_on_resume || (a.fork_fails && has("--fork-session")));
+    if unresumed && has("--resume") {
         let id = args
             .iter()
             .position(|a| a == "--resume")
@@ -413,12 +462,32 @@ fn act(me: &Path, args: &[String]) -> anyhow::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(*ms));
             }
         }
+        for info in &a.rate_events {
+            println!(
+                "{}",
+                serde_json::json!({"type": "rate_limit_event", "rate_limit_info": info})
+            );
+        }
         let mut out = serde_json::json!({
             "type": "result",
             "subtype": if a.is_error { "error" } else { "success" },
             "is_error": a.is_error,
             "result": a.reply,
         });
+        // **The session it's on** (#2256 PR 3), as the real CLI says it:
+        // the one it was started with, or a fork's own.
+        if let Some(at) = args
+            .iter()
+            .position(|x| x == "--resume" || x == "--session-id")
+        {
+            let id = args.get(at + 1).cloned().unwrap_or_default();
+            out["session_id"] = if has("--fork-session") {
+                forked_id(&id)
+            } else {
+                id
+            }
+            .into();
+        }
         if let Some(s) = a.api_error_status {
             out["api_error_status"] = s.into();
         }
@@ -587,7 +656,10 @@ fn append(path: &Path, v: &serde_json::Value) -> anyhow::Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(f, "{v}")?;
+    // **One write per record** (#2256 PR 3): two stand-ins running at once
+    // append to one file, and `writeln!` on a `File` writes a line in
+    // pieces, which the other's can land between.
+    f.write_all(format!("{v}\n").as_bytes())?;
     Ok(())
 }
 
@@ -874,6 +946,19 @@ mod a_spawned_turn {
             requester: Requester,
             unattended: bool,
         ) -> Result<String> {
+            self.turn_in(turn, text, requester, unattended, Phase::Answer)
+                .await
+        }
+
+        /// [`Self::turn_as`], in `phase` (#2256 PR 7): a task's turn, say.
+        async fn turn_in(
+            &self,
+            turn: vilago_core::TurnId,
+            text: &str,
+            requester: Requester,
+            unattended: bool,
+            phase: Phase,
+        ) -> Result<String> {
             let address = match &requester {
                 Requester::Other { address, .. } => address.clone(),
                 _ => "yuki@x".to_string(),
@@ -886,7 +971,7 @@ mod a_spawned_turn {
                 &self.conv,
             )
             .await
-            .for_phase(&none, &self.st, &self.inst, &self.conv, &Phase::Answer)
+            .for_phase(&none, &self.st, &self.inst, &self.conv, &phase)
             .await;
             let key = self.inst.key();
             take_turn_bounded(Turn {
@@ -901,7 +986,7 @@ mod a_spawned_turn {
                 tail: &tail,
                 offer: false,
                 prompt: None,
-                phase: Phase::Answer,
+                phase,
                 activity: std::sync::Arc::new(std::sync::Mutex::new(
                     vilago_core::activity::State::armed(std::time::Instant::now(), turn_seed()),
                 )),
@@ -1013,6 +1098,68 @@ mod a_spawned_turn {
             !h.dir().join("config").join(".credentials.json").exists(),
             "a turn with a token also copied a login"
         );
+    }
+
+    /// **What the plan says in a spawned turn reaches its entry, answered or
+    /// failed** (#2256 PR 9, D9): a warning in an answer turn marks the
+    /// entry near until its reset, a failed turn's warning for another type
+    /// counts as well, and an `allowed` for a type clears it. Only status,
+    /// type and reset are kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_warning_in_a_spawned_turn_marks_its_entry_near_and_an_allowed_clears_it() {
+        if !crate::fake_cli::confinable() {
+            return;
+        }
+        let h = home("near", "s1");
+        let e = crate::holds::Entry {
+            paid_by: None,
+            name: "stand-in".into(),
+        };
+        let at = vilago_core::now();
+        let reset = at + 3600;
+        let answers = |reply: &str, is_error: bool, events: Vec<serde_json::Value>| Answers {
+            reply: reply.into(),
+            is_error,
+            api_error_status: is_error.then_some(500),
+            rate_events: events,
+            ..Answers::default()
+        };
+        assert_eq!(crate::holds::near_until(&h.home, &e, at), None);
+        h.fake.answers(answers(
+            "fine",
+            false,
+            vec![
+                serde_json::json!({"status": "allowed_warning", "resetsAt": reset,
+                "rateLimitType": "five_hour", "overageStatus": "allowed"}),
+            ],
+        ));
+        assert_eq!(h.turn("hello").await.unwrap(), "fine");
+        assert_eq!(crate::holds::near_until(&h.home, &e, at), Some(reset));
+        // A failed turn's warning counts too, and nothing of it but its
+        // status, type and reset is kept.
+        h.fake.answers(answers(
+            "boom",
+            true,
+            vec![
+                serde_json::json!({"status": "allowed_warning", "resetsAt": reset + 600,
+                "rateLimitType": "seven_day", "words": "secret words"}),
+            ],
+        ));
+        assert!(h.turn("again").await.is_err());
+        assert_eq!(crate::holds::near_until(&h.home, &e, at), Some(reset + 600));
+        let kept = std::fs::read_to_string(h.home.join("provider-refusals.json")).unwrap();
+        assert!(!kept.contains("secret"), "{kept}");
+        // An `allowed` for each type, and the entry is clear.
+        h.fake.answers(answers(
+            "fine",
+            false,
+            vec![
+                serde_json::json!({"status": "allowed", "rateLimitType": "five_hour"}),
+                serde_json::json!({"status": "allowed", "rateLimitType": "seven_day"}),
+            ],
+        ));
+        h.turn("later").await.unwrap();
+        assert_eq!(crate::holds::near_until(&h.home, &e, at), None);
     }
 
     /// **Only that group's folder, in a group with a visitor** (#971 R3; Yuki
@@ -1533,6 +1680,107 @@ mod a_spawned_turn {
                 "{tag}"
             );
         }
+    }
+
+    /// **One task at a time has the agent's own notes** (#2256 PR 7), as
+    /// turns are started in Yuki's one-to-one with j1. While another of j1's
+    /// tasks holds its memory lock, a task's turn runs with auto memory off,
+    /// and a reply keeps it and takes nothing. A task's turn holds the lock
+    /// while it runs, and lets it go when it ends, failed or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_holds_its_agents_notes_while_it_runs_and_a_second_runs_without_them() {
+        if !crate::fake_cli::confinable() {
+            return;
+        }
+        let mut h = home("memory-lock", "j1");
+        h.conv = ConvId::direct("j1@x", "yuki@x");
+        let key = h.inst.key();
+        let task = || Phase::Work {
+            task: vilago_core::TaskId("t1".into()),
+            handed_on: false,
+            hops: 0,
+            about: None,
+        };
+        let free = || crate::memory_lock::for_a_task(&h.home, &key, &mut Vec::new()).is_some();
+        // The environment of the process that was sent `text`: the last one
+        // started before it, since a held process answers several turns.
+        let memory_for = |text: &str| -> bool {
+            let mut env = None;
+            for r in h.seen() {
+                if r.get("env").is_some() {
+                    env = Some(r["env"].clone());
+                }
+                if r["said"].as_str().is_some_and(|s| s.contains(text)) {
+                    let env = env.expect("a process was started before it");
+                    return env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY").is_none();
+                }
+            }
+            panic!("the stand-in was never sent {text:?}");
+        };
+        let id = || vilago_core::TurnId::generated("test");
+
+        // Another task holds j1's notes.
+        let other = crate::memory_lock::for_a_task(&h.home, &key, &mut Vec::new())
+            .expect("the other task's lock");
+        h.turn_in(id(), "a second task", Requester::Owner, false, task())
+            .await
+            .expect("the second task's turn");
+        assert!(
+            !memory_for("a second task"),
+            "a second task ran with the agent's notes"
+        );
+        h.turn_in(
+            id(),
+            "a reply meanwhile",
+            Requester::Owner,
+            false,
+            Phase::Answer,
+        )
+        .await
+        .expect("the reply");
+        assert!(memory_for("a reply meanwhile"), "the reply lost its notes");
+        drop(other);
+        assert!(free(), "a reply or a task without the notes held the lock");
+
+        // A task alone has them, and holds them while it runs.
+        h.fake.answers(Answers {
+            reply: "ok".into(),
+            sleep_when: Some(("a slow task".into(), 3000)),
+            ..Answers::default()
+        });
+        let (turn, held) = tokio::join!(
+            h.turn_in(id(), "a slow task", Requester::Owner, false, task()),
+            async {
+                for _ in 0..200 {
+                    let sent = h.seen().iter().any(|r| {
+                        r["said"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("a slow task"))
+                    });
+                    if sent {
+                        return !free();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                panic!("the stand-in was never sent the slow task");
+            }
+        );
+        turn.expect("the slow task's turn");
+        assert!(memory_for("a slow task"), "a task alone lost its notes");
+        assert!(held, "the running task didn't hold its agent's notes");
+        assert!(free(), "the lock outlived its task's turn");
+
+        // And lets them go when it fails.
+        h.fake.answers(Answers {
+            reply: "ok".into(),
+            exit_code: Some(1),
+            ..Answers::default()
+        });
+        let _ = h
+            .turn_in(id(), "a failing task", Requester::Owner, false, task())
+            .await;
+        assert!(memory_for("a failing task"));
+        assert!(free(), "the lock outlived a failed task's turn");
     }
 
     /// **A held process from before a visit doesn't answer in it** (#971
@@ -4854,5 +5102,326 @@ mod a_spawned_turn_in_a_room {
             1,
             "Mo was answered other than once: {said:?}"
         );
+    }
+}
+
+/// **Trunk, fork and fold on the stand-in CLIs** (#2256 PR 3; D4): a work
+/// turn on a busy trunk forks it, on Claude Code and on Codex, and starts a
+/// new session, seeded from the chat, when the fork can't be made or the
+/// codex has no `exec fork`.
+#[cfg(test)]
+mod trunk_fork_and_fold {
+    use super::*;
+    use crate::hermetic::Install;
+    use crate::state::instance_dir;
+    use crate::work::{work_turn, SessionInUse, Work};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use vilago_core::{ConvId, InstanceKey, TaskId};
+    use vilago_tools::Requester;
+
+    const WITHIN: Duration = Duration::from_secs(30);
+
+    struct Forks {
+        i: Install,
+        fake: Fake,
+        key: InstanceKey,
+    }
+
+    /// Yuki's `v1` on the stand-in, as Claude Code or as Codex; `None`
+    /// where a turn can't be confined.
+    async fn forks(tag: &str, codex: bool) -> Option<Forks> {
+        if !confinable() {
+            return None;
+        }
+        let i = Install::new(tag, &[("yuki", &["v1"])]).await;
+        let fake = Fake::new(tag, "done");
+        if codex {
+            let login = i.home.join("codex-auth.json");
+            std::fs::write(&login, r#"{"OPENAI_API_KEY":"sk-made-up"}"#).unwrap();
+            std::fs::write(
+                i.home.join("config.toml"),
+                format!(
+                    "[providers.stand-in]\nkind = \"codex\"\nbin = {:?}\ncredentials = {:?}\n",
+                    fake.bin.display().to_string(),
+                    login.display().to_string(),
+                ),
+            )
+            .unwrap();
+        } else {
+            run_agents_on(&i.home, &fake, tag);
+        }
+        let key = i.agent("v1").0.key();
+        Some(Forks { i, fake, key })
+    }
+
+    impl Forks {
+        fn work_of(&self) -> Work {
+            Work {
+                handed_on: false,
+                home: self.i.home.clone(),
+                accounts: self.i.accounts.clone(),
+                st: Arc::new(self.i.st.clone()),
+                key: self.key.clone(),
+                requester: Some(Requester::Owner),
+                unattended: false,
+            }
+        }
+
+        /// A row for `v1` in the chat, its wake as if delivered: the test
+        /// hands it out itself.
+        fn row(&self, pointer: &str) -> TaskId {
+            let id = vilago_core::Tasks::open(&self.i.home)
+                .unwrap()
+                .create(vilago_core::NewRow {
+                    conv: ConvId("crew".into()),
+                    by: Some(vilago_core::Party::Human {
+                        human: self.key.human.clone(),
+                    }),
+                    verb: vilago_core::Verb::Do,
+                    pointer: vilago_core::Pointer::new(pointer).unwrap(),
+                    to: vilago_core::Party::Agent {
+                        instance: self.key.clone(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap()
+                .id;
+            crate::work::as_if_its_wake_started_it(&self.i.home);
+            id
+        }
+
+        async fn work(&self, id: &TaskId) {
+            work_turn(&self.work_of(), id).await.expect("the work turn");
+            crate::work::until_no_work_is_owed(&self.i.home).await;
+        }
+
+        fn tmp(&self) -> PathBuf {
+            instance_dir(&self.i.home, &self.key)
+                .join("workspace")
+                .join(".tmp")
+        }
+
+        /// Each run's argv, after the binary, in order.
+        fn runs(&self) -> Vec<Vec<String>> {
+            Fake::seen(&self.tmp())
+                .iter()
+                .filter_map(|r| r["argv"].as_array().cloned())
+                .map(|a| {
+                    a.iter()
+                        .skip(1)
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn stored(&self) -> BTreeMap<String, String> {
+            crate::claude_code::sessions(&self.i.home).load().by_key
+        }
+
+        /// The chat's work trunk.
+        fn trunk(&self) -> String {
+            self.stored()
+                .into_keys()
+                .find(|k| k.ends_with("|work"))
+                .expect("a trunk")
+        }
+    }
+
+    /// **A Claude Code work turn on a busy trunk forks it** (D4): its run is
+    /// `--resume <trunk> --fork-session`, and the id the CLI says is kept as
+    /// the row's branch. The trunk's stays as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claude_work_turn_on_a_busy_trunk_forks_it() {
+        let Some(f) = forks("fork-claude", false).await else {
+            return;
+        };
+        let (a, b) = (f.row("a.md"), f.row("b.md"));
+        f.work(&a).await;
+        let trunk = f.trunk();
+        let parent = f.stored()[&trunk].clone();
+        let busy = SessionInUse::try_take(&f.i.home, &trunk).expect("the trunk is free");
+        f.work(&b).await;
+        drop(busy);
+        let runs = f.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let at = runs[1]
+            .iter()
+            .position(|x| x == "--resume")
+            .expect("resumed");
+        assert_eq!(
+            runs[1][at + 1..at + 3],
+            [parent.clone(), "--fork-session".into()]
+        );
+        let branch = f.stored()[&format!("{trunk}#{}", b.0)].clone();
+        assert!(branch.starts_with(&format!("{parent}-fork-")), "{branch}");
+        assert_eq!(f.stored()[&trunk], parent, "the trunk is as it was");
+    }
+
+    /// **A Claude Code fork that can't be made** (the fallback in D4): its
+    /// run says its parent can't be resumed, and the turn starts a new
+    /// session, kept as the row's branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claude_fork_that_cant_be_made_starts_a_new_session() {
+        let Some(f) = forks("fork-claude-fails", false).await else {
+            return;
+        };
+        let (a, b) = (f.row("a.md"), f.row("b.md"));
+        f.work(&a).await;
+        let trunk = f.trunk();
+        let parent = f.stored()[&trunk].clone();
+        f.fake.answers(Answers {
+            reply: "done".into(),
+            fork_fails: true,
+            ..Answers::default()
+        });
+        let busy = SessionInUse::try_take(&f.i.home, &trunk).unwrap();
+        f.work(&b).await;
+        drop(busy);
+        let runs = f.runs();
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert!(runs[1].contains(&"--fork-session".to_string()), "{runs:?}");
+        let at = runs[2]
+            .iter()
+            .position(|x| x == "--session-id")
+            .expect("a new session");
+        let branch = f.stored()[&format!("{trunk}#{}", b.0)].clone();
+        assert_eq!(runs[2][at + 1], branch);
+        assert_ne!(branch, parent);
+    }
+
+    /// **A Codex work turn on a busy trunk forks it** (D4): `codex exec fork
+    /// <trunk> -`, and the thread it starts is kept as the row's branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codex_work_turn_on_a_busy_trunk_forks_it() {
+        let Some(f) = forks("fork-codex", true).await else {
+            return;
+        };
+        let (a, b) = (f.row("a.md"), f.row("b.md"));
+        f.work(&a).await;
+        let trunk = f.trunk();
+        assert_eq!(f.stored()[&trunk], "fake-thread");
+        let busy = SessionInUse::try_take(&f.i.home, &trunk).unwrap();
+        f.work(&b).await;
+        drop(busy);
+        let runs = f.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(runs[1][..4], ["exec", "fork", "fake-thread", "-"]);
+        let branch = f.stored()[&format!("{trunk}#{}", b.0)].clone();
+        assert!(branch.starts_with("fake-thread-fork-"), "{branch}");
+        assert!(crate::codex::forks(&f.fake.bin));
+    }
+
+    /// **A codex with no `exec fork`** (j2's review of the design, 1): the
+    /// second row's turn starts a new thread, seeded from the chat, kept as
+    /// its branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_codex_starts_a_branch_as_a_new_thread() {
+        let Some(f) = forks("fork-codex-old", true).await else {
+            return;
+        };
+        f.fake.answers(Answers {
+            reply: "done".into(),
+            codex_without_fork: true,
+            ..Answers::default()
+        });
+        let (a, b) = (f.row("a.md"), f.row("b.md"));
+        f.work(&a).await;
+        let trunk = f.trunk();
+        let busy = SessionInUse::try_take(&f.i.home, &trunk).unwrap();
+        f.work(&b).await;
+        drop(busy);
+        let runs = f.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(runs[1][0], "exec");
+        assert!(runs[1][1].starts_with("--"), "a new thread: {runs:?}");
+        assert_eq!(f.stored()[&format!("{trunk}#{}", b.0)], "fake-thread");
+        assert!(!crate::codex::forks(&f.fake.bin));
+    }
+
+    /// **A Codex fork that can't be made**: the turn runs again as a new
+    /// thread.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codex_fork_that_cant_be_made_starts_a_new_thread() {
+        let Some(f) = forks("fork-codex-fails", true).await else {
+            return;
+        };
+        let (a, b) = (f.row("a.md"), f.row("b.md"));
+        f.work(&a).await;
+        let trunk = f.trunk();
+        f.fake.answers(Answers {
+            reply: "done".into(),
+            fork_fails: true,
+            ..Answers::default()
+        });
+        let busy = SessionInUse::try_take(&f.i.home, &trunk).unwrap();
+        f.work(&b).await;
+        drop(busy);
+        let runs = f.runs();
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert_eq!(runs[1][..2], ["exec", "fork"]);
+        assert!(runs[2][1].starts_with("--"), "a new thread: {runs:?}");
+        assert_eq!(f.stored()[&format!("{trunk}#{}", b.0)], "fake-thread");
+    }
+
+    /// **Two rows in one chat at `"slots"` run at once, each on a session
+    /// of its own** (section 10's test 4): the second starts while the
+    /// first is still running, and no session ever has two turns on it
+    /// (`until_no_work_is_owed` fails a test that saw two). Whichever took
+    /// the trunk first holds it, and the other is on its branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_rows_in_one_chat_at_slots_run_at_once_each_on_its_own_session() {
+        let Some(f) = forks("fork-slots", false).await else {
+            return;
+        };
+        let cfg = f.i.home.join("config.toml");
+        let mut c = std::fs::read_to_string(&cfg).unwrap();
+        c.push_str("\n[work]\nmode = \"slots\"\n");
+        std::fs::write(&cfg, c).unwrap();
+        f.fake.answers(Answers {
+            reply: "done".into(),
+            sleep_when: Some(("a.md".into(), 4000)),
+            ..Answers::default()
+        });
+        let (a, b) = (f.row("a.md"), f.row("b.md"));
+        crate::work::work_each_room(
+            f.work_of(),
+            vec![a.clone(), b.clone()],
+            crate::work::Again::Always,
+        );
+        let said = |what: &str| {
+            Fake::seen(&f.tmp())
+                .iter()
+                .any(|r| r["said"].as_str().is_some_and(|s| s.contains(what)))
+        };
+        let until = std::time::Instant::now() + WITHIN;
+        while !said("b.md") {
+            assert!(
+                std::time::Instant::now() < until,
+                "the second row never ran: {:?}",
+                Fake::seen(&f.tmp())
+                    .iter()
+                    .filter_map(|r| r["said"].as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            crate::work::slots::running(&f.i.home)
+                .iter()
+                .any(|r| r.row == a),
+            "the second ran after the first: not at once"
+        );
+        crate::work::until_no_work_is_owed(&f.i.home).await;
+        let trunk = f.trunk();
+        let stored = f.stored();
+        let branches: Vec<&String> = [&a, &b]
+            .into_iter()
+            .filter_map(|r| stored.get(&format!("{trunk}#{}", r.0)))
+            .collect();
+        assert_eq!(branches.len(), 1, "one row on a branch: {stored:?}");
+        assert_ne!(&stored[&trunk], branches[0]);
     }
 }

@@ -394,6 +394,7 @@ fn a_repeat_is_absent_unless_set() {
         parent: None,
         titled_by: None,
         raised_from: None,
+        from_their_words: false,
         tags: Vec::new(),
     })
     .unwrap();
@@ -421,7 +422,7 @@ fn a_hand_on_keeps_the_repeat_and_drops_the_holders_own() {
     let mia = Party::Human {
         human: HumanId("mia".into()),
     };
-    let r = act(&t, &r, TaskAct::Reassigned { to: mia });
+    let r = act(&t, &r, TaskAct::reassigned(mia));
     assert_eq!(
         r.repeat,
         Some(rep(weekly(1, &[Tue]))),

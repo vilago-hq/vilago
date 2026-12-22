@@ -72,7 +72,8 @@ vilago setup [--provider KIND] [--key KEY] [--model ID] [--base-url URL]
 
   A config.toml that setup writes new holds an empty [proxy], which keeps real
   tokens out of agents' reach; taking it out turns that off. --force leaves a
-  config.toml's [proxy] as it is.
+  config.toml's [proxy] as it is. It holds [work] taper = \"none\" too: work
+  isn't held back at night for an update this install doesn't have.
 
   DOMAIN is the chatmail relay this install's accounts are made on, written
   into config.toml as `chatmail`. Without --chatmail it is VILAGO_CHATMAIL,
@@ -103,12 +104,12 @@ impl Kind {
             "codex" => Self::Codex,
             "openai-compatible" | "compatible" => Self::Compatible,
             // **Not an alias for any endpoint** (#591). On the key card
-            // `openai` is a key for live calls, and not offered to agents to
-            // run on (#416); here it named a generic endpoint. One word, two
-            // meanings, so it names neither.
+            // `openai` is a key for live calls and pictures, and not offered
+            // to agents to run on (#416, #2219); here it named a generic
+            // endpoint. One word, two meanings, so it names neither.
             "openai" => bail!(
-                "an OpenAI key is for calls (#416). To run agents on OpenAI, use \
-                 --provider compatible --base-url https://api.openai.com/v1"
+                "an OpenAI key is for calls and pictures (#416, #2219). To run agents on \
+                 OpenAI, use --provider compatible --base-url https://api.openai.com/v1"
             ),
             other => bail!("unknown provider {other:?}. {USAGE}"),
         })
@@ -755,6 +756,21 @@ fn turn_proxy_on(root: &mut toml::value::Table) {
 const PROXY_NOTE: &str =
     "# [proxy] keeps real tokens out of agents' reach. Taking it out turns it off.\n";
 
+/// **No taper on a new install** (#2256 PR 5, D7): `[work] taper = "none"`.
+/// The taper holds new work back from 02:00 to make room for a nightly
+/// update, and a new install has none. Absent, the key is that taper, which
+/// is what an install set up before PR 5 keeps. Only a file setup writes
+/// new, as [`turn_proxy_on`].
+fn no_taper(root: &mut toml::value::Table) {
+    let mut work = toml::value::Table::new();
+    work.insert("taper".into(), crate::config::NO_TAPER.into());
+    root.insert("work".into(), toml::Value::Table(work));
+}
+
+/// The header line that says what a new config's `[work]` is for.
+const TAPER_NOTE: &str = "# [work] taper \"none\": nothing here holds new work back at night. \
+     \"02:00-03:45\" would, for a nightly update.\n";
+
 /// The TOML for the config, with a header saying where it came from.
 ///
 /// `chatmail` is `--chatmail`: written when given. Without it the file keeps
@@ -872,9 +888,14 @@ fn render_config(
     let new_file = existing.is_none();
     if new_file {
         turn_proxy_on(&mut root);
+        no_taper(&mut root);
     }
     let body = toml::to_string(&toml::Value::Table(root))?;
-    let proxy_note = if new_file { PROXY_NOTE } else { "" };
+    let proxy_note = if new_file {
+        format!("{PROXY_NOTE}{TAPER_NOTE}")
+    } else {
+        String::new()
+    };
     let pictures_note = if pictures {
         format!(
             "# [images] borrows provider {:?}'s key to make pictures.\n",
@@ -1140,10 +1161,11 @@ fn write_without_a_provider(home: &Path, chatmail: Option<&str>) -> Result<Writt
         toml::Value::Table(toml::value::Table::new()),
     );
     turn_proxy_on(&mut root);
+    no_taper(&mut root);
     let text = format!(
         "# No AI yet, written by `vilago setup` (#2123). After joining, the person\n\
          # chooses one in the Vilago app's Setup; `vilago setup --force --provider KIND`\n\
-         # adds one here instead.\n{PROXY_NOTE}{}",
+         # adds one here instead.\n{PROXY_NOTE}{TAPER_NOTE}{}",
         toml::to_string(&toml::Value::Table(root))?
     );
     let parsed: Config = toml::from_str(&text).context("the generated config is not valid")?;
@@ -1264,10 +1286,9 @@ async fn inbox_opened(
         }
     }
     let relay = ctx
-        .get_config(crate::dc::Config::ConfiguredAddr)
+        .get_primary_self_addr()
         .await
         .ok()
-        .flatten()
         .and_then(|a| a.split('@').nth(1).map(str::to_string))
         .unwrap_or_else(|| "its mail server".into());
     bail!(
@@ -1901,6 +1922,35 @@ mod tests {
         write_without_a_provider(&home, Some("relay.example.org")).unwrap();
         let c = crate::providers::load_config(&home).expect("an install with no AI loads");
         assert!(c.proxy_on());
+    }
+
+    /// **A new install has no taper** (#2256 PR 5, D7): both ways setup
+    /// writes a config new say `taper = "none"`, which the slots read as no
+    /// taper. A merge into a config that's there adds no `[work]`, so an
+    /// install set up before keeps the taper its absent key means.
+    #[test]
+    fn a_new_config_has_no_taper_and_a_merge_adds_none() {
+        let o = opts(&["--provider", "codex"]);
+        let c = candidate_for(Kind::Codex, &o, None).unwrap();
+        let text = render_config(None, &c, None, Some("relay.example.org")).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        parsed.validate().unwrap();
+        let taper = |c: &Config| c.work.as_ref().and_then(|w| w.taper.clone());
+        assert_eq!(taper(&parsed).as_deref(), Some("none"), "{text}");
+        assert!(text.contains(TAPER_NOTE), "{text}");
+        let slots = crate::work::slots::Settings::from_section(parsed.work.as_ref(), 16_000_000);
+        assert_eq!(slots.mode, crate::config::WorkMode::Slots, "{text}");
+        assert_eq!(slots.taper, None, "{text}");
+
+        let home = vilago_core::test_support::scratch("setup-no-provider-taper");
+        write_without_a_provider(&home, Some("relay.example.org")).unwrap();
+        let c2 = crate::providers::load_config(&home).expect("an install with no AI loads");
+        assert_eq!(taper(&c2).as_deref(), Some("none"));
+
+        let merged =
+            render_config(Some("chatmail = \"relay.example.org\"\n"), &c, None, None).unwrap();
+        let parsed: Config = toml::from_str(&merged).unwrap();
+        assert!(parsed.work.is_none(), "{merged}");
     }
 
     /// **Merging into a config that's there leaves `[proxy]` as it is**

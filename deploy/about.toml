@@ -1,0 +1,49 @@
+# What `deploy/licenses.sh` accepts (#2213, #489): the licences of the crates
+# linked into `vilago`, which the image lists at
+# /usr/share/doc/vilago/THIRD-PARTY-LICENSES.txt. A crate under any other
+# licence fails the merge check and the image build, so a new dependency's
+# licence is a decision somebody makes rather than something nobody saw.
+#
+# **Permissive licences and MPL-2.0.** MPL-2.0 is our own libraries' licence
+# (LICENSE says which covers what) and deltachat's, symphonia's and
+# attohttpc's. Where a crate offers a choice (`MIT OR Apache-2.0`) cargo-about
+# takes the first of these that satisfies it, in this order.
+accepted = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-3-Clause",
+  "BSD-2-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Unlicense",
+  "CC0-1.0",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "MPL-2.0",
+]
+
+# What's linked into the binary the image ships, for the platform it ships on:
+# no crate that's only for Windows or macOS, and none that's only for tests
+# (`dev`) or for the build (`build`, which isn't linked in).
+targets = ["x86_64-unknown-linux-gnu"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# **AGPL-3.0-or-later is accepted for these four crates and no others.** They
+# are ours, and Cargo.toml says so; a third-party crate under the AGPL is
+# refused like any other licence that isn't on the list. A new AGPL crate of
+# ours is added here, which is the point.
+[vilago]
+accepted = ["AGPL-3.0-or-later"]
+
+[vilago-home]
+accepted = ["AGPL-3.0-or-later"]
+
+[vilago-integrations]
+accepted = ["AGPL-3.0-or-later"]
+
+[vilago-sshagent]
+accepted = ["AGPL-3.0-or-later"]

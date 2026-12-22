@@ -463,6 +463,111 @@ pub fn language_for(filename: &str) -> String {
     .to_string()
 }
 
+/// **Whether `l` names a syntax language** (#2279): a programming or markup
+/// one, or plain text. What an agent passes as `language` that is not one
+/// ("English") is ignored, so the extension decides, and a `.md` stays prose.
+/// Any case. Generous on purpose: a language missing here costs only that its
+/// override is ignored for the extension's own answer.
+pub fn is_syntax_language(l: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "plaintext",
+        "text",
+        "txt",
+        "log",
+        "markup",
+        "html",
+        "xml",
+        "svg",
+        "mathml",
+        "css",
+        "scss",
+        "less",
+        "clike",
+        "javascript",
+        "js",
+        "jsx",
+        "typescript",
+        "ts",
+        "tsx",
+        "json",
+        "json5",
+        "jsonc",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "python",
+        "py",
+        "rust",
+        "rs",
+        "go",
+        "golang",
+        "c",
+        "cpp",
+        "c++",
+        "csharp",
+        "cs",
+        "java",
+        "kotlin",
+        "scala",
+        "swift",
+        "objectivec",
+        "dart",
+        "ruby",
+        "rb",
+        "php",
+        "perl",
+        "lua",
+        "r",
+        "julia",
+        "matlab",
+        "bash",
+        "sh",
+        "shell",
+        "zsh",
+        "fish",
+        "powershell",
+        "batch",
+        "sql",
+        "graphql",
+        "protobuf",
+        "makefile",
+        "cmake",
+        "docker",
+        "dockerfile",
+        "groovy",
+        "gradle",
+        "nix",
+        "haskell",
+        "elixir",
+        "erlang",
+        "clojure",
+        "lisp",
+        "scheme",
+        "ocaml",
+        "fsharp",
+        "zig",
+        "fortran",
+        "pascal",
+        "vb",
+        "asm",
+        "assembly",
+        "wasm",
+        "latex",
+        "tex",
+        "diff",
+        "http",
+        "nginx",
+        "regex",
+        "hcl",
+        "terraform",
+        "csv",
+        "webmanifest",
+    ];
+    let l = l.trim().to_lowercase();
+    KNOWN.contains(&l.as_str())
+}
+
 /// One remark a person left, as the app sends it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Comment {
@@ -605,6 +710,25 @@ pub fn reviews_in(raw: &str) -> Vec<(u32, Review)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A human language is not a syntax language** (#2279): "English" on a
+    /// `.md` made it source. Any case; the ones the extension table names are
+    /// all known, so an override that restates it still counts.
+    #[test]
+    fn a_human_language_is_not_a_syntax_language() {
+        for no in ["English", "français", "prose", "", "  "] {
+            assert!(!is_syntax_language(no), "{no:?}");
+        }
+        for yes in ["python", "Python", " rust ", "markup", "plaintext", "bash"] {
+            assert!(is_syntax_language(yes), "{yes:?}");
+        }
+        for f in [
+            "a.rs", "a.py", "a.sh", "a.yml", "a.html", "a.c", "a.rb", "Makefile",
+        ] {
+            let l = language_for(f);
+            assert!(is_syntax_language(&l), "{f} -> {l}");
+        }
+    }
 
     /// **`null` is not an absent field, and the app sends it.**
     ///

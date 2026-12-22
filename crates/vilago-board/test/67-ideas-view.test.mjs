@@ -4,7 +4,7 @@
 // visitor's, keyed by which each is.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EX, REPLACED, clone, unescape, go, loadCard, facts, row } from './harness.mjs';
+import { EX, REPLACED, clone, unescape, go, loadCard, facts, row, asYuki, yukisSeat, keyed, html } from './harness.mjs';
 import { ideasCard, ideaOf, tapIdea, ideaSettles, shows } from './harness.mjs';
 
 const held = (run) => run.ev('VIEWS.has(document.getElementById("list"))');
@@ -29,7 +29,7 @@ const SCREENS = [
     return r;
   }, "pick your agent's chat"],
   ['an idea with Copy', () => { const r = ideasCard(); tapIdea(r, 'week'); return r; }, '>Copy</button>'],
-  ['the replaced card', () => loadCard([facts([row('t1')]), REPLACED]), 'Scroll down for the current card.'],
+  ['the replaced card', () => loadCard([facts([row('t1')]), REPLACED]), 'Close it and open the newest Vilago below.'],
   ['a newer card on its way', () => loadCard([facts([row('t1')], { v: 99 })]), 'A newer Vilago app is on its way'],
   ["a visitor's", visitor, "Visitors can't read the group board."],
 ];
@@ -66,18 +66,31 @@ test('the Ideas tab swaps both ways with the Tasks list and with the Jobs tab', 
   tapIdea(run, 'week');
   assert.ok(run.text().includes('data-idea-copy="week"'), 'still wired: ' + run.text());
 });
-test('a frozen card goes from a Preact tab, and from the Tasks list, to its screen, with nothing of either left', () => {
-  for (const hash of ['#ideas', '#jobs', '']) {
-    const run = loadCard([facts([row('t1')], { people: { yuki: ['yukis-hash'] }, standing: { agent: 'j1', allowed: [] } }),
-      EX.facts_seat], { selfAddr: 'yukis-hash', hash, echo: false });
-    run.text();
-    run.arrive(REPLACED);
-    const t = run.text();
-    assert.ok(t.includes('replaced by a newer one') && !t.includes('Try an idea') && !t.includes('id="row-t1"'), hash + ': ' + t);
-    assert.equal(held(run), true, hash);
-    assert.equal(run.el('tabs').innerHTML, '', hash + ': no bar');
+// #2272. The signed replacement can arrive while any tab is open, or
+// already be in its history when an old link opens the app.
+for (const tab of ['work', 'jobs', 'agents', 'setup', 'ideas']) {
+  for (const live of [true, false]) {
+    test(`replacement takes over ${tab} ${live ? 'live' : 'during replay'}`, () => {
+      const updates = [facts([row('t1')], yukisSeat), EX.facts_seat];
+      const run = loadCard(live ? updates : [...updates, REPLACED],
+        { ...asYuki, hash: '#' + tab, page: keyed(html), crypto: true, echo: false });
+      if (live) {
+        run.text();
+        const current = run.el('tabs').querySelectorAll('[aria-current]');
+        assert.deepEqual(current.map((b) => b.dataset.tab), [tab === 'work' ? 'tasks' : tab]);
+        run.arrive(REPLACED);
+      }
+      run.text();
+      const list = run.el('list');
+      assert.equal(list.textContent, 'This copy stopped updating. Close it and open the newest Vilago below.');
+      assert.match(list.innerHTML, /role="alert"><h1>This copy stopped updating\.<\/h1>/);
+      assert.equal(held(run), true);
+      for (const id of ['sub', 'tabs', 'pills', 'warnbox', 'foot', 'newer', 'picker']) {
+        assert.equal(run.el(id).innerHTML, '', id);
+      }
+    });
   }
-});
+}
 
 // ---- Identity ----
 
@@ -107,7 +120,7 @@ test('the replaced screen after the on-its-way one is drawn afresh', () => {
   const coming = one(run, '.empty');
   assert.ok(coming, run.text());
   run.arrive(REPLACED);
-  assert.ok(run.text().includes('Scroll down for the current card.'), run.text());
+  assert.ok(run.text().includes('Close it and open the newest Vilago below.'), run.text());
   assert.ok(one(run, '.empty') !== coming, "the last screen's node");
 });
 

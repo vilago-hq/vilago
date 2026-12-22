@@ -37,7 +37,7 @@ ARG MISE_VERSION=2026.9.12
 
 # ---------------------------------------------------------------- builder
 
-FROM docker.io/library/rust:1-bookworm AS builder
+FROM docker.io/library/rust:1-bookworm AS source
 
 # dc-core's own build needs these; the rust image already carries a C toolchain.
 #
@@ -60,12 +60,13 @@ RUN apt-get update \
 # in `docs/adr/0007-calls.md`; bumping it means moving both, and the ADR's
 # citations are line-numbered against this tree.
 #
-# **A tagged release, `v2.63.0`** (2026-10-09; was `322dd11`, 2.60.0-dev).
-# Bumped for upstream `75a80fb`, which stops dropping the read receipt a
-# person's multi-relay profile asks for at its other address: MEASURED on
-# base, every message Yuki sent showed one tick. Pinned by commit, so a moved
-# tag cannot change what is built.
-ARG DC_CORE_REV=de6f46971002c64b293d6095e66d8a1b7a11fd43
+# **A tagged release, `v2.72.0`** (2026-12-17; was `v2.63.0`, `de6f469`).
+# Bumped for 2.69 (webxdc apps no longer arrive as plain files), 2.64 (SMTP
+# failover, the shutdown-timeout abort and an IMAP busy loop), 2.66 (no more
+# full table scans) and 2.67 (the TLS regression 2.65 brought). Opening an
+# older database migrates its address-contacts to key-contacts, one way
+# (2.70). Pinned by commit, so a moved tag cannot change what is built.
+ARG DC_CORE_REV=7411de1fd65c19b418146e62f065a460d1f792e1
 
 WORKDIR /src
 # Cloned to the path `Cargo.toml` names, so there is one statement of where
@@ -73,8 +74,34 @@ WORKDIR /src
 RUN git clone --filter=blob:none https://github.com/chatmail/core.git deltachat-core-rust \
     && git -C deltachat-core-rust checkout --detach "${DC_CORE_REV}"
 
-COPY . /src/vilago
+# Load Rust before copying the rest of the tree. A source change should
+# rerun the licence check without downloading the toolchain all over again.
 WORKDIR /src/vilago
+COPY rust-toolchain.toml ./
+RUN cargo --version
+COPY . /src/vilago
+
+# ---------------------------------------------------------------- licences
+#
+# The merge checks build just this stage on the proposed merge. A normal
+# image build continues from the same stage and compiles with --locked, so
+# both use the same Cargo.lock, core revision and licence policy (#2213).
+# The resulting list includes the notices for bundled native libraries.
+#
+# **Pinned**, as mise and dc-core are: cargo-about 0.9.3 (crates.io, released
+# 2026-10-26), built from source in a stage of its own so that its layer is
+# made once and reused. The `cli` feature is what makes the binary.
+FROM docker.io/library/rust:1-bookworm AS about
+ARG CARGO_ABOUT_VERSION=0.9.3
+RUN cargo install --locked --features cli --root /opt/about "cargo-about@${CARGO_ABOUT_VERSION}"
+
+FROM source AS licenses
+COPY --from=about /opt/about/bin/cargo-about /usr/local/bin/cargo-about
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    deploy/licenses.sh /out/licenses
+
+FROM licenses AS builder
 
 # **The commit `vilago --version` names** (#488). The build context is a copy
 # of the tree with no `.git`, so `build.rs` cannot ask git here and the image
@@ -106,7 +133,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/vilago/target,sharing=locked \
     mkdir -p /out \
-    && cargo build --release -p vilago --bin vilago \
+    && VILAGO_VPX_TIMING=/out/libvpx-time cargo build --locked --release -p vilago --bin vilago \
+    && if [ -f /out/libvpx-time ]; then cat /out/libvpx-time && rm /out/libvpx-time; fi \
     && cp target/release/vilago /out/vilago \
     && strip /out/vilago
 
@@ -389,6 +417,20 @@ WORKDIR /home/vilago
 
 # The harness, from the builder's staging directory.
 COPY --from=builder /out/vilago /usr/local/bin/vilago
+
+# **The licences travel with the binary** (#2213, #489): ours, and the list of
+# every crate linked into it with its licence's text, in the one place
+# `deploy/release.sh` looks and a person can find (`docker run --rm
+# --entrypoint cat <image> /usr/share/doc/vilago/THIRD-PARTY-LICENSES.txt`).
+# `COPY` writes as root whoever `USER` is.
+#
+# **No `--chmod` here, which would have been 0644** (MEASURED on the first
+# end-to-end build of this, 2026-12-19): it applies to the directory `COPY`
+# makes too, and a directory at 0644 can't be entered, so nothing in it could
+# be read or copied out. The files are 0644 already: `licenses.sh` makes the
+# list so, and git keeps the LICENSE files so.
+COPY LICENSE LICENSE-AGPL-3.0.txt LICENSE-MPL-2.0.txt /usr/share/doc/vilago/
+COPY --from=licenses /out/licenses/THIRD-PARTY-LICENSES.txt /usr/share/doc/vilago/THIRD-PARTY-LICENSES.txt
 
 # **The harness installs tools. Never the agent, and never a shim.**
 #

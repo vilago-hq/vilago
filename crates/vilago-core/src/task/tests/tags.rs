@@ -287,12 +287,7 @@ fn tags_fold_in_the_order_added_and_a_repeat_changes_nothing() {
     );
     assert!(crate::wake::wakes_for(&[tr], std::slice::from_ref(&r)).is_empty());
     let r = act(&t, &r, person("yuki"), TaskAct::Reopened { note: None });
-    let r = act(
-        &t,
-        &r,
-        person("yuki"),
-        TaskAct::Reassigned { to: person("ana") },
-    );
+    let r = act(&t, &r, person("yuki"), TaskAct::reassigned(person("ana")));
     assert_eq!(
         r.tags,
         tags(&["money", "b", "c", "d"]),

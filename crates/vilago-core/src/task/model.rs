@@ -551,6 +551,10 @@ pub enum TaskAct {
         /// no message (a job, the harness), and on rows written before this.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raised_from: Option<String>,
+        /// The agent raised this row on its person's own words (#2308).
+        /// Unlike raised_from, never inherited by another turn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_their_words: bool,
         /// **Its tags** (#2080, §2): those lifted from its title, those it
         /// was given, then those it copies (§3), in that order, at most
         /// [`TAGS_MAX`](super::TAGS_MAX). Empty on a row without, and on rows
@@ -567,6 +571,12 @@ pub enum TaskAct {
     Claimed,
     Reassigned {
         to: Party,
+        /// Absent on personal hand-ons and in existing logs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<AgentMove>,
+        /// What prompted this move, independent of the original ask.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_their_words: bool,
     },
     Closed {
         note: Option<String>,
@@ -706,6 +716,14 @@ pub enum TaskAct {
     Paused {
         for_task: TaskId,
     },
+    /// **Held while its agent is paused** (#2256 PR 6; D6): its person
+    /// paused the agent, and the harness stopped the turn on it. `why` is
+    /// `"paused"`. It stays `Claimed`, goes first in its queue when the agent
+    /// is resumed, and its next turn picks up from its notes. By the harness
+    /// alone. An older build skips the line.
+    Held {
+        why: String,
+    },
     /// **A tag added** (#2080, §2): by whoever may note the row
     /// ([`authorize`]'s `"tag"`). It moves nothing, wakes nobody and is no
     /// result, and a duplicate or a sixth changes nothing. One tag an act,
@@ -735,6 +753,15 @@ pub enum Wakes {
 }
 
 impl TaskAct {
+    /// A hand-on without a move note (the original personal-item format).
+    pub fn reassigned(to: Party) -> Self {
+        Self::Reassigned {
+            to,
+            reason: None,
+            from_their_words: false,
+        }
+    }
+
     /// **A plain cancel**, with its note: not a stop (#1296, step 5).
     pub fn cancelled(note: Option<String>) -> TaskAct {
         TaskAct::Cancelled {
@@ -766,7 +793,11 @@ impl TaskAct {
         match self {
             // New work, or work that just became somebody else's.
             // Asked of another person's agent: nobody, until they say yes.
-            TaskAct::Created { asked: true, .. } => Wakes::Nobody,
+            TaskAct::Created { asked: true, .. }
+            | TaskAct::Reassigned {
+                reason: Some(AgentMove { asked: true, .. }),
+                ..
+            } => Wakes::Nobody,
             TaskAct::Created { .. } | TaskAct::Reassigned { .. } | TaskAct::Allowed { .. } => {
                 Wakes::Addressee
             }
@@ -792,7 +823,9 @@ impl TaskAct {
             TaskAct::Waiting { .. } | TaskAct::Replied { .. } => Wakes::Nobody,
             // **A mark and a pause** (#1649): the lane reorders itself, and
             // a stat's lane is stopped by its watch, not by a wake.
-            TaskAct::Marked { .. } | TaskAct::Paused { .. } => Wakes::Nobody,
+            // **Held while its agent is paused** (#2256 PR 6): nothing
+            // runs for it until its agent is resumed.
+            TaskAct::Marked { .. } | TaskAct::Paused { .. } | TaskAct::Held { .. } => Wakes::Nobody,
             // **A tag** (#2080, §2): a note's kind of act.
             TaskAct::Tagged { .. } | TaskAct::Untagged { .. } => Wakes::Nobody,
         }
@@ -802,7 +835,11 @@ impl TaskAct {
     /// leaves it where it is (#1022 PR 4: a date, Later and Now).
     pub fn state(&self) -> Option<State> {
         Some(match self {
-            TaskAct::Created { asked: true, .. } => State::Asked,
+            TaskAct::Created { asked: true, .. }
+            | TaskAct::Reassigned {
+                reason: Some(AgentMove { asked: true, .. }),
+                ..
+            } => State::Asked,
             TaskAct::Created { .. }
             | TaskAct::Reassigned { .. }
             | TaskAct::Reopened { .. }
@@ -823,6 +860,7 @@ impl TaskAct {
             | TaskAct::Replied { .. }
             | TaskAct::Marked { .. }
             | TaskAct::Paused { .. }
+            | TaskAct::Held { .. }
             | TaskAct::Tagged { .. }
             | TaskAct::Untagged { .. } => return None,
         })
@@ -860,6 +898,10 @@ impl TaskAct {
             } => "marked stat",
             TaskAct::Marked { level: None, .. } => "unmarked",
             TaskAct::Paused { .. } => "paused",
+            TaskAct::Held { .. } => "held",
+            TaskAct::Reassigned {
+                reason: Some(_), ..
+            } => "moved",
             TaskAct::Claimed
             | TaskAct::Reassigned { .. }
             | TaskAct::Edited { .. }
@@ -1090,6 +1132,8 @@ pub struct Row {
     /// its last Reassigned; `None` and 0 before any. Derived.
     pub handed_by: Option<Party>,
     pub handed_at: u64,
+    /// Distinguishes two assignments to the same holder, even in one second.
+    pub handed_seq: u64,
     /// **Stopped by its agent for its person** (#1296, step 5): whom for, and
     /// what replaced it, while its end is that stop. Derived.
     pub stopped: Option<Stopped>,
@@ -1106,6 +1150,9 @@ pub struct Row {
     /// **The stat task it was paused for** (#1649), from its
     /// [`TaskAct::Paused`] until it moves again. Derived.
     pub paused: Option<TaskId>,
+    /// **Why it was held** (#2256 PR 6): `"paused"`, from its
+    /// [`TaskAct::Held`] until it moves again. Derived.
+    pub held: Option<String>,
     /// **The rows its ask said it comes after** (#1343), as its `Created`
     /// named them: what its line says it was added after. Never what it
     /// waits on now, which is [`crate::waiting_on`]'s to say.
@@ -1206,7 +1253,7 @@ impl RowNote {
     /// **A line on the task** (#1071): a note, or a comment from before
     /// notes -- what someone said on it, apart from what an act said.
     pub fn is_line(&self) -> bool {
-        matches!(self.act, "noted" | "commented")
+        matches!(self.act, "noted" | "commented" | "moved")
     }
 }
 
@@ -1339,14 +1386,18 @@ impl Row {
     /// the item's lines, and the notes its person wrote on the item's
     /// children -- the one working it, or one that ended before a Not done
     /// yet -- oldest first, the last `max`. Only this item's children in
-    /// `kin` count, and of theirs only `noted` lines: a child's `commented`
+    /// `kin` count, and of theirs only notes and moves: a child's `commented`
     /// ones were copies of its item's (the old mirror).
     pub fn lines_with_children<'a>(&'a self, kin: &'a [Row], max: usize) -> Vec<&'a RowNote> {
         let mut all: Vec<&RowNote> = self.notes.iter().filter(|n| n.is_line()).collect();
         all.extend(
             kin.iter()
                 .filter(|c| c.parent.as_ref() == Some(&self.id))
-                .flat_map(|c| c.notes.iter().filter(|n| n.act == "noted")),
+                .flat_map(|c| {
+                    c.notes
+                        .iter()
+                        .filter(|n| matches!(n.act, "noted" | "moved"))
+                }),
         );
         all.sort_by_key(|n| n.at);
         all[all.len().saturating_sub(max)..].to_vec()
@@ -1430,6 +1481,7 @@ impl Row {
                         parent,
                         titled_by,
                         raised_from,
+                        from_their_words: _,
                         tags,
                     },
                 ) => {
@@ -1484,11 +1536,13 @@ impl Row {
                         ended_at: 0,
                         handed_by: None,
                         handed_at: 0,
+                        handed_seq: 0,
                         stopped: None,
                         waiting: None,
                         answered: None,
                         mark: None,
                         paused: None,
+                        held: None,
                         after: after.clone(),
                         // **Each once, at most five, as written** (#2080, §2):
                         // a line written by hand or by another build folds
@@ -1506,4 +1560,13 @@ impl Row {
         }
         row
     }
+}
+
+/// What the move added to the row. Keep the priority decision made under
+/// the board lock so replay never depends on today's queues or names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMove {
+    pub line: String,
+    pub asked: bool,
+    pub level: Option<Urgency>,
 }

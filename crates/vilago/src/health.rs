@@ -4,7 +4,9 @@
 //!
 //! `provider-health.json` keeps, per provider entry and by whose it is, the
 //! last CONCLUSIVE outcome: a turn the provider answered (`works: true`) or
-//! one it refused with [`LoginRefused`] (`works: false`). Any other failure --
+//! one it refused with [`LoginRefused`] (`works: false`). For a saved OpenAI
+//! key, pictures and call starts count too, including a 429 for exhausted
+//! credit as a refusal (#2261). Any other failure --
 //! a timeout, a 402, a context overflow -- says nothing about the credential
 //! and is not recorded: "working" means the credential is accepted, not that
 //! turns succeed. A passed sign-in or key check sets `true`; a renewal from

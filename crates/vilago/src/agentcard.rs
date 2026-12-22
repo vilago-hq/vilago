@@ -212,6 +212,9 @@ pub(crate) struct Prefs {
     /// `"new"`, `"cheap"`, `"context"` or `"fast"` (#632).
     #[serde(deserialize_with = "vilago_core::json::null_is_absent")]
     pub(crate) sort: String,
+    /// Setup's independent picture choice (#2219). Older cards send only filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pictures_from: Option<String>,
 }
 
 impl Prefs {
@@ -245,6 +248,7 @@ impl Prefs {
             agent_ready: p["agent_ready"].as_bool()?,
             newest_per_line: p["newest_per_line"].as_bool()?,
             sort: sort.to_string(),
+            pictures_from: None,
         })
     }
 }
@@ -336,6 +340,11 @@ fn prefs_store(home: &Path) -> vilago_core::json::Store<std::collections::BTreeM
     vilago_core::json::Store::new(home.join("agentconfig-prefs.json"))
 }
 
+/// The saved preference can outlive a key. The caller checks availability.
+pub(crate) fn picture_preference(home: &Path, human: &vilago_core::HumanId) -> Option<String> {
+    prefs_store(home).load().remove(&human.0)?.pictures_from
+}
+
 /// **The card's facts** (`agentconfig.facts`): `human`'s agents as they are
 /// now, and the providers `human` may use (`Choices::for_person`). An agent
 /// whose provider cannot be resolved is left out, and said on stderr: the
@@ -382,6 +391,11 @@ pub(crate) fn facts_for(
                 "soul": soul_summary(home, &key),
                 "job": job_summary(home, &key),
                 "standing": standing_json(st, &standing, &inst.agent),
+                // **Paused, or being removed** (#2214), and how many
+                // messages wait for it while it is.
+                "paused": crate::paused::is_paused_in(home, &st.registry, &key),
+                "removing": crate::paused::is_being_removed(home, &key),
+                "waiting": crate::paused::waiting_for(home, inst.account),
             }))
         })
         .collect();
@@ -426,6 +440,11 @@ pub(crate) fn facts_for(
             })
         })
         .collect();
+    // Keep the saved key out of model filters. Only the effective choice
+    // goes to Setup, and only when the person can switch (#2219).
+    let mut prefs = prefs_store(home).load().remove(&human.0);
+    let preferred = prefs.as_mut().and_then(|p| p.pictures_from.take());
+    let pictures_from = crate::providers::picture_choice(home, human, preferred.as_deref());
     Ok(serde_json::json!({
         "v": 1, "kind": "agentconfig.facts", "live": true,
         "start": start.map(|a| a.0.clone()),
@@ -433,6 +452,8 @@ pub(crate) fn facts_for(
         // **Where the New agent flow starts** (#996): what a new agent with no
         // provider named would run on (`provision::default_for`).
         "default_provider": crate::provision::default_for(&choices, st, human).map(|a| a.provider),
+        // **The keys Setup's key rows add, that the person saved** (#2250).
+        "keys": saved_keys(home, human, &health)?,
         "connections": connections_of(home, human),
         // **Ponto's catalog** (step 5), for Setup's Connect a service, and
         // whether the way out runs, without which no connection works (j9's
@@ -457,12 +478,62 @@ pub(crate) fn facts_for(
         "ponto_on": crate::proxy::is_running(home),
         // **The Pebble ring's Setup row** (#1023): never its token.
         "pebble": crate::pebble::setup::facts(home, &st.registry, human),
-        "prefs": prefs_store(home).load().get(&human.0),
+        // A picture choice alone leaves the card's model defaults in place.
+        "prefs": prefs.filter(|p| !p.sort.is_empty()),
+        "pictures_from": pictures_from,
         "colors": colors,
         // Every slot the harness would refuse to anyone (#846); the card
         // greys these but the agent's own.
         "taken": crate::badge::taken_slots(home, &st.registry),
     }))
+}
+
+/// **The person's own keys that Setup's key rows add** (#2250): one entry
+/// per card kind they have saved, in `PROVIDER_KINDS`' order, as `{kind,
+/// name, added_at, works}`. Setup's front page reads this, not a flow's
+/// handoff history, which a card renewed or replaced since has none of.
+/// OpenAI's is here and in no other fact: it runs no agent, so it is never
+/// one of `providers` (#416, #2219). `works` is the provider-health entry's
+/// (#819), and `false` for a key whose file is gone, which nothing can use.
+/// Never a key or any part of one; a removed one isn't listed.
+fn saved_keys(
+    home: &Path,
+    human: &vilago_core::HumanId,
+    health: &crate::health::Health,
+) -> Result<Vec<serde_json::Value>> {
+    let store = crate::providers::ChatProviders::open(home);
+    let (theirs, linked) = (store.of(human)?, store.linked_of(human)?);
+    Ok(vilago_core::keycards::PROVIDER_KINDS
+        .iter()
+        .filter_map(|k| {
+            let name = k.name_for(human);
+            let added = theirs.get(&name)?;
+            let kept = added.keyless
+                || home
+                    .join(crate::providers::key_file(human, &name))
+                    .is_file();
+            let works = if kept {
+                health.works(crate::health::Whose::Person(human), &name)
+            } else {
+                Some(false)
+            };
+            let mut row = serde_json::json!({
+                "kind": k.kind,
+                "name": name,
+                "added_at": linked.get(&name),
+                "works": works,
+            });
+            if k.answers_calls {
+                use vilago_core::calls::CallBackend;
+                match added.call_backend() {
+                    Ok(CallBackend::OpenaiLive) => row["calls"] = "live".into(),
+                    Ok(CallBackend::OpenaiRealtime) => row["calls"] = "voice".into(),
+                    Err(_) => row["works"] = false.into(),
+                }
+            }
+            Some(row)
+        })
+        .collect())
 }
 
 /// **The person's own accounts connected in Setup** (#892, #984, #985,
@@ -914,14 +985,8 @@ async fn post(
     crate::cards::post(home, ctx, msg, payload, line).await
 }
 
-/// The facts last posted to the card that is `msg` on `account`, without
-/// `start`: what `refresh_agent_cards` compares against.
-fn facts_posted(home: &Path, account: u32, msg: u32) -> vilago_core::json::Store<String> {
-    vilago_core::json::Store::new(facts_path(home, account, msg))
-}
-
-/// Where [`facts_posted`] keeps them.
-fn facts_path(home: &Path, account: u32, msg: u32) -> PathBuf {
+/// Last signed Agent Config view for this copy, kept by [`crate::cards`].
+pub(crate) fn facts_path(home: &Path, account: u32, msg: u32) -> PathBuf {
     home.join(format!("agentcard-facts-{account}-{msg}"))
 }
 
@@ -933,7 +998,7 @@ fn facts_path(home: &Path, account: u32, msg: u32) -> PathBuf {
 /// cross a tenth of a GiB posted every seat card its facts again, as #681
 /// stopped for facts that hadn't changed. It goes, as it is then, with the
 /// facts posted for anything else.
-fn compared(facts: &serde_json::Value) -> String {
+pub(crate) fn compared(facts: &serde_json::Value) -> String {
     let mut f = facts.clone();
     f["start"] = serde_json::Value::Null;
     if let Some(t) = f.get_mut("tools").and_then(|t| t.as_object_mut()) {
@@ -942,18 +1007,23 @@ fn compared(facts: &serde_json::Value) -> String {
     f.to_string()
 }
 
-/// **Post `facts` to a card, and record them as its last.**
+/// **Offer `facts` to a card.**
+///
+/// **`at_once` for an answer to the card's own ask or tap** (#2221 part F2's
+/// review, MUST 1): the person is looking at the card for it. The tick's
+/// refresh waits its minute ([`crate::cards::post`]).
 async fn post_facts(
     home: &Path,
     ctx: &Context,
-    account: u32,
     msg: u32,
     facts: serde_json::Value,
-    info: Option<&str>,
+    at_once: bool,
 ) -> Result<()> {
-    let now = compared(&facts);
-    post(home, ctx, MsgId::new(msg), facts, info).await?;
-    facts_posted(home, account, msg).update(|f| *f = now)?;
+    if at_once {
+        crate::cards::post_now(home, ctx, MsgId::new(msg), facts, None).await?;
+    } else {
+        post(home, ctx, MsgId::new(msg), facts, None).await?;
+    }
     Ok(())
 }
 
@@ -1037,10 +1107,7 @@ pub(crate) async fn refresh_agent_cards(at: Here<'_>) -> Result<()> {
                 continue;
             }
         };
-        if facts_posted(home, account, msg).load() == compared(&facts) {
-            continue;
-        }
-        if let Err(e) = post_facts(home, ctx, account, msg, facts, None).await {
+        if let Err(e) = post_facts(home, ctx, msg, facts, false).await {
             eprintln!("vilago: {seat}'s card was not given its agents' facts: {e:#}");
         }
     }
@@ -1144,13 +1211,40 @@ pub(crate) async fn answer(
         if kind == "agentconfig.soul_auto" {
             continue;
         }
+        // A picture choice (#2219) belongs to this seat's person. Recheck
+        // both keys in case the card is stale, then confirm with fresh facts.
+        if kind == "agentconfig.prefs" && p.get("pictures_from").is_some() {
+            let offered = |from: &&str| {
+                crate::providers::picture_choice(home, &card.human, Some(from)) == Some(*from)
+            };
+            if let Some(from) = p["pictures_from"].as_str().filter(offered) {
+                if let Err(e) = prefs_store(home).update(|all| {
+                    all.entry(card.human.0.clone()).or_default().pictures_from =
+                        Some(from.to_owned());
+                }) {
+                    eprintln!(
+                        "vilago: could not keep {}'s picture choice: {e:#}",
+                        card.human.0
+                    );
+                }
+            }
+            if let Err(e) = answer_facts(home, ctx, st, card, seat).await {
+                eprintln!(
+                    "vilago: could not confirm {}'s picture choice: {e:#}",
+                    card.human.0
+                );
+            }
+            continue;
+        }
         // **Kept, not answered** (#625): the card already shows what it sent,
         // and the next facts carry it to a new card.
         if kind == "agentconfig.prefs" {
             match Prefs::from_update(&p["prefs"]) {
-                Some(prefs) => {
+                Some(mut prefs) => {
                     if let Err(e) = prefs_store(home).update(|all| {
-                        all.insert(card.human.0.clone(), prefs);
+                        let saved = all.entry(card.human.0.clone()).or_default();
+                        prefs.pictures_from = saved.pictures_from.take();
+                        *saved = prefs;
                     }) {
                         eprintln!(
                             "vilago: could not keep {}'s model-step choices: {e:#}",
@@ -1208,6 +1302,26 @@ pub(crate) async fn answer(
             std::panic::AssertUnwindSafe(answer_picture(home, ctx, st, card, p))
                 .catch_unwind()
                 .await
+        } else if kind == "agentconfig.ask_removal" {
+            std::panic::AssertUnwindSafe(answer_removal(
+                Here::new(home, accounts, st),
+                ctx,
+                card,
+                p,
+            ))
+            .catch_unwind()
+            .await
+        } else if let Some(want) = pause_kind(kind) {
+            std::panic::AssertUnwindSafe(paused_or_removed(
+                Here::new(home, accounts, st),
+                ctx,
+                card,
+                seat,
+                p,
+                want,
+            ))
+            .catch_unwind()
+            .await
         } else {
             std::panic::AssertUnwindSafe(chose(home, ctx, st, card, seat, p))
                 .catch_unwind()
@@ -1265,9 +1379,11 @@ pub(crate) async fn answer(
                         p["agent"].as_str().unwrap_or(""),
                         Err(UNAVAILABLE),
                     )
-                } else if kind == "agentconfig.ask_picture" {
+                } else if kind == "agentconfig.ask_picture" || kind == "agentconfig.ask_removal" {
                     // Nothing to tell: the card asks again on its next open.
                     continue;
+                } else if let Some(want) = pause_kind(kind) {
+                    changed_json(p["agent"].as_str().unwrap_or(""), want, Err(UNAVAILABLE))
                 } else if kind == "agentconfig.soul_set" || kind == "agentconfig.ask_soul" {
                     let agent = p["agent"].as_str().unwrap_or("");
                     serde_json::json!({
@@ -1283,6 +1399,112 @@ pub(crate) async fn answer(
     }
 }
 
+/// Which of Pause, Resume and Remove a card's kind asks for.
+fn pause_kind(kind: &str) -> Option<crate::paused::Want> {
+    match kind {
+        "agentconfig.pause" => Some(crate::paused::Want::Pause),
+        "agentconfig.resume" => Some(crate::paused::Want::Resume),
+        "agentconfig.remove" => Some(crate::paused::Want::Remove),
+        _ => None,
+    }
+}
+
+/// **What the card is told of a Pause, a Resume or a Remove it asked for**
+/// (`agentconfig.changed`): that it was asked, or why not. The facts that
+/// follow show the agent paused, or gone.
+fn changed_json(
+    agent: &str,
+    want: crate::paused::Want,
+    outcome: std::result::Result<(), &str>,
+) -> serde_json::Value {
+    let what = match want {
+        crate::paused::Want::Pause => "pause",
+        crate::paused::Want::Resume => "resume",
+        crate::paused::Want::Remove => "remove",
+    };
+    match outcome {
+        Ok(()) => serde_json::json!({
+            "v": 1, "kind": "agentconfig.changed", "agent": agent, "what": what, "ok": true,
+        }),
+        Err(reason) => serde_json::json!({
+            "v": 1, "kind": "agentconfig.changed", "agent": agent, "what": what, "ok": false,
+            "reason": reason,
+        }),
+    }
+}
+
+/// **A Pause, a Resume or a Remove, tapped on an agent's page** (#2214):
+/// asked for here, and carried out on the tick (`paused::carry_out`,
+/// `removing::carry_out`). **Only for one of this person's own agents**, from
+/// their own card (`answer`'s `theirs`); a Remove only with the agent's name
+/// typed as it is, and never for a person's last agent.
+async fn paused_or_removed(
+    at: Here<'_>,
+    ctx: &Context,
+    card: &Card,
+    seat: &InstanceKey,
+    p: &serde_json::Value,
+    want: crate::paused::Want,
+) -> Result<()> {
+    let (home, st) = (at.home(), at.state());
+    let msg = MsgId::new(card.msg);
+    let agent = p["agent"].as_str().unwrap_or("");
+    let tell = |outcome: std::result::Result<(), &str>| changed_json(agent, want, outcome);
+    let Some(inst) = st
+        .registry
+        .instances_of(&card.human)
+        .into_iter()
+        .find(|i| i.agent.0 == agent)
+    else {
+        let why = format!("{agent:?} is not one of your agents.");
+        return post(home, ctx, msg, tell(Err(&why)), None).await;
+    };
+    let key = inst.key();
+    if want == crate::paused::Want::Remove {
+        if p["typed"].as_str() != Some(agent) {
+            return post(home, ctx, msg, tell(Err("Type its name to confirm.")), None).await;
+        }
+        if let Some(why) = crate::removing::refusal(&st.registry, &key) {
+            return post(home, ctx, msg, tell(Err(&why)), None).await;
+        }
+    }
+    crate::paused::ask(home, &st.registry, &key, want);
+    println!("vilago: {} asked to {want:?} {key}", card.human.0);
+    post(home, ctx, msg, tell(Ok(())), None).await?;
+    // The card shows it at once, not at the tick.
+    let cfg = crate::providers::load_config(home)?;
+    let facts = seat_facts(home, &cfg, st, seat, ctx).await?;
+    post_facts(home, ctx, card.msg, facts, true).await
+}
+
+/// **What removing an agent would end** (`agentconfig.removal`), for the page
+/// that asks to be sure: its groups, open rows and jobs, as they are now.
+async fn answer_removal(
+    at: Here<'_>,
+    ctx: &Context,
+    card: &Card,
+    p: &serde_json::Value,
+) -> Result<()> {
+    let (home, st) = (at.home(), at.state());
+    let agent = p["agent"].as_str().unwrap_or("");
+    let Some(inst) = st
+        .registry
+        .instances_of(&card.human)
+        .into_iter()
+        .find(|i| i.agent.0 == agent)
+    else {
+        return Ok(());
+    };
+    let key = inst.key();
+    let n = crate::removing::counts(home, at.accounts(), st, &key).await;
+    let told = serde_json::json!({
+        "v": 1, "kind": "agentconfig.removal", "agent": agent,
+        "groups": n.groups, "tasks": n.tasks, "jobs": n.jobs,
+        "last": crate::removing::refusal(&st.registry, &key).is_some(),
+    });
+    post(home, ctx, MsgId::new(card.msg), told, None).await
+}
+
 /// Answer an ask for the facts: the seat's.
 async fn answer_facts(
     home: &Path,
@@ -1293,7 +1515,7 @@ async fn answer_facts(
 ) -> Result<()> {
     let cfg = crate::providers::load_config(home)?;
     let facts = seat_facts(home, &cfg, st, seat, ctx).await?;
-    post_facts(home, ctx, card.account, card.msg, facts, None).await
+    post_facts(home, ctx, card.msg, facts, true).await
 }
 
 /// Answer an ask for a provider's models from `catalogue_for`, which asks the
@@ -1496,7 +1718,7 @@ async fn chose(
     let now = setting_of(home, &cfg, st, &key)?;
     if was != now {
         let facts = seat_facts(home, &cfg, st, seat, ctx).await?;
-        post_facts(home, ctx, card.account, card.msg, facts, None).await?;
+        post_facts(home, ctx, card.msg, facts, true).await?;
         return refuse(
             home,
             ctx,
@@ -2842,6 +3064,25 @@ mod end_to_end {
             .unwrap()
     }
 
+    /// #2221 part F2's review, MUST 1: **the card's own ask for its facts is
+    /// answered at once**, a second after the tick posted them, where the
+    /// tick's own would wait its minute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ask_for_the_facts_is_answered_at_once() {
+        let (i, _) = a_home("ac-ask-now", "").await;
+        *crate::cards::snapshot_every(&i.home).lock().unwrap() =
+            Some(std::time::Duration::from_secs(60));
+        let card = asked(&i, "yuki", "j1", None).await;
+        assert_eq!(posted(&i, &card, "agentconfig.facts").await.len(), 1);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        sends(&i, &card, golden()["ask_facts"].clone()).await;
+        assert_eq!(
+            posted(&i, &card, "agentconfig.facts").await.len(),
+            2,
+            "answered at once"
+        );
+    }
+
     /// **A seat card is posted the person's agents and the providers they may
     /// use, and nobody else's** (#803): Yuki's card in his one-to-one with j1,
     /// and Sam's with s1 with Sam's own provider on it.
@@ -2941,7 +3182,7 @@ mod end_to_end {
             ),
         ]);
         let mut m = Message::new(deltachat::message::Viewtype::Webxdc);
-        m.set_file_from_bytes(&ctx, "agent-config.xdc", &xdc, None)
+        m.set_file_from_bytes(&ctx, "agent-config.xdc", &xdc)
             .unwrap();
         let id = chat::send_msg(&ctx, chat, &mut m).await.unwrap();
         let store = AgentCards::open(&i.home).unwrap();
@@ -2956,6 +3197,427 @@ mod end_to_end {
             .unwrap();
         store.sent(r, inst.account, id.to_u32(), "0.09").unwrap();
         store.card(inst.account, id.to_u32()).unwrap().unwrap()
+    }
+
+    fn add_picture_key(i: &Install, person: &HumanId, kind: &str) -> String {
+        let k = vilago_core::keycards::provider_kind(kind).unwrap();
+        let name = k.name_for(person);
+        let path = i.home.join(crate::providers::key_file(person, &name));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, KEY).unwrap();
+        crate::providers::ChatProviders::open(&i.home)
+            .add(
+                person,
+                &name,
+                crate::providers::Added {
+                    kind: "openai-compatible".into(),
+                    base_url: k.base_url.into(),
+                    model: k.model.into(),
+                    backend: None,
+                    keyless: false,
+                    context: None,
+                },
+                1,
+            )
+            .unwrap();
+        name
+    }
+
+    /// Use the real image tool and both call startup paths with a local
+    /// provider. Read the next Setup facts from disk after each reply (#2261).
+    mod openai_key_health {
+        use super::*;
+        use std::time::Duration;
+        use vilago_core::Calls;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Via {
+            Picture,
+            Live,
+            Voice,
+        }
+
+        impl Via {
+            fn path(self) -> &'static str {
+                match self {
+                    Self::Picture => "/images/generations",
+                    Self::Live => "/live/sessions",
+                    Self::Voice => "/realtime/calls",
+                }
+            }
+        }
+
+        // Each request must use the intended endpoint and key. Never leave
+        // the listener waiting if the client fails before reaching it.
+        async fn answer(listener: &tokio::net::TcpListener, via: Via, status: u16, body: String) {
+            use http_body_util::{BodyExt as _, Full};
+            use hyper::service::service_fn;
+            let (stream, _) = listener.accept().await.unwrap();
+            let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let body = body.clone();
+                async move {
+                    assert_eq!(req.uri().path(), via.path());
+                    assert!(req.headers()["authorization"] == format!("Bearer {KEY}"));
+                    req.into_body().collect().await.unwrap();
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(status)
+                            .body(Full::new(bytes::Bytes::from(body)))
+                            .unwrap(),
+                    )
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                .await
+                .unwrap();
+        }
+
+        async fn check(via: Via) {
+            let i = Install::new("key-health", &[("p1", &["j1"]), ("p2", &["j2"])]).await;
+            let cfg: config::Config = toml::from_str("[providers]\n").unwrap();
+            let person = HumanId("p1".into());
+            let other = HumanId("p2".into());
+            let name = add_picture_key(&i, &person, "openai");
+            add_picture_key(&i, &other, "openai");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let store = crate::providers::ChatProviders::open(&i.home);
+            let mut provider = store.of(&person).unwrap().remove(&name).unwrap();
+            provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+            if matches!(via, Via::Voice) {
+                provider.backend = Some("openai-realtime".into());
+            }
+            store.replace(&person, &name, provider, 2).unwrap();
+            crate::health::checked(&i.home, crate::health::Whose::Person(&person), &name, 2);
+            let works = |who: &HumanId| {
+                let facts = facts_for(&i.home, &cfg, &i.st, who, None).unwrap();
+                assert!(!facts.to_string().contains(KEY));
+                assert_eq!(facts["keys"][0]["kind"], "openai");
+                facts["keys"][0]["works"].clone()
+            };
+            assert_eq!(works(&person), true);
+            let success = match via {
+                Via::Picture => r#"{"data":[{"b64_json":"iVBORw0KGgo="}]}"#,
+                // The provider accepts the session. A local phone connection
+                // need not succeed for the provider to have accepted the key.
+                Via::Live => r#"{"transport":{"sdp":"v=0\r\n"}}"#,
+                Via::Voice => "v=0\r\n",
+            };
+            let revoked = format!(r#"{{"error":{{"message":"Incorrect key {KEY}"}}}}"#);
+            let quota = format!(r#"{{"error":{{"type":"insufficient_quota","message":"{KEY}"}}}}"#);
+            let rate = r#"{"error":{"code":"rate_limit_exceeded","message":"Try later"}}"#;
+            let exhausted = r#"{"error":{"code":"insufficient_quota"}}"#;
+            for (status, body, expected) in [
+                (429, rate, true),
+                (401, revoked.as_str(), false),
+                (500, "unavailable", false),
+                (429, rate, false),
+                (200, success, true),
+                (429, quota.as_str(), false),
+                (200, success, true),
+                (429, exhausted, false),
+                (200, success, true),
+                (
+                    429,
+                    r#"{"error":{"message":"You have no credits remaining."}}"#,
+                    false,
+                ),
+                (200, success, true),
+            ] {
+                let request = async {
+                    if matches!(via, Via::Picture) {
+                        let seat = i.st.registry.seat_of(&i.agent("j1").0.key()).unwrap();
+                        let mut ctx = i.tool_ctx("j1", Requester::Owner, &seat, Some(&cfg));
+                        // Loopback normally selects the chat wire by hostname.
+                        ctx.images = ctx
+                            .images
+                            .take()
+                            .map(|c| c.speaking(vilago_core::imagegen::Wire::OpenaiImages));
+                        let result = tokio::task::spawn_blocking(move || {
+                            Registry::standard().call(
+                                &ctx,
+                                "generate_image",
+                                &serde_json::json!({"prompt":"a cloud"}),
+                            )
+                        })
+                        .await
+                        .unwrap();
+                        assert!(!result.text().contains(KEY));
+                        if status == 200 {
+                            assert!(result.text().contains(".png"));
+                        }
+                    } else {
+                        let vendor = crate::calls::call_vendor(&cfg, &i.home, &person).unwrap();
+                        let ringing = vilago_core::Ringing {
+                            agent: "j1".into(),
+                            offer: String::new(),
+                            ice: vec![],
+                            instructions: String::new(),
+                            digest: None,
+                            seed: vec![],
+                            opening: None,
+                            outgoing: false,
+                            limit: None,
+                        };
+                        let call = vendor.take(ringing, Arc::new(vilago_core::NoTools)).await;
+                        if status != 200 {
+                            let err = call.err().expect("session refused");
+                            assert!(!format!("{err:#}").contains(KEY));
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let serve = async {
+                        // A 403 on Live hands the same key to voice-only
+                        // Realtime. Only that second response is conclusive.
+                        let endpoint = if matches!(via, Via::Live) && body == exhausted {
+                            answer(&listener, via, 403, String::new()).await;
+                            Via::Voice
+                        } else {
+                            via
+                        };
+                        answer(&listener, endpoint, status, body.to_string()).await;
+                    };
+                    tokio::join!(serve, request);
+                })
+                .await
+                .expect("the local provider answered in time");
+                assert_eq!(works(&person), expected, "{via:?} HTTP {status}");
+                assert!(works(&other).is_null());
+                let record = std::fs::read_to_string(i.home.join("provider-health.json")).unwrap();
+                assert!(!record.contains(KEY));
+                assert!(!record.contains("p2"));
+            }
+
+            // The person still has a saved entry. If its file cannot be
+            // read, a call on the install's fallback must leave it alone.
+            if matches!(via, Via::Live) {
+                let before = crate::health::Health::load(&i.home);
+                std::fs::remove_file(i.home.join(crate::providers::key_file(&person, &name)))
+                    .unwrap();
+                std::fs::write(i.home.join("fallback"), "install-key").unwrap();
+                let cfg: config::Config =
+                    toml::from_str("[providers]\n[realtime]\napi_key_file = 'fallback'\n").unwrap();
+                let (_, key, _, _) = crate::calls::can_take_a_call(&cfg, &i.home, &person).unwrap();
+                assert_eq!(key.secret(), &vilago_core::Secret::from("install-key"));
+                key.refused(401, "").unwrap();
+                assert_eq!(crate::health::Health::load(&i.home), before);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_picture_updates_only_its_own_key() {
+            check(Via::Picture).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_live_session_updates_only_its_own_key() {
+            check(Via::Live).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_voice_session_updates_only_its_own_key() {
+            check(Via::Voice).await;
+        }
+    }
+
+    fn picture_wire(i: &Install, person: &HumanId) -> vilago_core::imagegen::Wire {
+        crate::providers::image_client_from_chat(&i.home, person)
+            .unwrap()
+            .unwrap()
+            .wire()
+    }
+
+    async fn choose_pictures(i: &Install, card: &Card, kind: &str) {
+        sends(
+            i,
+            card,
+            serde_json::json!({"v":1, "kind":"agentconfig.prefs", "pictures_from":kind}),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picture_choice_defaults_to_openrouter() {
+        use vilago_core::imagegen::Wire;
+        let (i, _) = a_home("ac-pic-default", "").await;
+        add_picture_key(&i, &yuki(), "openai");
+        add_picture_key(&i, &yuki(), "openrouter");
+        assert_eq!(picture_wire(&i, &yuki()), Wire::Chat);
+        let card = asked(&i, "yuki", "j1", None).await;
+        let facts = posted(&i, &card, "agentconfig.facts").await.pop().unwrap();
+        assert_eq!(facts["pictures_from"], "openrouter");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picture_choice_hidden_with_one_key_and_stale_taps_ignored() {
+        let (i, _) = a_home("ac-pic-one", "").await;
+        add_picture_key(&i, &yuki(), "openai");
+        let card = asked(&i, "yuki", "j1", None).await;
+        let facts = posted(&i, &card, "agentconfig.facts").await.pop().unwrap();
+        assert_eq!(facts.get("pictures_from"), Some(&serde_json::Value::Null));
+        choose_pictures(&i, &card, "openai").await;
+        add_picture_key(&i, &yuki(), "openrouter");
+        assert_eq!(picture_wire(&i, &yuki()), vilago_core::imagegen::Wire::Chat);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picture_choice_switches_both_ways_independently_of_model_filters() {
+        use vilago_core::imagegen::Wire;
+        let (i, _) = a_home("ac-pic-switch", "").await;
+        add_picture_key(&i, &yuki(), "openrouter");
+        add_picture_key(&i, &yuki(), "openai");
+        let card = asked(&i, "yuki", "j1", None).await;
+        choose_pictures(&i, &card, "openai").await;
+        assert_eq!(picture_wire(&i, &yuki()), Wire::OpenaiImages);
+        let first = posted(&i, &card, "agentconfig.facts").await.pop().unwrap();
+        assert!(first["prefs"].is_null());
+        let prefs = golden()["prefs"]["prefs"].clone();
+        sends(
+            &i,
+            &card,
+            serde_json::json!({"v":1, "kind":"agentconfig.prefs","prefs":prefs}),
+        )
+        .await;
+        choose_pictures(&i, &card, "bogus").await;
+        let next = asked(&i, "yuki", "j2", None).await;
+        let facts = posted(&i, &next, "agentconfig.facts").await.pop().unwrap();
+        assert_eq!(facts["pictures_from"], "openai");
+        assert_eq!(facts["prefs"], prefs);
+        choose_pictures(&i, &next, "openrouter").await;
+        assert_eq!(picture_wire(&i, &yuki()), Wire::Chat);
+        let last = posted(&i, &next, "agentconfig.facts").await.pop().unwrap();
+        assert_eq!(last["pictures_from"], "openrouter");
+        assert_eq!(last["prefs"], prefs);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picture_choice_falls_back_when_the_chosen_key_is_removed() {
+        use vilago_core::imagegen::Wire;
+        let (i, _) = a_home("ac-pic-fallback", "").await;
+        let router = add_picture_key(&i, &yuki(), "openrouter");
+        let openai = add_picture_key(&i, &yuki(), "openai");
+        let card = asked(&i, "yuki", "j1", None).await;
+        choose_pictures(&i, &card, "openrouter").await;
+        let path = i.home.join(crate::providers::key_file(&yuki(), &router));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(picture_wire(&i, &yuki()), Wire::OpenaiImages);
+        std::fs::write(&path, KEY).unwrap();
+        choose_pictures(&i, &card, "openai").await;
+        assert_eq!(picture_wire(&i, &yuki()), Wire::OpenaiImages);
+        crate::providers::ChatProviders::open(&i.home)
+            .remove(&yuki(), &openai, 2)
+            .unwrap();
+        assert_eq!(picture_wire(&i, &yuki()), Wire::Chat);
+        let card = asked(&i, "yuki", "j1", None).await;
+        assert!(
+            posted(&i, &card, "agentconfig.facts").await.last().unwrap()["pictures_from"].is_null()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picture_choice_follows_the_agents_person_even_in_a_group() {
+        use vilago_core::imagegen::Wire;
+        let (i, _) = a_home(
+            "ac-pic-group",
+            "[images]\napi_key_file = \"install-test-key\"\n",
+        )
+        .await;
+        std::fs::write(i.home.join("install-test-key"), KEY).unwrap();
+        let cfg = crate::providers::load_config(&i.home).unwrap();
+        let sam = HumanId("sam".into());
+        for person in [&yuki(), &sam] {
+            add_picture_key(&i, person, "openrouter");
+            add_picture_key(&i, person, "openai");
+        }
+        let card = asked(&i, "yuki", "j1", None).await;
+        choose_pictures(&i, &card, "openai").await;
+        let other = Requester::Other {
+            address: crate::hermetic::address("sam"),
+            party: None,
+        };
+        let group = vilago_core::ConvId("g:art".into());
+        assert_eq!(
+            i.tool_ctx("j2", other, &group, Some(&cfg))
+                .images
+                .unwrap()
+                .wire(),
+            Wire::OpenaiImages
+        );
+        assert_eq!(picture_wire(&i, &sam), Wire::Chat);
+        let lines = crate::providers::own_key_lines(&i.home);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("pictures for yuki's agents: their own key, openai-yuki")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("pictures for sam's agents: their own key, openrouter-sam")));
+        let card = asked(&i, "sam", "s1", None).await;
+        assert_eq!(
+            posted(&i, &card, "agentconfig.facts").await.last().unwrap()["pictures_from"],
+            "openrouter"
+        );
+    }
+
+    /// **Setup is told which of its key rows' keys the person saved**
+    /// (#2250): OpenAI's too, which runs no agent and so is never one of
+    /// `providers`. By kind, with the name it is kept as, when it was added
+    /// and whether it works -- never the key, and never another person's. A
+    /// key whose file is gone doesn't work, and a removed one isn't there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn setup_is_told_which_keys_are_saved_and_never_a_key() {
+        let (i, _) = a_home("ac-keys", "").await;
+        let sam = HumanId("sam".into());
+        let openai = add_picture_key(&i, &yuki(), "openai");
+        add_picture_key(&i, &sam, "openrouter");
+        let card = asked(&i, "yuki", "j1", None).await;
+        let f = posted(&i, &card, "agentconfig.facts").await.pop().unwrap();
+        assert_eq!(
+            f["keys"],
+            serde_json::json!([{"kind": "openai", "name": "openai-yuki", "added_at": 1, "works": null, "calls": "live"}]),
+            "Yuki's OpenAI key, and not Sam's OpenRouter"
+        );
+        assert!(!f.to_string().contains(KEY), "never the key");
+        assert!(
+            f["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["name"] != "openai-yuki"),
+            "still not a provider to run on"
+        );
+        let names = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(
+            names(&f["keys"][0]),
+            names(&golden()["facts_seat"]["keys"][0])
+        );
+        let cfg = crate::providers::load_config(&i.home).unwrap();
+        let saved =
+            |who: &HumanId| facts_for(&i.home, &cfg, &i.st, who, None).unwrap()["keys"].clone();
+        // A passed check says it works...
+        crate::health::checked(&i.home, crate::health::Whose::Person(&yuki()), &openai, 2);
+        assert_eq!(saved(&yuki())[0]["works"], true);
+        let store = crate::providers::ChatProviders::open(&i.home);
+        let mut voice = store.of(&yuki()).unwrap().remove(&openai).unwrap();
+        voice.backend = Some("openai-realtime".into());
+        store.replace(&yuki(), &openai, voice, 2).unwrap();
+        assert_eq!(saved(&yuki())[0]["calls"], "voice");
+        // ...and a key whose file is gone doesn't.
+        std::fs::remove_file(i.home.join(crate::providers::key_file(&yuki(), &openai))).unwrap();
+        assert_eq!(saved(&yuki())[0]["works"], false);
+        // Removed, it isn't there.
+        crate::providers::ChatProviders::open(&i.home)
+            .remove(&yuki(), &openai, 3)
+            .unwrap();
+        assert_eq!(saved(&yuki()), serde_json::json!([]));
+        // Sam's is on Sam's own facts.
+        assert_eq!(
+            saved(&sam),
+            serde_json::json!([{"kind": "openrouter", "name": "openrouter-sam", "added_at": 1, "works": null}])
+        );
     }
 
     /// **A person's model-step choices are kept, and the next facts carry
@@ -4940,7 +5602,7 @@ mod end_to_end {
     #[test]
     fn the_harness_speaks_the_golden_examples() {
         let ex = golden();
-        assert_eq!(ex.len(), 52, "{:?}", ex.keys());
+        assert_eq!(ex.len(), 59, "{:?}", ex.keys());
         // **Make visitor** (#971 §2.3; PR 2b): the answer is the example's
         // shape, the tap carries what the handler reads, and the facts'
         // lines are the shapes the harness builds.
@@ -5162,6 +5824,31 @@ mod end_to_end {
         );
         for k in ["request", "agent", "mode"] {
             assert!(ex["icon"].get(k).is_some(), "icon has {k}");
+        }
+        // Pause, resume and remove (#2214): the taps are read by the kinds
+        // the harness takes, and what it answers has the examples' shape.
+        use crate::paused::Want;
+        for (example, want) in [
+            ("pause", Want::Pause),
+            ("resume", Want::Resume),
+            ("remove", Want::Remove),
+        ] {
+            let kind = ex[example]["kind"].as_str().unwrap();
+            assert_eq!(pause_kind(kind), Some(want), "{example}");
+            assert!(ex[example].get("agent").is_some());
+        }
+        assert_eq!(ex["remove"]["typed"], ex["remove"]["agent"]);
+        assert_eq!(
+            keys(&changed_json("j2", Want::Pause, Ok(()))),
+            keys(&ex["changed"])
+        );
+        assert_eq!(
+            keys(&changed_json("j2", Want::Remove, Err("x"))),
+            keys(&ex["changed_refused"])
+        );
+        assert_eq!(changed_json("j2", Want::Remove, Ok(()))["what"], "remove");
+        for k in ["agent", "groups", "tasks", "jobs", "last"] {
+            assert!(ex["removal"].get(k).is_some(), "removal has {k}");
         }
         // The Job (#802): the sha is the one the harness computes for the
         // example's title and details, and what it posts has the examples'
@@ -6133,6 +6820,352 @@ mod end_to_end {
         assert_eq!(
             (own["whose"].as_str(), own["owner"].is_null()),
             (Some("yours"), true)
+        );
+    }
+
+    /// **Pause, resume and remove on an agent's page** (#2214), through the
+    /// card as it is tapped: what is asked, what is refused, and what the
+    /// card is told.
+    fn pause_tap(kind: &str, agent: &str) -> serde_json::Value {
+        serde_json::json!({"v": 1, "kind": kind, "agent": agent})
+    }
+
+    fn remove_tap(agent: &str, typed: &str) -> serde_json::Value {
+        serde_json::json!({"v": 1, "kind": "agentconfig.remove", "agent": agent, "typed": typed})
+    }
+
+    /// The facts' line for `agent`, from the newest facts the card holds.
+    async fn facts_line(i: &Install, card: &Card, agent: &str) -> Option<serde_json::Value> {
+        let facts = posted(i, card, "agentconfig.facts").await;
+        facts.last()?["agents"]
+            .as_array()?
+            .iter()
+            .find(|a| a["agent"] == agent)
+            .cloned()
+    }
+
+    /// **A pause is asked on the card, holds at once, and shows in the
+    /// facts; a resume undoes it.** Pausing twice asks once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_from_the_card_holds_at_once_and_a_resume_lets_go() {
+        let (mut i, _) = a_home("ac-pause", "").await;
+        let card = asked(&i, "yuki", "j1", None).await;
+        let key = InstanceKey::new("yuki", "j2");
+        assert!(!crate::paused::is_paused_in(&i.home, &i.st.registry, &key));
+        sends(&i, &card, pause_tap("agentconfig.pause", "j2")).await;
+        let told = posted(&i, &card, "agentconfig.changed").await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            (told[0]["ok"].clone(), told[0]["what"].clone()),
+            (true.into(), "pause".into())
+        );
+        assert!(
+            crate::paused::is_paused_in(&i.home, &i.st.registry, &key),
+            "paused before the tick has run"
+        );
+        let line = facts_line(&i, &card, "j2").await.expect("j2's facts");
+        assert_eq!(line["paused"], true, "{line}");
+        assert_eq!(facts_line(&i, &card, "j1").await.unwrap()["paused"], false);
+        sends(&i, &card, pause_tap("agentconfig.pause", "j2")).await;
+        assert_eq!(
+            crate::paused::pending(&i.home).len(),
+            1,
+            "a second pause adds nothing"
+        );
+        // The tick saves it in the registry, and the request is gone.
+        assert!(crate::paused::carry_out(&i.home, &mut i.st));
+        assert!(crate::paused::pending(&i.home).is_empty());
+        assert!(i.st.registry.is_paused(&key));
+        assert!(crate::paused::is_paused_in(&i.home, &i.st.registry, &key));
+        sends(&i, &card, pause_tap("agentconfig.resume", "j2")).await;
+        assert!(
+            !crate::paused::is_paused_in(&i.home, &i.st.registry, &key),
+            "resumed at once"
+        );
+        crate::paused::carry_out(&i.home, &mut i.st);
+        assert!(!i.st.registry.is_paused(&key));
+        assert!(!std::fs::read_to_string(i.home.join("state.json"))
+            .unwrap()
+            .contains("paused_at"));
+    }
+
+    /// **Only the person's own agents, only with the name typed, and never
+    /// the last** (#2214): each refusal is told, and nothing is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remove_the_card_may_not_ask_is_refused_and_asks_nothing() {
+        let (i, _) = a_home("ac-remove-refused", "").await;
+        let card = asked(&i, "yuki", "j1", None).await;
+        let why = |n: usize, told: &[serde_json::Value]| {
+            told[n]["reason"].as_str().unwrap_or("").to_string()
+        };
+        // Not typed, or typed as another.
+        sends(&i, &card, remove_tap("j2", "")).await;
+        sends(&i, &card, remove_tap("j2", "j1")).await;
+        // Sam's agent, from Yuki's card.
+        sends(&i, &card, remove_tap("s1", "s1")).await;
+        sends(&i, &card, pause_tap("agentconfig.pause", "s1")).await;
+        let told = posted(&i, &card, "agentconfig.changed").await;
+        assert_eq!(told.len(), 4, "{told:?}");
+        assert!(told.iter().all(|t| t["ok"] == false), "{told:?}");
+        assert_eq!(why(0, &told), "Type its name to confirm.");
+        assert_eq!(why(1, &told), "Type its name to confirm.");
+        assert!(why(2, &told).contains("not one of your agents"), "{told:?}");
+        assert!(why(3, &told).contains("not one of your agents"), "{told:?}");
+        assert!(
+            crate::paused::pending(&i.home).is_empty(),
+            "nothing was asked"
+        );
+        // Sam's only agent is his last.
+        let sams = asked(&i, "sam", "s1", None).await;
+        sends(&i, &sams, remove_tap("s1", "s1")).await;
+        let told = posted(&i, &sams, "agentconfig.changed").await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["reason"], "Make another agent first.");
+        assert!(crate::paused::pending(&i.home).is_empty());
+        // And a tap that isn't from the person's own chat isn't answered
+        // at all, as every other: `answer` is told `theirs: false`.
+        assert!(posted(&i, &card, "agentconfig.removal").await.is_empty());
+    }
+
+    /// **What the Remove page asks, answered with this agent's own
+    /// counts.**
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_remove_page_is_told_what_removing_would_end() {
+        let (i, _) = a_home("ac-removal-counts", "").await;
+        let card = asked(&i, "yuki", "j1", None).await;
+        let j2 = InstanceKey::new("yuki", "j2");
+        let (inst, _) = i.agent("j2");
+        vilago_core::Tasks::open(&i.home)
+            .unwrap()
+            .create(vilago_core::NewRow {
+                conv: seat_of(&i.st.registry, &j2).unwrap(),
+                by: Some(vilago_core::Party::Human { human: yuki() }),
+                verb: vilago_core::Verb::Do,
+                pointer: vilago_core::Pointer::new("a.md").unwrap(),
+                to: vilago_core::Party::Agent {
+                    instance: inst.key(),
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        vilago_core::Schedules::open(&i.home)
+            .unwrap()
+            .create(
+                seat_of(&i.st.registry, &j2).unwrap(),
+                "0 9 * * *".into(),
+                "water".into(),
+                true,
+                yuki(),
+                None,
+                None,
+                false,
+                vilago_core::now(),
+            )
+            .unwrap();
+        sends(&i, &card, pause_tap("agentconfig.ask_removal", "j2")).await;
+        let told = posted(&i, &card, "agentconfig.removal").await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            (
+                told[0]["groups"].clone(),
+                told[0]["tasks"].clone(),
+                told[0]["jobs"].clone(),
+                told[0]["last"].clone()
+            ),
+            (0.into(), 1.into(), 1.into(), false.into()),
+            "{told:?}"
+        );
+    }
+
+    /// The tick's removal steps, again and again, until the request is done.
+    async fn removed_by_the_tick(i: &mut Install, who: &str) {
+        let home = i.home.clone();
+        for _ in 0..80 {
+            {
+                let (accounts, st) = i.agents_and_state();
+                crate::paused::carry_out(&home, st);
+                crate::removing::carry_out(&home, accounts, st).await;
+            }
+            if crate::paused::pending(&home).is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{who} was not removed: {:?}", crate::paused::pending(&home));
+    }
+
+    /// Every file under `dir`, by path.
+    fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(files_under(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// **Removing an agent, from the tap to the last step** (#2214): its
+    /// open rows are cancelled and the ones it asked for stay open with a
+    /// note; its job is deleted; its login copies are gone from what is kept
+    /// and what is kept is private; the account and the registry line go; it
+    /// comes off a connection's list, which stays a list; and its serial is
+    /// never given again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_agent_is_archived_without_its_logins_and_its_serial_is_not_reused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (mut i, _) = a_home("ac-remove", "").await;
+        let card = asked(&i, "yuki", "j1", None).await;
+        let (j2, j1) = (
+            InstanceKey::new("yuki", "j2"),
+            InstanceKey::new("yuki", "j1"),
+        );
+        let (j2_account, _) = (i.agent("j2").0.account, ());
+        // Its folder, with a login in two places and something to keep.
+        let folder = crate::state::instance_dir(&i.home, &j2);
+        std::fs::create_dir_all(folder.join("config/deeper")).unwrap();
+        std::fs::write(folder.join("config/.credentials.json"), "token-1").unwrap();
+        std::fs::write(folder.join("config/deeper/auth.json"), "token-2").unwrap();
+        std::fs::write(folder.join("memory.jsonl"), "remember this\n").unwrap();
+        // A row it was asked, and one it asked of j1.
+        let tasks = vilago_core::Tasks::open(&i.home).unwrap();
+        let seat = seat_of(&i.st.registry, &j2).unwrap();
+        let mine = tasks
+            .create(vilago_core::NewRow {
+                conv: seat.clone(),
+                by: Some(vilago_core::Party::Human { human: yuki() }),
+                verb: vilago_core::Verb::Do,
+                pointer: vilago_core::Pointer::new("a.md").unwrap(),
+                to: vilago_core::Party::Agent {
+                    instance: j2.clone(),
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        let asked_of_j1 = tasks
+            .create(vilago_core::NewRow {
+                conv: seat.clone(),
+                by: Some(vilago_core::Party::Agent {
+                    instance: j2.clone(),
+                }),
+                verb: vilago_core::Verb::Do,
+                pointer: vilago_core::Pointer::new("b.md").unwrap(),
+                to: vilago_core::Party::Agent {
+                    instance: j1.clone(),
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        let job = vilago_core::Schedules::open(&i.home)
+            .unwrap()
+            .create(
+                seat,
+                "0 9 * * *".into(),
+                "water".into(),
+                true,
+                yuki(),
+                None,
+                None,
+                false,
+                vilago_core::now(),
+            )
+            .unwrap();
+        // A connection's list that names j2 alone, and a standing yes for it.
+        let caps = vilago_core::home::capabilities_config_dir(&i.home, "yuki");
+        let conn = vilago_core::ponto::root(&caps).join("c1");
+        std::fs::create_dir_all(&conn).unwrap();
+        std::fs::write(conn.join("agents.json"), r#"["j2"]"#).unwrap();
+        vilago_core::workasks::Standing::open(&i.home)
+            .set(&yuki(), &HumanId("sam".into()), &j2.agent, true)
+            .unwrap();
+
+        sends(&i, &card, remove_tap("j2", "j2")).await;
+        assert_eq!(
+            posted(&i, &card, "agentconfig.changed").await[0]["ok"],
+            true
+        );
+        // Held from the tap, before anything has been done.
+        assert!(crate::paused::is_being_removed(&i.home, &j2));
+        removed_by_the_tick(&mut i, "j2").await;
+
+        // Gone: its line, its account, its folder.
+        assert!(i.st.registry.instances.iter().all(|x| x.agent.0 != "j2"));
+        assert!(!i.st.providers.agents.contains_key("yuki/j2"));
+        assert!(!folder.exists(), "its folder moved");
+        // Kept, privately, and without a login in it.
+        let archives: Vec<_> =
+            std::fs::read_dir(crate::removing::removed_root(&i.home).join("yuki"))
+                .unwrap()
+                .flatten()
+                .collect();
+        assert_eq!(archives.len(), 1);
+        let kept = archives[0].path();
+        assert!(kept
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("j2-"));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&kept), 0o700);
+        assert_eq!(mode(kept.parent().unwrap()), 0o700);
+        assert_eq!(mode(&crate::removing::removed_root(&i.home)), 0o700);
+        let kept_files = files_under(&kept);
+        for f in &kept_files {
+            let name = f.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !crate::removing::LOGIN_FILES.contains(&name),
+                "a login was kept: {f:?}"
+            );
+        }
+        assert!(kept.join("memory.jsonl").exists());
+        assert!(kept.join("account/dc.db").exists(), "{kept_files:?}");
+        assert_eq!(mode(&kept.join("account/dc.db")), 0o600);
+        // Its rows and job.
+        let t = vilago_core::Tasks::open(&i.home).unwrap();
+        let row = t.row(&mine).unwrap().unwrap();
+        assert_eq!(row.state, vilago_core::State::Cancelled);
+        assert!(
+            row.notes.iter().any(|n| n.text.contains("was removed")),
+            "{:?}",
+            row.notes
+        );
+        let other = t.row(&asked_of_j1).unwrap().unwrap();
+        assert!(!other.state.is_terminal(), "still open: {:?}", other.state);
+        assert!(
+            other
+                .notes
+                .iter()
+                .any(|n| n.text.ends_with("which was removed")),
+            "{:?}",
+            other.notes
+        );
+        assert!(vilago_core::Schedules::open(&i.home)
+            .unwrap()
+            .live(vilago_core::now())
+            .unwrap()
+            .iter()
+            .all(|s| s.id != job.id));
+        // Off the connection's list, which stays a list.
+        let id = vilago_core::ponto::Id::parse("c1").unwrap();
+        assert_eq!(vilago_core::ponto::agents_of(&caps, &id), Some(Vec::new()));
+        assert!(vilago_core::workasks::Standing::open(&i.home)
+            .of(&yuki())
+            .is_empty());
+        // Nothing waits for an account that is gone, and it is not in the
+        // loop's list now.
+        assert_eq!(crate::paused::waiting_for(&i.home, j2_account), 0);
+        // Its number is not given again, though it was the highest.
+        let on_disk = crate::removing::serials_on_disk(&i.home, &yuki());
+        assert_eq!(i.st.registry.next_serial_number("j", on_disk), 3);
+        assert!(
+            crate::removing::folder_exists(&i.home, &yuki(), "j2"),
+            "its archive keeps it taken"
         );
     }
 }

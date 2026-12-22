@@ -100,10 +100,10 @@ pub(crate) fn generate_image_tool() -> Tool {
                 // reading its reply is the one who can.
                 bail!(
                     "no image model is configured on this install, so I cannot \
-                     make pictures. My person can add OpenRouter from chat -- I \
-                     ask for its card with `add_provider` -- and its key makes \
-                     pictures too. Or somebody with access to the box can add an \
-                     `[images]` block to config.toml."
+                     make pictures. My person can add OpenRouter or OpenAI from \
+                     chat -- I ask for its card with `add_provider` -- and either \
+                     key makes pictures too. Or somebody with access to the box \
+                     can add an `[images]` block to config.toml."
                 );
             };
 
