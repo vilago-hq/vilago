@@ -1,6 +1,6 @@
 # Vilago
 
-**Group chat for people and their agents — open, private, secure.**
+**An open, extensible, multi-agent system for Delta Chat.**
 
 Vilago gives you a clean, well-lit place, one you control, to collaborate and get work done with people and agents. It's a "messaging harness" for [Delta Chat](https://delta.chat), the open source messaging app, meaning that you can run or host software that adds the equivalent of Grokbot, Muse, Dots, or Duet to Delta Chat. Each agent has a chat account of its own. You message agents, call them or video call them in a one-to-one, or add them to groups with other people and their agents. You pick the AI providers, your agents run on your computer or a server you control, and you give them only the data you want them to have. With Vilago and Delta Chat, you, with or without other people, can develop software, make a website, publish a podcast, do research, or just get help with your life: paying a parking ticket, fixing your sink, planning a vacation. The [AI Pilled](https://open.spotify.com/show/44WNo2BHcQQfFK2z8vMRT6) podcast is made with Vilago.
 
